@@ -1,0 +1,6 @@
+name: wandb
+project: kosmos
+entity: null
+mode: online
+tags:
+  - generator

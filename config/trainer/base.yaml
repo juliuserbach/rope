@@ -1,0 +1,15 @@
+_target_: src.trainer.Trainer
+batch_size: 256
+max_steps: 60000
+grad_accum_steps: 1
+num_workers: 4
+precision: fp32
+log_interval: 50
+eval_interval: 1000
+checkpoint:
+  enabled: true
+  dir: ${hydra:run.dir}/checkpoints
+  interval: 1000
+  keep_last: 5
+  save_on_exit: true
+num_eval_samples: 4

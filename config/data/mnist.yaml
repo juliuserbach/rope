@@ -1,0 +1,12 @@
+name: mnist
+dataset: torchvision.datasets.MNIST
+root: ${oc.env:DATA_ROOT,data/mnist}
+download: true
+img_size: ${model.img_size}
+num_classes: 10
+train:
+  batch_size: ${trainer.batch_size}
+  shuffle: true
+val:
+  batch_size: ${trainer.batch_size}
+  shuffle: false

@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple, List
+
+import torch
+from torch import Tensor, nn
+
+from x_transformers.attend import Intermediates
+from x_transformers.x_transformers import Attention, FeedForward, Encoder, ViTransformerWrapper
+
+from src import diffusion_loss
+
+class ArbitraryOrderDecoder(nn.Module):
+    """
+    A causal decode which can generate image patches in arbitrary order.
+    """
+    def __init__(
+        self,
+        dim_latent: int,
+        depth: int,
+        heads: int,
+        ff_mult: int = 4,
+        dropout: float = 0.0,
+        flash: bool = False,
+    ):
+        super().__init__()
+        
+        self.layers = nn.ModuleList()
+        for _ in range(depth):
+            self.layers.append(_DecoderBlock(
+                dim=dim_latent,
+                heads=heads,
+                mlp_ratio=ff_mult,
+                dropout=dropout,
+                flash=flash,
+            ))
+
+    def forward(
+        self, 
+        x: Tensor,
+        context: Tensor,
+        *,
+        attn_mask: Optional[Tensor] = None,
+        return_attn: bool = False
+    ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
+        """
+        Args:
+            x:       (B, seq_len, dim_latent) query embeddings for each patch.
+            context: (B, context_len, dim_latent) encoder output to condition on.
+            return_attn: Whether to return attention intermediates for analysis.
+        Returns:
+            decoder_out: (B, seq_len, dim_latent) conditioning vectors per patch. Known
+                         locations are zeroed so callers can safely index by action.
+            If `return_attn` is True, also returns a list with the attention intermediates
+            (one per decoder layer).
+        """
+
+        attn_intermediates: List[Intermediates] = [] if return_attn else None
+
+        for layer in self.layers:
+            x, intermediates = layer(
+                x,
+                context,
+                attn_mask=attn_mask,
+                record_attn=return_attn
+            )
+            if return_attn:
+                attn_intermediates.append(intermediates)
+
+
+        return (x, attn_intermediates) if return_attn else (x, None)
+
+
+
+class _DecoderBlock(nn.Module):
+    """
+    Decoder block with cross-attention and feed-forward layers.
+    The decoder takes in query embeddings and context vectors from an encoder.
+    """
+    def __init__(
+        self,
+        *,
+        dim: int,
+        heads: int,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        flash: bool = False,
+    ) -> None:
+        super().__init__()
+        self.attn = Attention(
+            dim=dim,
+            dim_head=dim // heads,
+            heads=heads,
+            causal=True,
+            dropout=dropout,
+            flash=flash,
+            # cross_attention=True
+        )
+        self.ff = FeedForward(
+            dim=dim,
+            mult=mlp_ratio,
+            dropout=dropout,
+        )   
+        self.attn_dropout = nn.Dropout(dropout)
+        self.norm_attn = nn.LayerNorm(dim)
+        self.norm_ff = nn.LayerNorm(dim)
+    
+    def forward(
+        self,
+        queries: Tensor,
+        context: Tensor,
+        *,
+        attn_mask: Optional[Tensor],
+        record_attn: bool=False
+    ) -> Tuple[Tensor, Optional[Intermediates]]:
+        # Cross-attention
+        attn_inputs = dict(
+            context=context,
+            attn_mask=attn_mask,
+            return_intermediates=record_attn,
+        )
+        attn_result = self.attn(
+            self.norm_attn(queries),
+            **attn_inputs,
+        )
+        if record_attn:
+            attn_out, intermediates = attn_result
+        else:
+            attn_out, intermediates = attn_result, None
+        queries = queries + self.attn_dropout(attn_out)
+
+        # Feed-forward
+        ff_out = self.ff(self.norm_ff(queries))
+        queries = queries + ff_out
+
+        if record_attn:
+            return queries, intermediates
+        return queries, None
+
+        
+class ArbitraryOrderGenerator(nn.Module):
+    SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
+
+    def __init__(
+        self,
+        decoder: ArbitraryOrderDecoder,
+        N_patches,
+        patch_size,
+        n_classes,
+        dim_latent,
+        dim_patch,
+        positional_embedding: str = "learned",
+        num_diffusion_steps: int = 10,
+        diffusion_depth: int = 4,
+        diffusion_width: int = 128,
+        use_class_conditioning: bool = True,
+    ):
+        super().__init__()
+        self.decoder = decoder
+        self.dim_latent = dim_latent
+        self.dim_patch = dim_patch
+        self.patch_size = patch_size
+        self.n_classes = int(n_classes)
+        self.use_class_conditioning = bool(use_class_conditioning)
+
+        pos_embed_type = positional_embedding.lower()
+        if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
+            raise ValueError(
+                f"Unsupported positional embedding '{positional_embedding}'. "
+                f"Choose from {sorted(self.SUPPORTED_POSITIONAL_EMBEDDINGS)}."
+            )
+        self.positional_embedding = pos_embed_type
+
+        if self.positional_embedding == "learned":
+            self.position_embeddings = nn.Embedding(N_patches, dim_latent)
+            self.register_buffer("sinusoidal_positions", None, persistent=False)
+        else:
+            sinusoidal = self._build_sinusoidal_embeddings(N_patches, dim_latent)
+            self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
+            self.position_embeddings = None
+
+        # projection to dim (dim_latent of decoder)
+        self.to_latent = nn.Linear(dim_patch, dim_latent)
+        # add class token as conditioning
+        if self.use_class_conditioning:
+            self.class_token = nn.Embedding(self.n_classes, dim_latent)
+        else:
+            self.register_parameter("class_token", None)
+
+        # diffusion loss module
+        self.flow_head = diffusion_loss.FlowMatchLoss(target_channels=dim_patch, 
+                              z_channels=dim_latent,
+                              num_sampling_steps=num_diffusion_steps, 
+                              depth=diffusion_depth, 
+                              width=diffusion_width)
+
+    @staticmethod
+    def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
+        position = torch.arange(num_positions, dtype=torch.float32).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, dim, 2, dtype=torch.float32) * (-math.log(10000.0) / dim))
+        embeddings = torch.zeros(num_positions, dim, dtype=torch.float32)
+        embeddings[:, 0::2] = torch.sin(position * div_term)
+        embeddings[:, 1::2] = torch.cos(position * div_term)
+        return embeddings
+
+    def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "learned":
+            return self.position_embeddings(indices)
+        assert self.sinusoidal_positions is not None
+        return self.sinusoidal_positions[indices]
+
+    def patchify(self, canvas, patch_size):
+        """
+        Args: Canvas of shape (B, H, W, C)
+        Returns: Patches of shape (B, N_patches, patch_size*patch_size*C)
+        """
+        B, H, W, C = canvas.shape
+        assert H % patch_size == 0 and W % patch_size == 0, "Image dimensions must be divisible by patch size."
+        h_patches = H // patch_size
+        w_patches = W // patch_size
+        patches = canvas.unfold(1, patch_size, patch_size).unfold(2, patch_size, patch_size)
+        patches = patches.contiguous().view(B, h_patches * w_patches, patch_size * patch_size * C) 
+        assert self.dim_patch == patches.shape[-1], "Patch dimension mismatch."
+        return patches
+
+    def scatter_to_canonical(self, permuted, permutation):
+        """Undo `sample_permutations` by scattering permuted patches back to spatial order."""
+        canonical = torch.empty_like(permuted)
+        canonical.scatter_(1, permutation.unsqueeze(-1).expand_as(permuted), permuted)
+        return canonical
+    
+    def unpatchify(self, patches, patch_size, H, W):
+        """
+        Args: Patches of shape (B, N_patches, patch_size*patch_size*C)
+        Returns: Canvas of shape (B, H, W, C)
+        """
+        B, N_patches, _ = patches.shape
+        h_patches = H // patch_size
+        w_patches = W // patch_size
+        C = patches.shape[-1] // (patch_size * patch_size)
+        patches = patches.view(B, h_patches, w_patches, patch_size, patch_size, C)
+        patches = patches.permute(0, 1, 3, 2, 4, 5).contiguous()
+        canvas = patches.view(B, H, W, C)
+        return canvas
+    
+    def canvas_to_latent(self, canvas, mask=None):
+        """
+        Args: Canvas of shape (B, H, W, C)
+              mask: Optional mask of shape (B, N_patches) indicating which patches to include (0 = include/already generated, 1 = exclude/not generated)
+        Returns: Patch latents of shape (B, N_patches, dim_latent)
+        """
+        patches = self.patchify(canvas, self.patch_size)  # (B, N_patches, patch_size*patch_size*C)
+        if mask is not None:
+            patches = patches[mask == 0].view(canvas.shape[0], -1, self.dim_patch)  # filter by mask
+        patch_latents = self.to_latent(patches)  # (B, N_patches, dim_latent)
+        return patch_latents
+
+    def _normalize_condition(
+        self,
+        condition: torch.Tensor | None,
+        *,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        if not self.use_class_conditioning:
+            return None
+        if condition is None:
+            raise ValueError("Class conditioning is enabled but no condition tensor was provided.")
+        if not torch.is_tensor(condition):
+            condition = torch.as_tensor(condition, device=device)
+        else:
+            condition = condition.to(device=device)
+        if condition.ndim > 1:
+            condition = condition.view(condition.shape[0], -1)
+            if condition.shape[1] > 1:
+                condition = condition.argmax(dim=1)
+            else:
+                condition = condition[:, 0]
+        condition = condition.view(-1)
+        if condition.numel() not in {1, batch_size}:
+            raise ValueError(
+                f"Condition tensor must have 1 or {batch_size} elements, received {condition.numel()}."
+            )
+        if condition.numel() == 1 and batch_size > 1:
+            condition = condition.expand(batch_size)
+        return condition.long()
+
+    def forward(self, history, history_idx, query_idx, condition, causal=True):
+        """
+        Args:
+            history: (B, L, dim_latent) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, L) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+        """
+        # add positional embeddings
+        history_pos_embeddings = self._positional_lookup(history_idx)
+        query_pos_embeddings = self._positional_lookup(query_idx)
+        # add them to prepare decoder input (context)
+        history = history + history_pos_embeddings  # (B, N_patches, dim_latent)
+        # add class conditioning if enabled
+        B = history.shape[0]
+        normalized_condition = self._normalize_condition(condition, batch_size=B, device=history.device)
+        if normalized_condition is not None:
+            class_token = self.class_token(normalized_condition)  # (B, dim_latent)
+            history = torch.cat([class_token.unsqueeze(1), history], dim=1)  # (B, N_patches + n_cond, dim_latent)
+            n_cond = history.shape[1] - history_idx.shape[1]
+        else:
+            n_cond = 0
+        # prepare query embeddings (x)
+        query_embeddings = query_pos_embeddings  # (B, N_patches, dim_latent)
+        # build permutation-causal mask to block self-attends
+        B, q_len, _ = query_embeddings.shape
+        context_len = history.shape[1]
+        device = history.device
+        if causal:
+            query_positions = torch.arange(q_len, device=device).unsqueeze(-1)  # (q_len, 1)
+            context_positions = torch.arange(context_len, device=device).unsqueeze(0)  # (1, context_len)
+            base_mask = context_positions < (n_cond + query_positions)  # (q_len, context_len)
+            attn_mask = base_mask.unsqueeze(0).unsqueeze(0).expand(B, -1, -1, -1)  # (B, 1, q, k)
+        else:
+            attn_mask = None
+        # decode
+        decoder_out, _ = self.decoder(
+            x=query_embeddings,
+            context=history,
+            attn_mask=attn_mask,
+            return_attn=False
+        )  # (B, N_patches, dim_latent)
+        return decoder_out
+        
+    def train_step(self, history, history_idx, query_idx, condition, target):
+        """
+        Compute the diffusion loss for the given inputs.
+        Args:
+            history: (B, L, dim_latent) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, L) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+        Returns:
+            loss: diffusion loss
+        """
+        decoder_out = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            causal=True
+        )  # (B, N_patches, dim_latent)
+        # put sequence in batch dimension for diffusion loss
+        target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+
+        loss = self.flow_head(
+            target=target,
+            z=decoder_out,
+            loss_weight=None
+        )
+        return loss
+    
+    def generate(self, history, history_idx, query_idx, condition):
+        """
+        Generate the next patch conditioning vectors.
+        Args:
+            history: (B, L, dim_latent) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, 1) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+        Returns:
+            sampled_patch: (B, N_patches, dim_patch) generated patches
+            sampled_patch_latent: (B, N_patches, dim_latent) generated patch latents
+        """
+        decoder_out = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            causal=False
+        )  # (B, N_patches, dim_latent)
+        # diffusion sampling
+        # put sequence in batch dimension for diffusion sampling
+        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        sampled_patch = self.flow_head.sample(
+            z=decoder_out,
+            cfg=1.0
+        )  # (B * N_patches, dim_patch)
+        sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
+        # also encode to latent for history update
+        sampled_patch_latent = self.to_latent(sampled_patch)  # (B, 1, dim_latent)
+        return sampled_patch, sampled_patch_latent
+
+    

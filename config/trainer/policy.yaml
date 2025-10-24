@@ -1,0 +1,15 @@
+defaults:
+  - base
+
+batch_size: 256
+max_steps: 0
+log_interval: 10
+checkpoint:
+  enabled: true
+  dir: ${hydra:run.dir}/checkpoints
+  interval: 50
+  keep_last: 3
+  save_best: true
+  best_metric: reward
+  best_mode: max
+  save_final: true

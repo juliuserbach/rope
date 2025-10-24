@@ -1,0 +1,13 @@
+name: dit_flow
+img_size: 28
+patch_size: 2
+img_chs: 1
+n_classes: 10
+dit_hidden_size: 384
+dit_depth: 12
+dit_heads: 6
+mlp_ratio: 4.0
+label_drop_prob: 0.1
+learn_sigma: false
+noise_schedule: linear
+num_diffusion_steps: 1000

@@ -1,0 +1,30 @@
+defaults:
+  - trainer: base
+  - model: generator
+  - data: mnist
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+# expose frequently used fields at the root for legacy modules
+img_size: ${model.img_size}
+image_size: ${env.image_size}
+patch_size: ${env.patch_size}
+dim_latent: ${model.dim_latent}
+n_classes: ${model.n_classes}
+num_diffusion_steps: ${model.num_diffusion_steps}
+img_chs: ${model.img_chs}
+
+batch_size: ${trainer.batch_size}
+train_steps: ${trainer.max_steps}
+device: ${run.device}
+
+latent: ${env.latent}
+use_lpips: ${env.use_lpips}
+pointer_d: ${env.pointer_d}

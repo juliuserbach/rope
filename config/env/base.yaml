@@ -1,0 +1,8 @@
+image_size: ${model.img_size}
+patch_size: ${model.patch_size}
+latent: false
+use_lpips: false
+pointer_d: 256
+reward:
+  mse_weight: 1.0
+  lpips_weight: 1.0
