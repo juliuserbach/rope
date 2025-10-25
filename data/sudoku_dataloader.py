@@ -6,9 +6,9 @@ from typing import Iterable, Sequence
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 from torchvision.datasets import MNIST
-
 
 _DEFAULT_DATA_ROOT = (
     Path(__file__).resolve().parent
@@ -56,15 +56,19 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
         else:
             sudokus = sudokus[-test_size:]
         self.sudokus = torch.from_numpy(sudokus.astype(np.int64))
-        # downscale MNIST digits if needed
-        mnist_resize_transform = (
-            torch.nn.Resize((mnist_resize, mnist_resize))
-            if mnist_resize != 28
-            else torch.nn.Identity()
-        )
-        mnist = MNIST(root=self.data_root, train=True, download=True, transform=mnist_resize_transform)
+        # prepare MNIST digits and optionally resize them
+        mnist = MNIST(root=self.data_root, train=True, download=True)
+        digits = mnist.data.unsqueeze(1).float()
+        if mnist_resize != 28:
+            digits = F.interpolate(
+                digits,
+                size=(mnist_resize, mnist_resize),
+                mode="bilinear",
+                align_corners=False,
+            )
+        digits = digits.squeeze(1)
         self.digits_by_label = [
-            mnist.data[mnist.targets == label].clone() for label in range(10)
+            digits[mnist.targets == label].clone() for label in range(10)
         ]
         self.grid_shape = (9, 9)
         self.tile_size = (mnist_resize, mnist_resize)

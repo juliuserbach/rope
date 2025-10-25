@@ -3,6 +3,8 @@ Entry point for generator pre-training experiments.
 Uses Hydra to compose hierarchical configuration files under the config/ tree.
 """
 
+import math
+import os
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -10,7 +12,10 @@ from contextlib import nullcontext
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 from torchvision.utils import save_image
 import wandb
 from hydra.utils import instantiate
@@ -20,6 +25,49 @@ from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 WandbRun = Any
 
 
+def init_distributed() -> tuple[bool, int, int, int]:
+    """
+    Initialise torch.distributed if the launch environment defines a multi-process world.
+
+    Returns:
+        is_distributed, global_rank, world_size, local_rank.
+    """
+    if not dist.is_available():
+        return False, 0, 1, 0
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return False, 0, 1, int(os.environ.get("LOCAL_RANK", "0"))
+
+    if dist.is_initialized():
+        rank = dist.get_rank()
+        local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
+        return True, rank, dist.get_world_size(), local_rank
+
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
+    backend = "nccl" if torch.cuda.is_available() else "gloo"
+    dist.init_process_group(backend=backend)
+    return True, rank, world_size, local_rank
+
+
+def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying module when wrapped with DistributedDataParallel."""
+    return model.module if isinstance(model, DDP) else model
+
+
+def reduce_tensor(tensor: torch.Tensor, world_size: int) -> torch.Tensor:
+    """
+    Average a tensor across all distributed workers.
+    """
+    if not dist.is_available() or not dist.is_initialized():
+        return tensor
+    reduced = tensor.clone()
+    dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+    reduced /= world_size
+    return reduced
+
+
 def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
     precision = (precision or "fp32").lower()
     if device.type == "cuda" and precision in {"bf16", "bfloat16"}:
@@ -27,11 +75,18 @@ def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
     return nullcontext
 
 
-def setup_wandb(logging_cfg: DictConfig | None, resolved_cfg: dict[str, Any]) -> Optional[WandbRun]:
+def setup_wandb(
+    logging_cfg: DictConfig | None,
+    resolved_cfg: dict[str, Any],
+    *,
+    is_main_process: bool,
+) -> Optional[WandbRun]:
     if logging_cfg is None:
         return None
     name = str(getattr(logging_cfg, "name", "")).lower()
     if name != "wandb":
+        return None
+    if not is_main_process:
         return None
 
     init_kwargs: dict[str, Any] = {}
@@ -302,13 +357,39 @@ def log_eval_samples(
 @hydra.main(config_path="config", config_name="default", version_base=None)
 def main(cfg: DictConfig) -> None:
     # Display the fully-resolved configuration for quick inspection.
-    print(OmegaConf.to_yaml(cfg, resolve=True))
+    distributed, rank, world_size, local_rank = init_distributed()
+    is_main_process = rank == 0
 
-    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+    if is_main_process:
+        print(OmegaConf.to_yaml(cfg, resolve=True))
+
+    requested_device = str(getattr(cfg, "device", "cuda"))
+    if distributed and torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+    else:
+        if requested_device.startswith("cuda"):
+            if torch.cuda.is_available():
+                device = torch.device(requested_device)
+            else:
+                device = torch.device("cpu")
+        else:
+            device = torch.device(requested_device)
+
+    seed = getattr(getattr(cfg, "run", None), "seed", None)
+    if seed is not None:
+        torch.manual_seed(seed + rank)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed + rank)
+
     precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
     amp_context = make_amp_context(device, precision)
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    wandb_run = setup_wandb(getattr(cfg, "logging", None), resolved_cfg)
+    wandb_run = setup_wandb(
+        getattr(cfg, "logging", None),
+        resolved_cfg,
+        is_main_process=is_main_process,
+    )
 
     checkpoint_cfg = None
     ckpt_dir = None
@@ -378,7 +459,8 @@ def main(cfg: DictConfig) -> None:
     ).to(device)
     # print the number of parameters
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"Model has {total_params / 1e6:.2f} million parameters.")
+    if is_main_process:
+        print(f"Model has {total_params / 1e6:.2f} million parameters.")
     latent_mode = bool(getattr(cfg, "latent", False))
     vae_cfg = getattr(cfg, "vae", None)
     if vae_cfg is not None and bool(getattr(vae_cfg, "enabled", False)):
@@ -397,6 +479,15 @@ def main(cfg: DictConfig) -> None:
     else:
         model.attach_vae(None, latent_mode=latent_mode)
 
+    if distributed:
+        ddp_kwargs: dict[str, Any] = {}
+        if device.type == "cuda":
+            ddp_kwargs["device_ids"] = [local_rank]
+            ddp_kwargs["output_device"] = local_rank
+        find_unused = bool(getattr(cfg.trainer, "find_unused_parameters", False))
+        ddp_kwargs["find_unused_parameters"] = find_unused
+        model = DDP(model, **ddp_kwargs)
+
     train_dataset_cfg = OmegaConf.select(cfg.data, "train.dataset", default=None)
     if train_dataset_cfg is None:
         raise ValueError("cfg.data.train.dataset must be provided to build the training dataloader.")
@@ -405,7 +496,17 @@ def main(cfg: DictConfig) -> None:
     val_dataset_cfg = OmegaConf.select(cfg.data, "val.dataset", default=None)
     val_dataset = instantiate(val_dataset_cfg) if val_dataset_cfg is not None else None
 
-    def build_loader(dataset, loader_cfg, *, default_shuffle: bool, default_drop_last: bool) -> DataLoader:
+    if distributed:
+        dist.barrier()
+
+    def build_loader(
+        dataset,
+        loader_cfg,
+        *,
+        default_shuffle: bool,
+        default_drop_last: bool,
+        sampler: Optional[torch.utils.data.Sampler] = None,
+    ) -> DataLoader:
         cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
         batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
         shuffle = cfg_dict.pop("shuffle", default_shuffle)
@@ -419,6 +520,9 @@ def main(cfg: DictConfig) -> None:
             collate_fn = collate_cfg
         if collate_fn is not None:
             cfg_dict["collate_fn"] = collate_fn
+        if sampler is not None:
+            shuffle = False
+            cfg_dict["sampler"] = sampler
         return DataLoader(
             dataset,
             batch_size=batch_size,
@@ -430,16 +534,27 @@ def main(cfg: DictConfig) -> None:
         )
 
     train_loader_cfg = OmegaConf.select(cfg.data, "train.loader", default=None)
+    train_sampler = None
+    if distributed:
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=int(seed) if seed is not None else 0,
+        )
+
     train_loader = build_loader(
         train_dataset,
         train_loader_cfg,
         default_shuffle=True,
         default_drop_last=True,
+        sampler=train_sampler,
     )
 
     val_loader_cfg = OmegaConf.select(cfg.data, "val.loader", default=None)
     val_loader = None
-    if val_dataset is not None:
+    if val_dataset is not None and is_main_process:
         val_loader = build_loader(
             val_dataset,
             val_loader_cfg,
@@ -462,7 +577,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     def maybe_save_checkpoint(step: int, *, is_final: bool = False) -> None:
-        if checkpoint_cfg is None or ckpt_dir is None:
+        if (checkpoint_cfg is None or ckpt_dir is None or not is_main_process):
             return
         if not is_final:
             interval = int(checkpoint_cfg.get("interval", 0))
@@ -471,9 +586,10 @@ def main(cfg: DictConfig) -> None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         tag = "final" if is_final else f"step_{step:06d}"
         ckpt_path = ckpt_dir / f"checkpoint_{tag}.pt"
+        model_to_save = unwrap_model(model)
         checkpoint_payload = {
             "step": step,
-            "model": model.state_dict(),
+            "model": model_to_save.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "config": resolved_cfg,
@@ -490,10 +606,14 @@ def main(cfg: DictConfig) -> None:
                             old_ckpt.unlink()
                         except OSError:
                             pass
-        print(f"[Checkpoint] Saved checkpoint to {ckpt_path}")
+        if is_main_process:
+            print(f"[Checkpoint] Saved checkpoint to {ckpt_path}")
 
     model.train()
     train_iter = iter(train_loader)
+    current_epoch = 0
+    if isinstance(train_sampler, DistributedSampler):
+        train_sampler.set_epoch(current_epoch)
 
     last_step = 0
     for global_step in range(1, cfg.trainer.max_steps + 1):
@@ -501,6 +621,9 @@ def main(cfg: DictConfig) -> None:
         try:
             batch = next(train_iter)
         except StopIteration:
+            current_epoch += 1
+            if isinstance(train_sampler, DistributedSampler):
+                train_sampler.set_epoch(current_epoch)
             train_iter = iter(train_loader)
             batch = next(train_iter)
 
@@ -511,16 +634,17 @@ def main(cfg: DictConfig) -> None:
         elif use_class_conditioning:
             raise ValueError("Class conditioning enabled but training dataset did not provide labels.")
 
+        module_ref = unwrap_model(model)
+
         with amp_context():
             canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
-            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
-            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
+            patch_latents = module_ref.canvas_to_latent(canvas)     # (B, N, D)
+            patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
             perm = sample_permutations(images.size(0), num_patches, device)
             ordered_latents = gather_by_permutation(patch_latents, perm)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
-            # compute teacher forcing training loss
             loss = model.train_step(
                 history=ordered_latents,
                 history_idx=perm,
@@ -535,51 +659,82 @@ def main(cfg: DictConfig) -> None:
         optimizer.step()
         step_scheduler_on_step(scheduler, scheduler_interval)
 
-        if global_step % cfg.trainer.log_interval == 0:
+        reduced_loss = reduce_tensor(loss.detach(), world_size) if distributed else loss.detach()
+        scalar_loss = reduced_loss.item()
+
+        if is_main_process and global_step % cfg.trainer.log_interval == 0:
             current_lr = optimizer.param_groups[0]["lr"]
             train_metrics = {
-                "train/loss": loss.item(),
+                "train/loss": scalar_loss,
                 "train/lr": current_lr,
             }
-            print(f"Step {global_step}: train_loss = {loss.item():.6f}, lr = {current_lr:.6e}")
+            print(f"Step {global_step}: train_loss = {scalar_loss:.6f}, lr = {current_lr:.6e}")
             if wandb_run is not None:
                 wandb_run.log(train_metrics, step=global_step)
 
-        if val_loader is not None and global_step % cfg.trainer.eval_interval == 0:
-            val_loss = evaluate(
-                model,
-                val_loader,
-                device,
-                num_patches,
-                dim_patch,
-                amp_context=amp_context,
-            )
-            print(f"[Eval] Step {global_step}: val_loss = {val_loss:.6f}")
-            if wandb_run is not None:
-                wandb_run.log({"eval/loss": val_loss}, step=global_step)
-            if num_eval_images > 0:
-                sample_batch = next(iter(val_loader))
-                log_eval_samples(
-                    global_step=global_step,
-                    model=model,
-                    batch=sample_batch,
-                    device=device,
-                    num_patches=num_patches,
-                    dim_patch=dim_patch,
-                    patch_size=patch_size,
-                    img_channels=img_channels,
-                    save_dir=samples_dir,
-                    num_images=num_eval_images,
+        if global_step % cfg.trainer.eval_interval == 0:
+            local_val_loss: Optional[float] = None
+            if val_loader is not None:
+                local_val_loss = evaluate(
+                    unwrap_model(model),
+                    val_loader,
+                    device,
+                    num_patches,
+                    dim_patch,
                     amp_context=amp_context,
-                    wandb_run=wandb_run,
-                    latent_mode=latent_mode,
                 )
-            step_scheduler_on_epoch(
-                scheduler=scheduler,
-                interval=scheduler_interval,
-                monitor=scheduler_monitor,
-                metrics={"val_loss": val_loss},
-            )
+                if is_main_process:
+                    print(f"[Eval] Step {global_step}: val_loss = {local_val_loss:.6f}")
+                    if wandb_run is not None:
+                        wandb_run.log({"eval/loss": local_val_loss}, step=global_step)
+                    if num_eval_images > 0:
+                        sample_batch = next(iter(val_loader))
+                        log_eval_samples(
+                            global_step=global_step,
+                            model=unwrap_model(model),
+                            batch=sample_batch,
+                            device=device,
+                            num_patches=num_patches,
+                            dim_patch=dim_patch,
+                            patch_size=patch_size,
+                            img_channels=img_channels,
+                            save_dir=samples_dir,
+                            num_images=num_eval_images,
+                            amp_context=amp_context,
+                            wandb_run=wandb_run,
+                            latent_mode=latent_mode,
+                        )
+
+            if distributed:
+                loss_tensor = torch.full((1,), float("nan"), device=device, dtype=torch.float32)
+                if local_val_loss is not None and is_main_process:
+                    loss_tensor.fill_(float(local_val_loss))
+                dist.broadcast(loss_tensor, src=0)
+                value = float(loss_tensor.item())
+                synced_val_loss = None if math.isnan(value) else value
+            else:
+                synced_val_loss = local_val_loss
+
+            if scheduler is not None:
+                metrics: dict[str, float] = {}
+                if scheduler_monitor is None:
+                    if synced_val_loss is not None:
+                        metrics["val_loss"] = synced_val_loss
+                else:
+                    if synced_val_loss is None:
+                        metrics = {}
+                    else:
+                        metrics["val_loss"] = synced_val_loss
+                if scheduler_monitor is None or synced_val_loss is not None:
+                    step_scheduler_on_epoch(
+                        scheduler=scheduler,
+                        interval=scheduler_interval,
+                        monitor=scheduler_monitor,
+                        metrics=metrics,
+                    )
+
+            if distributed:
+                dist.barrier()
         maybe_save_checkpoint(global_step)
 
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
@@ -587,6 +742,9 @@ def main(cfg: DictConfig) -> None:
 
     if wandb_run is not None:
         wandb_run.finish()
+
+    if distributed and dist.is_initialized():
+        dist.destroy_process_group()
 
 if __name__ == "__main__":
     main()

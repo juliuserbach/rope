@@ -13,3 +13,4 @@ data/sudoku_data/datasets/*
 data/sudoku_data/datasets/mnist_sudoku/*
 !data/sudoku_data/datasets/mnist_sudoku/sudokus.npy
 data/sudoku_data/datasets.zip
+pretrained_models/
