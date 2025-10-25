@@ -5,6 +5,7 @@ defaults:
   - optim: adamw
   - logging: wandb
   - env: base
+  - vae: disabled
   - _self_
 
 run:

@@ -1,0 +1,45 @@
+name: ffhq64
+root: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images1024x1024}
+attributes_root: ${oc.env:FFHQ_ATTR_ROOT,data/FFHQ/json}
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.ImageDataset
+    folder: ${data.root}
+    attributes_folder: ${data.attributes_root}
+    resolution: ${model.img_size}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.Resize
+          size:
+            - ${model.img_size}
+            - ${model.img_size}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+    target_transform:
+      _target_: data.ffhq_dataloader.make_face_attribute_target
+      attribute: faceAttributes.gender
+      mapping:
+        female: 0
+        male: 1
+      default: null
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: true
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+val:
+  dataset:
+    _target_: data.ffhq_dataloader.ImageDataset
+    folder: ${data.root}
+    attributes_folder: ${data.attributes_root}
+    resolution: ${model.img_size}
+    transform: ${data.train.dataset.transform}
+    target_transform: ${data.train.dataset.target_transform}
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: ${trainer.num_workers}

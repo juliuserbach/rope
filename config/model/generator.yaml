@@ -1,10 +1,9 @@
 name: mar
-_target_: src.generator.Generator
+_target_: src.decoder_generator.ArbitraryOrderGenerator
 img_size: 28
-patch_size: 4
+patch_size: 14
 img_chs: 1
-token_dim: 16
-dim_latent: 128
+dim_latent: 256
 n_classes: 10
 use_class_conditioning: true
 decoder_depth: 4
@@ -14,7 +13,7 @@ dropout: 0.0
 flash_attention: true
 label_drop_prob: 0.1
 num_diffusion_steps: 10
-diffusion_width: 128
+diffusion_width: 256
 diffusion_depth: 4
 diffusion_batch_mul: 4
 grad_checkpointing: false

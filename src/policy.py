@@ -120,35 +120,7 @@ class PointerPlanner(nn.Module):
         assert self.sinusoidal_positions is not None
         return self.sinusoidal_positions[indices]
 
-    def _normalize_condition(
-        self,
-        condition,
-        batch_size: int,
-        device: torch.device,
-    ) -> torch.Tensor | None:
-        if not self.use_class_conditioning:
-            return None
-        if condition is None:
-            raise ValueError("PointerPlanner requires class labels when class conditioning is enabled.")
-        if not torch.is_tensor(condition):
-            condition = torch.as_tensor(condition, device=device)
-        else:
-            condition = condition.to(device=device)
-        if condition.ndim > 1:
-            condition = condition.view(condition.shape[0], -1)
-            if condition.shape[1] > 1:
-                condition = condition.argmax(dim=1)
-            else:
-                condition = condition[:, 0]
-        condition = condition.view(-1)
-        if condition.numel() not in {1, batch_size}:
-            raise ValueError(
-                f"Condition tensor must have 1 or {batch_size} elements, received {condition.numel()}."
-            )
-        if condition.numel() == 1 and batch_size > 1:
-            condition = condition.expand(batch_size)
-        return condition.long()
-
+    
     def forward(self, history, history_idx, mask, condition, *, use_sparse_queries: bool = False):
         """
         history: (B, L, dim_patch) observed patches in generation order
@@ -162,7 +134,6 @@ class PointerPlanner(nn.Module):
         N = mask.shape[1]
 
         pointer_d = self.mask_token.size(-1)
-        condition = self._normalize_condition(condition, batch_size=B, device=device)
 
         if L > 0:
             history_proj = self.in_proj(history)  # (B, L, pointer_d)

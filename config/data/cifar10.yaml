@@ -1,0 +1,50 @@
+name: cifar10
+root: ${oc.env:CIFAR10_ROOT,data/CIFAR10}
+download: true
+img_size: ${model.img_size}
+num_classes: 10
+train:
+  dataset:
+    _target_: torchvision.datasets.CIFAR10
+    root: ${data.root}
+    train: true
+    download: ${data.download}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.RandomHorizontalFlip
+        - _target_: torchvision.transforms.Resize
+          size:
+            - ${model.img_size}
+            - ${model.img_size}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: true
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+val:
+  dataset:
+    _target_: torchvision.datasets.CIFAR10
+    root: ${data.root}
+    train: false
+    download: ${data.download}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.Resize
+          size:
+            - ${model.img_size}
+            - ${model.img_size}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: ${trainer.num_workers}

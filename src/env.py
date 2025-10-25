@@ -50,6 +50,15 @@ class Environment():
 
         gt_patches = self.generator.patchify(gt_bhwc, self.generator.patch_size)
 
+        if self.config.latent and getattr(self.generator, "vae", None) is not None:
+            generator_device = next(self.generator.parameters()).device
+            gt_image_decoded = self.generator.decode(
+                gt_bchw.to(generator_device),
+                output_range="normalized",
+            ).to(gt_bchw.device)
+        else:
+            gt_image_decoded = gt_bchw
+
         # mask to indicate which patches have been generated already (0 = generated, 1 = not generated)
         mask = torch.ones(batch_size, self.seq_len, device=device)
         history = torch.empty(batch_size, 0, self.generator.dim_patch, device=device)
@@ -59,7 +68,7 @@ class Environment():
         self.mask = mask
         state = {
             'mask': mask,
-            'gt_image': gt_bchw,
+            'gt_image': gt_image_decoded,
             'gt': gt_bchw,
             'gt_patches': gt_patches,
             'condition': condition,

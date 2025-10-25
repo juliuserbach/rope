@@ -1,12 +1,39 @@
 name: mnist
+# Legacy keys retained for backward compatibility
 dataset: torchvision.datasets.MNIST
-root: ${oc.env:DATA_ROOT,data/mnist}
+root: ${oc.env:MNIST_ROOT,data/MNIST}
 download: true
 img_size: ${model.img_size}
 num_classes: 10
 train:
-  batch_size: ${trainer.batch_size}
-  shuffle: true
+  dataset:
+    _target_: torchvision.datasets.MNIST
+    root: ${data.root}
+    train: true
+    download: ${data.download}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.Resize
+          size: ${model.img_size}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5]
+          std: [0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: true
+    drop_last: true
+    num_workers: ${trainer.num_workers}
 val:
-  batch_size: ${trainer.batch_size}
-  shuffle: false
+  dataset:
+    _target_: torchvision.datasets.MNIST
+    root: ${data.root}
+    train: false
+    download: ${data.download}
+    transform: ${data.train.dataset.transform}
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: ${trainer.num_workers}

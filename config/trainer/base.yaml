@@ -1,9 +1,9 @@
 _target_: src.trainer.Trainer
-batch_size: 256
-max_steps: 60000
+batch_size: 18
+max_steps: 1000000
 grad_accum_steps: 1
 num_workers: 4
-precision: fp32
+precision: bf16
 log_interval: 50
 eval_interval: 1000
 checkpoint:

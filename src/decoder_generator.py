@@ -10,6 +10,7 @@ from x_transformers.attend import Intermediates
 from x_transformers.x_transformers import Attention, FeedForward, Encoder, ViTransformerWrapper
 
 from src import diffusion_loss
+from src.vae import AutoencoderKL
 
 class ArbitraryOrderDecoder(nn.Module):
     """
@@ -155,6 +156,7 @@ class ArbitraryOrderGenerator(nn.Module):
         diffusion_depth: int = 4,
         diffusion_width: int = 128,
         use_class_conditioning: bool = True,
+        vae: Optional[AutoencoderKL] = None,
     ):
         super().__init__()
         self.decoder = decoder
@@ -163,6 +165,7 @@ class ArbitraryOrderGenerator(nn.Module):
         self.patch_size = patch_size
         self.n_classes = int(n_classes)
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.vae: Optional[AutoencoderKL] = vae
 
         pos_embed_type = positional_embedding.lower()
         if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
@@ -194,6 +197,63 @@ class ArbitraryOrderGenerator(nn.Module):
                               num_sampling_steps=num_diffusion_steps, 
                               depth=diffusion_depth, 
                               width=diffusion_width)
+        self.latent_mode = False
+        self._vae_device = None
+
+    def attach_vae(self, vae: Optional[AutoencoderKL], *, latent_mode: Optional[bool] = None) -> None:
+        """
+        Attach a (frozen) VAE for decoding cached latents back to pixel space.
+        """
+        self.vae = vae
+        if vae is not None:
+            self._vae_device = next(vae.parameters()).device
+        else:
+            self._vae_device = None
+        if latent_mode is not None:
+            self.latent_mode = bool(latent_mode)
+
+    def decode(self, latent: torch.Tensor, *, output_range: str = "normalized") -> torch.Tensor:
+        """
+        Decode VAE latents back to images.
+
+        Args:
+            latent: Tensor of shape (B, C, H, W) or (B, H, W, C) with channels equal to the VAE embed_dim.
+            output_range: "normalized" for [-1, 1], "unit" for [0, 1].
+        Returns:
+            Decoded images as (B, C, H, W) in the requested range.
+        """
+        if self.vae is None:
+            raise RuntimeError("VAE is not attached; cannot decode latents.")
+        if latent.ndim != 4:
+            raise ValueError(f"Expected 4D latent tensor, got shape {latent.shape}.")
+
+        # accept either channels-first or channels-last layout
+        if latent.shape[1] == self.vae.embed_dim:
+            z = latent
+        elif latent.shape[-1] == self.vae.embed_dim:
+            z = latent.permute(0, 3, 1, 2).contiguous()
+        else:
+            raise ValueError(
+                f"Latent tensor channel dimension ({latent.shape[1]} or {latent.shape[-1]}) "
+                f"does not match VAE embed_dim ({self.vae.embed_dim})."
+            )
+
+        target_device = latent.device
+        vae_device = self._vae_device or next(self.vae.parameters()).device
+        if z.device != vae_device:
+            z = z.to(vae_device)
+
+        with torch.no_grad():
+            decoded = self.vae.decode(z)
+
+        if decoded.device != target_device:
+            decoded = decoded.to(target_device)
+
+        if output_range == "normalized":
+            return decoded
+        if output_range == "unit":
+            return torch.clamp((decoded + 1.0) * 0.5, 0.0, 1.0)
+        raise ValueError(f"Unsupported output_range '{output_range}'. Expected 'normalized' or 'unit'.")
 
     @staticmethod
     def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
@@ -256,36 +316,6 @@ class ArbitraryOrderGenerator(nn.Module):
         patch_latents = self.to_latent(patches)  # (B, N_patches, dim_latent)
         return patch_latents
 
-    def _normalize_condition(
-        self,
-        condition: torch.Tensor | None,
-        *,
-        batch_size: int,
-        device: torch.device,
-    ) -> torch.Tensor | None:
-        if not self.use_class_conditioning:
-            return None
-        if condition is None:
-            raise ValueError("Class conditioning is enabled but no condition tensor was provided.")
-        if not torch.is_tensor(condition):
-            condition = torch.as_tensor(condition, device=device)
-        else:
-            condition = condition.to(device=device)
-        if condition.ndim > 1:
-            condition = condition.view(condition.shape[0], -1)
-            if condition.shape[1] > 1:
-                condition = condition.argmax(dim=1)
-            else:
-                condition = condition[:, 0]
-        condition = condition.view(-1)
-        if condition.numel() not in {1, batch_size}:
-            raise ValueError(
-                f"Condition tensor must have 1 or {batch_size} elements, received {condition.numel()}."
-            )
-        if condition.numel() == 1 and batch_size > 1:
-            condition = condition.expand(batch_size)
-        return condition.long()
-
     def forward(self, history, history_idx, query_idx, condition, causal=True):
         """
         Args:
@@ -301,9 +331,8 @@ class ArbitraryOrderGenerator(nn.Module):
         history = history + history_pos_embeddings  # (B, N_patches, dim_latent)
         # add class conditioning if enabled
         B = history.shape[0]
-        normalized_condition = self._normalize_condition(condition, batch_size=B, device=history.device)
-        if normalized_condition is not None:
-            class_token = self.class_token(normalized_condition)  # (B, dim_latent)
+        if condition is not None and self.use_class_conditioning:
+            class_token = self.class_token(condition)  # (B, dim_latent)
             history = torch.cat([class_token.unsqueeze(1), history], dim=1)  # (B, N_patches + n_cond, dim_latent)
             n_cond = history.shape[1] - history_idx.shape[1]
         else:

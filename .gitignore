@@ -1,0 +1,15 @@
+.venv/*
+*/__pycache__/*
+outputs/*
+generation_out/*
+wandb/*
+*.pyc
+data/MNIST/*
+data/CIFAR10
+data/mnist/*
+data/FFHQ_latents/*
+data/sudoku_data/datasets/*
+!data/sudoku_data/datasets/mnist_sudoku/
+data/sudoku_data/datasets/mnist_sudoku/*
+!data/sudoku_data/datasets/mnist_sudoku/sudokus.npy
+data/sudoku_data/datasets.zip

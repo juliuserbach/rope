@@ -112,7 +112,8 @@ def build_models_from_config(
     # Fall back to duplicated top-level keys if necessary.
     img_size = model_cfg.get("img_size", config.get("img_size"))
     patch_size = model_cfg.get("patch_size", config.get("patch_size"))
-    dim_patch = model_cfg.get("token_dim", config.get("token_dim"))
+    dim_patch_cfg = model_cfg.get("token_dim", config.get("token_dim"))
+    img_channels = model_cfg.get("img_chs", config.get("img_chs"))
     dim_latent = model_cfg.get("dim_latent", config.get("dim_latent"))
     num_diff_steps = model_cfg.get("num_diffusion_steps", config.get("num_diffusion_steps"))
     n_classes = model_cfg.get("n_classes", config.get("n_classes"))
@@ -121,14 +122,32 @@ def build_models_from_config(
         config.get("use_class_conditioning", True),
     )
 
-    if None in (img_size, patch_size, dim_patch, dim_latent, num_diff_steps, n_classes):
+    if None in (img_size, patch_size, dim_latent, num_diff_steps, n_classes):
         raise ValueError("Checkpoint config is missing required model fields.")
 
     num_patches_side = img_size // patch_size
     num_patches = num_patches_side * num_patches_side
-    img_channels = dim_patch // (patch_size * patch_size)
-    if img_channels * patch_size * patch_size != dim_patch:
-        raise ValueError("token_dim must be divisible by patch_size**2.")
+    patch_area = patch_size * patch_size
+
+    inferred_dim_patch = None
+    if img_channels is not None:
+        inferred_dim_patch = img_channels * patch_area
+    if dim_patch_cfg is not None:
+        if inferred_dim_patch is None:
+            inferred_dim_patch = dim_patch_cfg
+            img_channels = dim_patch_cfg // patch_area
+        elif dim_patch_cfg != inferred_dim_patch:
+            raise ValueError(
+                "token_dim disagrees with patch_size^2 * img_chs; please ensure the checkpoint config is consistent."
+            )
+
+    if inferred_dim_patch is None:
+        raise ValueError("Unable to infer patch embedding dimension; set img_chs or token_dim in the checkpoint config.")
+
+    dim_patch = inferred_dim_patch
+    if dim_patch % patch_area != 0:
+        raise ValueError("Patch embedding dimension must be divisible by patch_size**2.")
+    img_channels = dim_patch // patch_area
 
     decoder = ArbitraryOrderDecoder(
         dim_latent=dim_latent,

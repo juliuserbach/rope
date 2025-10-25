@@ -1,0 +1,10 @@
+enabled: true
+embed_dim: 16
+ch_mult:
+  - 1
+  - 1
+  - 2
+  - 2
+  - 4
+use_variational: true
+ckpt_path: ${oc.env:MAR_VAE_CKPT,pretrained_models/vae/kl16.ckpt}

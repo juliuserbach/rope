@@ -4,17 +4,49 @@ Uses Hydra to compose hierarchical configuration files under the config/ tree.
 """
 
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Callable, Optional
 
+from contextlib import nullcontext
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import torch
 from torch.utils.data import DataLoader
-from torchvision import datasets, transforms
 from torchvision.utils import save_image
+import wandb
+from hydra.utils import instantiate
 
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
-from src.diffusion_loss import FlowMatchLoss
+
+WandbRun = Any
+
+
+def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
+    precision = (precision or "fp32").lower()
+    if device.type == "cuda" and precision in {"bf16", "bfloat16"}:
+        return lambda: torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return nullcontext
+
+
+def setup_wandb(logging_cfg: DictConfig | None, resolved_cfg: dict[str, Any]) -> Optional[WandbRun]:
+    if logging_cfg is None:
+        return None
+    name = str(getattr(logging_cfg, "name", "")).lower()
+    if name != "wandb":
+        return None
+
+    init_kwargs: dict[str, Any] = {}
+    for field in ("project", "entity", "mode", "group", "job_type", "name"):
+        value = getattr(logging_cfg, field, None)
+        if value:
+            init_kwargs[field] = value
+    tags = getattr(logging_cfg, "tags", None)
+    if tags:
+        init_kwargs["tags"] = list(tags)
+
+    run = wandb.init(**init_kwargs)
+    if run is not None:
+        run.config.update(resolved_cfg, allow_val_change=True)
+    return run
 
 
 def configure_scheduler(
@@ -129,6 +161,7 @@ def evaluate(
     device: torch.device,
     num_patches: int,
     dim_patch: int,
+    amp_context: Callable[[], Any] | None = None,
 ) -> float:
     model.eval()
     total_loss = 0.0
@@ -143,22 +176,24 @@ def evaluate(
         elif use_class_conditioning:
             raise ValueError("Class conditioning enabled but dataset did not provide labels.")
 
-        canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
-        patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
-        patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
+        context_factory = amp_context or nullcontext
+        with context_factory():
+            canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
+            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
+            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
 
-        perm = sample_permutations(images.size(0), num_patches, device)
-        ordered_latents = gather_by_permutation(patch_latents, perm)
-        ordered_tokens = gather_by_permutation(patch_tokens, perm)
+            perm = sample_permutations(images.size(0), num_patches, device)
+            ordered_latents = gather_by_permutation(patch_latents, perm)
+            ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
-        loss = model.train_step(
-            history=ordered_latents,
-            history_idx=perm,
-            query_idx=perm,
-            condition=labels,
-            target=ordered_tokens,
-        )
-        total_loss += loss.item()
+            loss = model.train_step(
+                history=ordered_latents,
+                history_idx=perm,
+                query_idx=perm,
+                condition=labels,
+                target=ordered_tokens,
+            )
+        total_loss += loss.float().item()
         total_batches += 1
 
     model.train()
@@ -177,6 +212,9 @@ def log_eval_samples(
     img_channels: int,
     save_dir: Path,
     num_images: int = 4,
+    amp_context: Callable[[], Any] | None = None,
+    wandb_run: Optional[WandbRun] = None,
+    latent_mode: bool = False,
 ) -> None:
     if save_dir is None:
         return
@@ -203,18 +241,21 @@ def log_eval_samples(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
 
-    for seq_idx in range(num_patches):
-        history_latents = generated_latents[:, :seq_idx, :]
-        history_indices = perm[:, :seq_idx]
-        query_indices = perm[:, seq_idx: seq_idx + 1]
-        sampled_patch, sampled_patch_latent = model.generate(
-            history=history_latents,
-            history_idx=history_indices,
-            query_idx=query_indices,
-            condition=labels,
-        )
-        generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
-        generated_latents[:, seq_idx, :] = sampled_patch_latent.squeeze(1)
+    context_factory = amp_context or nullcontext
+
+    with context_factory():
+        for seq_idx in range(num_patches):
+            history_latents = generated_latents[:, :seq_idx, :]
+            history_indices = perm[:, :seq_idx]
+            query_indices = perm[:, seq_idx: seq_idx + 1]
+            sampled_patch, sampled_patch_latent = model.generate(
+                history=history_latents,
+                history_idx=history_indices,
+                query_idx=query_indices,
+                condition=labels,
+            )
+            generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
+            generated_latents[:, seq_idx, :] = sampled_patch_latent.squeeze(1)
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
@@ -230,14 +271,33 @@ def log_eval_samples(
     save_dir_step = save_dir / f"step_{global_step:06d}"
     save_dir_step.mkdir(parents=True, exist_ok=True)
 
-    originals = images.cpu()
-    reconstructions = recon.cpu()
+    uses_vae = latent_mode and getattr(model, "vae", None) is not None
 
+    if uses_vae:
+        images_device = images.to(device)
+        recon_device = recon.to(device)
+        decoded_originals = model.decode(images_device, output_range="unit").cpu()
+        decoded_recon = model.decode(recon_device, output_range="unit").cpu()
+        originals = decoded_originals
+        reconstructions = decoded_recon
+    else:
+        originals = images.cpu().clone()
+        reconstructions = recon.cpu().clone()
+        originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
+        reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
+
+    logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
     for idx in range(num_to_save):
         comparison = torch.stack([originals[idx], reconstructions[idx]], dim=0)
-        save_image(comparison, save_dir_step / f"sample_{idx:02d}.png", nrow=2)
+        sample_path = save_dir_step / f"sample_{idx:02d}.png"
+        save_image(comparison, sample_path, nrow=2)
+        if logged_images is not None:
+            logged_images.append(wandb.Image(str(sample_path)))
 
     print(f"[Eval] Saved {num_to_save} sample pairs to {save_dir_step}")
+
+    if wandb_run is not None and logged_images:
+        wandb_run.log({"eval/samples": logged_images}, step=global_step)
 
 @hydra.main(config_path="config", config_name="default", version_base=None)
 def main(cfg: DictConfig) -> None:
@@ -245,7 +305,10 @@ def main(cfg: DictConfig) -> None:
     print(OmegaConf.to_yaml(cfg, resolve=True))
 
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+    precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
+    amp_context = make_amp_context(device, precision)
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
+    wandb_run = setup_wandb(getattr(cfg, "logging", None), resolved_cfg)
 
     checkpoint_cfg = None
     ckpt_dir = None
@@ -258,11 +321,36 @@ def main(cfg: DictConfig) -> None:
 
     img_size = cfg.model.img_size
     patch_size = cfg.model.patch_size
+    patch_area = patch_size * patch_size
     num_patches = (img_size // patch_size) ** 2
-    dim_patch = cfg.model.token_dim
+    cfg_dim_patch = getattr(cfg.model, "token_dim", None)
+    img_channels = getattr(cfg.model, "img_chs", None)
+
+    if img_channels is None and cfg_dim_patch is None:
+        raise ValueError("cfg.model must define either 'img_chs' or 'token_dim'.")
+
+    inferred_dim_patch = None
+    if img_channels is not None:
+        inferred_dim_patch = patch_area * img_channels
+    if cfg_dim_patch is not None:
+        if inferred_dim_patch is None:
+            inferred_dim_patch = cfg_dim_patch
+            img_channels = cfg_dim_patch // patch_area
+        elif cfg_dim_patch != inferred_dim_patch:
+            raise ValueError(
+                f"token_dim ({cfg_dim_patch}) disagrees with patch_size^2 * img_chs ({inferred_dim_patch}). "
+                "Please remove the redundant field or make them consistent."
+            )
+
+    if inferred_dim_patch is None:
+        raise ValueError("Unable to infer patch embedding dimension.")
+
+    dim_patch = inferred_dim_patch
     dim_latent = cfg.model.dim_latent
-    assert dim_patch % (patch_size * patch_size) == 0, "token_dim must equal patch_size^2 * channels."
-    img_channels = dim_patch // (patch_size * patch_size)
+
+    if dim_patch % patch_area != 0:
+        raise ValueError("Patch embedding dimension must be divisible by patch_size^2.")
+    img_channels = dim_patch // patch_area
     use_class_conditioning = bool(getattr(cfg.model, "use_class_conditioning", True))
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
@@ -291,32 +379,73 @@ def main(cfg: DictConfig) -> None:
     # print the number of parameters
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Model has {total_params / 1e6:.2f} million parameters.")
-    transform = transforms.Compose(
-        [
-            transforms.Resize((img_size, img_size)),
-            transforms.ToTensor(),
-            transforms.Normalize([0.5], [0.5])
-        ]
-    )
-    train_dataset = datasets.MNIST(root="data/MNIST", train=True, download=True, transform=transform)
-    val_dataset = datasets.MNIST(root="data/MNIST", train=False, download=True, transform=transform)
+    latent_mode = bool(getattr(cfg, "latent", False))
+    vae_cfg = getattr(cfg, "vae", None)
+    if vae_cfg is not None and bool(getattr(vae_cfg, "enabled", False)):
+        from src.vae import AutoencoderKL
 
-    train_loader = DataLoader(
+        vae = AutoencoderKL(
+            embed_dim=int(getattr(vae_cfg, "embed_dim")),
+            ch_mult=tuple(int(x) for x in getattr(vae_cfg, "ch_mult")),
+            use_variational=bool(getattr(vae_cfg, "use_variational", True)),
+            ckpt_path=getattr(vae_cfg, "ckpt_path", None),
+        ).to(device)
+        vae.eval()
+        for param in vae.parameters():
+            param.requires_grad_(False)
+        model.attach_vae(vae, latent_mode=latent_mode)
+    else:
+        model.attach_vae(None, latent_mode=latent_mode)
+
+    train_dataset_cfg = OmegaConf.select(cfg.data, "train.dataset", default=None)
+    if train_dataset_cfg is None:
+        raise ValueError("cfg.data.train.dataset must be provided to build the training dataloader.")
+    train_dataset = instantiate(train_dataset_cfg)
+
+    val_dataset_cfg = OmegaConf.select(cfg.data, "val.dataset", default=None)
+    val_dataset = instantiate(val_dataset_cfg) if val_dataset_cfg is not None else None
+
+    def build_loader(dataset, loader_cfg, *, default_shuffle: bool, default_drop_last: bool) -> DataLoader:
+        cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
+        batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
+        shuffle = cfg_dict.pop("shuffle", default_shuffle)
+        drop_last = cfg_dict.pop("drop_last", default_drop_last)
+        num_workers = cfg_dict.pop("num_workers", cfg.trainer.num_workers)
+        pin_memory = cfg_dict.pop("pin_memory", device.type == "cuda")
+        collate_cfg = cfg_dict.pop("collate_fn", None)
+        if isinstance(collate_cfg, dict) and "_target_" in collate_cfg:
+            collate_fn = instantiate(collate_cfg)
+        else:
+            collate_fn = collate_cfg
+        if collate_fn is not None:
+            cfg_dict["collate_fn"] = collate_fn
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            drop_last=drop_last,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            **cfg_dict,
+        )
+
+    train_loader_cfg = OmegaConf.select(cfg.data, "train.loader", default=None)
+    train_loader = build_loader(
         train_dataset,
-        batch_size=cfg.trainer.batch_size,
-        shuffle=True,
-        num_workers=cfg.trainer.num_workers,
-        drop_last=True,
-        pin_memory=device.type == "cuda",
+        train_loader_cfg,
+        default_shuffle=True,
+        default_drop_last=True,
     )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=cfg.trainer.batch_size,
-        shuffle=False,
-        num_workers=cfg.trainer.num_workers,
-        drop_last=False,
-        pin_memory=device.type == "cuda",
-    )
+
+    val_loader_cfg = OmegaConf.select(cfg.data, "val.loader", default=None)
+    val_loader = None
+    if val_dataset is not None:
+        val_loader = build_loader(
+            val_dataset,
+            val_loader_cfg,
+            default_shuffle=False,
+            default_drop_last=False,
+        )
 
     optimizer = torch.optim.AdamW(
         [
@@ -382,35 +511,52 @@ def main(cfg: DictConfig) -> None:
         elif use_class_conditioning:
             raise ValueError("Class conditioning enabled but training dataset did not provide labels.")
 
-        canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
-        patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
-        patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
+        with amp_context():
+            canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
+            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
+            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
 
-        perm = sample_permutations(images.size(0), num_patches, device)
-        ordered_latents = gather_by_permutation(patch_latents, perm)
-        ordered_tokens = gather_by_permutation(patch_tokens, perm)
+            perm = sample_permutations(images.size(0), num_patches, device)
+            ordered_latents = gather_by_permutation(patch_latents, perm)
+            ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
-        # compute teacher forcing training loss
-        loss = model.train_step(
-            history=ordered_latents,
-            history_idx=perm,
-            query_idx=perm,
-            condition=labels,
-            target=ordered_tokens,
-        )
+            # compute teacher forcing training loss
+            loss = model.train_step(
+                history=ordered_latents,
+                history_idx=perm,
+                query_idx=perm,
+                condition=labels,
+                target=ordered_tokens,
+            )
 
         optimizer.zero_grad(set_to_none=True)
+        loss = loss.float()
         loss.backward()
         optimizer.step()
         step_scheduler_on_step(scheduler, scheduler_interval)
 
         if global_step % cfg.trainer.log_interval == 0:
             current_lr = optimizer.param_groups[0]["lr"]
+            train_metrics = {
+                "train/loss": loss.item(),
+                "train/lr": current_lr,
+            }
             print(f"Step {global_step}: train_loss = {loss.item():.6f}, lr = {current_lr:.6e}")
+            if wandb_run is not None:
+                wandb_run.log(train_metrics, step=global_step)
 
-        if global_step % cfg.trainer.eval_interval == 0:
-            val_loss = evaluate(model, val_loader, device, num_patches, dim_patch)
+        if val_loader is not None and global_step % cfg.trainer.eval_interval == 0:
+            val_loss = evaluate(
+                model,
+                val_loader,
+                device,
+                num_patches,
+                dim_patch,
+                amp_context=amp_context,
+            )
             print(f"[Eval] Step {global_step}: val_loss = {val_loss:.6f}")
+            if wandb_run is not None:
+                wandb_run.log({"eval/loss": val_loss}, step=global_step)
             if num_eval_images > 0:
                 sample_batch = next(iter(val_loader))
                 log_eval_samples(
@@ -424,6 +570,9 @@ def main(cfg: DictConfig) -> None:
                     img_channels=img_channels,
                     save_dir=samples_dir,
                     num_images=num_eval_images,
+                    amp_context=amp_context,
+                    wandb_run=wandb_run,
+                    latent_mode=latent_mode,
                 )
             step_scheduler_on_epoch(
                 scheduler=scheduler,
@@ -435,6 +584,9 @@ def main(cfg: DictConfig) -> None:
 
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
         maybe_save_checkpoint(last_step, is_final=True)
+
+    if wandb_run is not None:
+        wandb_run.finish()
 
 if __name__ == "__main__":
     main()
