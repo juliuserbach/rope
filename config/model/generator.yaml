@@ -1,7 +1,7 @@
 name: mar
 _target_: src.decoder_generator.ArbitraryOrderGenerator
 img_size: 28
-patch_size: 14
+patch_size: 4
 img_chs: 1
 dim_latent: 256
 n_classes: 10

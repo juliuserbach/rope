@@ -314,7 +314,7 @@ def log_eval_samples(
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
-    recon = unpatchify(canonical_patches, patch_size, img_channels).clamp(0.0, 1.0)
+    recon = unpatchify(canonical_patches, patch_size, img_channels)
 
     if was_training:
         model.train()
