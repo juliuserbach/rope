@@ -1,0 +1,14 @@
+diffusers
+einops
+hydra-core
+lpips
+matplotlib
+numpy
+omegaconf
+Pillow
+timm
+torch
+torchvision
+tqdm
+wandb
+x-transformers
