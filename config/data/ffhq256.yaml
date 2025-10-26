@@ -1,12 +1,20 @@
-name: ffhq64
+name: ffhq256
 root: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images1024x1024}
 attributes_root: ${oc.env:FFHQ_ATTR_ROOT,data/FFHQ/json}
+latents_root: ${oc.env:FFHQ_LATENTS_ROOT,data/FFHQ_latents}
+latent: true
 train:
   dataset:
     _target_: data.ffhq_dataloader.ImageDataset
     folder: ${data.root}
     attributes_folder: ${data.attributes_root}
     resolution: ${model.img_size}
+    load_latents: ${data.latent}
+    latents_folder: ${data.latents_root}/train
+    latents_key: moments
+    latents_flip_key: moments_flip
+    latents_random_flip: true
+    latent_transform: null
     transform:
       _target_: torchvision.transforms.Compose
       transforms:
@@ -18,13 +26,6 @@ train:
         - _target_: torchvision.transforms.Normalize
           mean: [0.5, 0.5, 0.5]
           std: [0.5, 0.5, 0.5]
-    target_transform:
-      _target_: data.ffhq_dataloader.make_face_attribute_target
-      attribute: faceAttributes.gender
-      mapping:
-        female: 0
-        male: 1
-      default: null
   loader:
     batch_size: ${trainer.batch_size}
     shuffle: true
@@ -36,8 +37,13 @@ val:
     folder: ${data.root}
     attributes_folder: ${data.attributes_root}
     resolution: ${model.img_size}
+    load_latents: ${data.latent}
+    latents_folder: ${data.latents_root}/val
+    latents_key: moments
+    latents_flip_key: moments_flip
+    latents_random_flip: false
+    latent_transform: null
     transform: ${data.train.dataset.transform}
-    target_transform: ${data.train.dataset.target_transform}
   loader:
     batch_size: ${trainer.batch_size}
     shuffle: false

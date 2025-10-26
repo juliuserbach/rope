@@ -1,6 +1,6 @@
 image_size: ${model.img_size}
 patch_size: ${model.patch_size}
-latent: false
+latent: ${data.latent}
 use_lpips: false
 pointer_d: 256
 reward:

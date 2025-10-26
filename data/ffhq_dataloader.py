@@ -1,14 +1,17 @@
 import json
+import os
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-import torch
 import numpy as np
+import torch
 from PIL import Image
 
-import os
+from src.vae import DiagonalGaussianDistribution
 
-def find_images_in_subfolders(base_path, extensions=('.png', '.jpg', '.jpeg')):
+
+def find_images_in_subfolders(base_path, extensions=(".png", ".jpg", ".jpeg")):
     """
     Recursively find all image files in subfolders of the given base path.
 
@@ -101,6 +104,13 @@ class ImageDataset(torch.utils.data.Dataset):
         metadata_filter: Optional[Callable[[Any], bool]] = None,
         transform: Optional[Callable[[Image.Image], Any]] = None,
         target_transform: Optional[Callable[[Any], Any]] = None,
+        *,
+        load_latents: bool = False,
+        latents_folder: Optional[str] = None,
+        latents_key: str = "moments",
+        latents_flip_key: Optional[str] = "moments_flip",
+        latents_random_flip: bool = True,
+        latent_transform: Optional[Callable[[torch.Tensor], Any]] = None,
     ):
         self.parent_folder = Path(folder)
         self.resolution = resolution
@@ -109,10 +119,32 @@ class ImageDataset(torch.utils.data.Dataset):
             raise FileNotFoundError(f"Attributes folder not found: {self.attributes_folder}")
         self.transform = transform
         self.target_transform = target_transform
+        self.load_latents = bool(load_latents)
+        self.latent_transform = latent_transform
+        self.latents_key = latents_key
+        self.latents_flip_key = latents_flip_key
+        self.latents_random_flip = bool(latents_random_flip)
+
+        if self.load_latents:
+            if latents_folder is None:
+                raise ValueError("latents_folder must be provided when load_latents is True.")
+            self.latents_folder = Path(latents_folder)
+            if not self.latents_folder.exists():
+                raise FileNotFoundError(f"Latents folder not found: {self.latents_folder}")
+        else:
+            self.latents_folder = Path(latents_folder) if latents_folder else None
 
         image_paths = find_images_in_subfolders(folder)
+        missing_latents = 0
         self.samples = []
         for image_path in image_paths:
+            rel_path = os.path.relpath(image_path, self.parent_folder)
+            if self.load_latents:
+                latent_path = self._latent_path(rel_path)
+                if not latent_path.is_file():
+                    missing_latents += 1
+                    continue
+
             attr_path = self._resolve_attribute_path(image_path)
             attr_data = None
 
@@ -123,15 +155,20 @@ class ImageDataset(torch.utils.data.Dataset):
                 if not metadata_filter(attr_data):
                     continue
 
-            self.samples.append((image_path, attr_path, attr_data))
+            self.samples.append((image_path, attr_path, attr_data, rel_path))
 
         self.image_paths = [sample[0] for sample in self.samples]
+        if self.load_latents and missing_latents:
+            warnings.warn(
+                f"Skipped {missing_latents} files without cached latents under '{self.latents_folder}'.",
+                RuntimeWarning,
+            )
 
     def __len__(self):
         return len(self.samples)
-    
+
     def load_image(self, path):
-        image = Image.open(path).convert('RGB')
+        image = Image.open(path).convert("RGB")
         image = image.resize((self.resolution, self.resolution))  # Resize to a fixed size for simplicity
         return image
 
@@ -150,15 +187,48 @@ class ImageDataset(torch.utils.data.Dataset):
     def load_attributes(self, attr_path):
         return self._read_attributes(Path(attr_path)) if attr_path else None
 
+    def _latent_path(self, relative_path: str) -> Path:
+        if self.latents_folder is None:
+            raise RuntimeError("Latents folder is not configured for this dataset.")
+        relative = Path(relative_path)
+        latent_rel = Path(f"{relative.as_posix()}.npz")
+        return self.latents_folder / latent_rel
+
+    def _load_latents(self, relative_path: str) -> torch.Tensor:
+        latent_path = self._latent_path(relative_path)
+        with np.load(latent_path) as latent_file:
+            key = self.latents_key
+            if self.latents_random_flip and self.latents_flip_key and self.latents_flip_key in latent_file:
+                if torch.rand(1).item() < 0.5:
+                    key = self.latents_flip_key
+            if key not in latent_file:
+                available = ", ".join(latent_file.files)
+                raise KeyError(f"Key '{key}' not found in latent file '{latent_path}'. Available: {available}.")
+            latent_array = np.array(latent_file[key], copy=True)
+        latent_tensor = torch.from_numpy(latent_array).float()
+        # inintialize as DiagonalGaussianDistribution 
+        posterior = DiagonalGaussianDistribution(latent_tensor.unsqueeze(0))
+        latent_tensor = posterior.sample().mul_(0.2325)[0]  # scale to match VAE output stddev
+        return latent_tensor
+
     def __getitem__(self, idx):
-        image_path, attr_path, attr_data = self.samples[idx]
-        image = self.load_image(image_path)
-        if self.transform:
-            image = self.transform(image)
-        attributes = attr_data if attr_data is not None else self._read_attributes(attr_path)
-        if self.target_transform and attributes is not None:
-            attributes = self.target_transform(attributes)
-        return image, attributes
+        image_path, attr_path, attr_data, rel_path = self.samples[idx]
+        if self.load_latents:
+            sample = self._load_latents(rel_path)
+            transform = self.latent_transform
+        else:
+            sample = self.load_image(image_path)
+            transform = self.transform
+        if transform:
+            sample = transform(sample)
+        if self.target_transform:
+            attributes_source = attr_data if attr_data is not None else self._read_attributes(attr_path)
+            attributes = self.target_transform(attributes_source)
+            if attributes is None:
+                attributes = torch.full((), -1, dtype=torch.long)
+        else:
+            attributes = torch.full((), -1, dtype=torch.long)
+        return sample, attributes
 
     @staticmethod
     def _primary_face_attributes(attributes):
@@ -242,11 +312,10 @@ if __name__ == "__main__":
             idx = np.random.randint(0, len(dataset))
             image, attributes = dataset[idx]
             plt.imshow(image)
-            plt.axis('off')
+            plt.axis("off")
             print(f"Sample '{label}' attributes:", attributes)
             plt.show()
-        
+
         # print attributes line by line
         for k, v in attributes[0].items():
             print(f"  {k}: {v}")
-                

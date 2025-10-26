@@ -246,7 +246,7 @@ class ArbitraryOrderGenerator(nn.Module):
             z = z.to(vae_device)
 
         with torch.no_grad():
-            decoded = self.vae.decode(z)
+            decoded = self.vae.decode(z / 0.2325)
 
         if decoded.device != target_device:
             decoded = decoded.to(target_device)

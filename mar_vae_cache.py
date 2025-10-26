@@ -148,7 +148,8 @@ def main(args):
 
     # augmentation following DiT and ADM
     transform_train = transforms.Compose([
-        transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.img_size)),
+        # transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.img_size)),
+        transforms.Resize((args.img_size, args.img_size), interpolation=Image.BICUBIC),
         # transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
         transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
