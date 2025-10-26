@@ -1,7 +1,7 @@
 name: mar_cifar32
 _target_: src.decoder_generator.ArbitraryOrderGenerator
 img_size: 32
-patch_size: 4
+patch_size: 2
 img_chs: 3
 dim_latent: 768
 n_classes: 10
@@ -13,8 +13,8 @@ dropout: 0.0
 flash_attention: true
 label_drop_prob: 0.1
 num_diffusion_steps: 12
-diffusion_width: 256
-diffusion_depth: 6
+diffusion_width: 768
+diffusion_depth: 5
 diffusion_batch_mul: 4
 grad_checkpointing: false
 positional_embedding: sinusoidal
