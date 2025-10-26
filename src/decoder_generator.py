@@ -246,7 +246,17 @@ class ArbitraryOrderGenerator(nn.Module):
             z = z.to(vae_device)
 
         with torch.no_grad():
-            decoded = self.vae.decode(z / 0.2325)
+            # iterate through slices of the batch if necessary to fit in memory
+            max_batch_size = 64  # adjust based on memory constraints
+            if z.shape[0] <= max_batch_size:
+                decoded = self.vae.decode(z / 0.2325)
+            else:
+                decoded_slices = []
+                for i in range(0, z.shape[0], max_batch_size):
+                    z_slice = z[i:i + max_batch_size]
+                    decoded_slice = self.vae.decode(z_slice / 0.2325)
+                    decoded_slices.append(decoded_slice)
+                decoded = torch.cat(decoded_slices, dim=0)
 
         if decoded.device != target_device:
             decoded = decoded.to(target_device)

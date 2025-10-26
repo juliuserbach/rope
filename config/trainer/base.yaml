@@ -13,3 +13,4 @@ checkpoint:
   keep_last: 5
   save_on_exit: true
 num_eval_samples: 4
+ema_decay: 0.9999

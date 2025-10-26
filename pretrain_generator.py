@@ -19,6 +19,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torchvision.utils import save_image
 import wandb
 from hydra.utils import instantiate
+from src import ema
 
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 
@@ -444,6 +445,10 @@ def main(cfg: DictConfig) -> None:
         diffusion_batch_mul=cfg.model.diffusion_batch_mul,
         use_class_conditioning=use_class_conditioning,
     ).to(device)
+
+    # create ema model
+    ema_model = ema.EMA(model, decay=getattr(cfg.trainer, "ema_decay", 0.9999), device=device)
+
     # print the number of parameters
     total_params = sum(p.numel() for p in model.parameters())
     if is_main_process:
@@ -574,11 +579,21 @@ def main(cfg: DictConfig) -> None:
         tag = "final" if is_final else f"step_{step:06d}"
         ckpt_path = ckpt_dir / f"checkpoint_{tag}.pt"
         model_to_save = unwrap_model(model)
+        # Safely try to include EMA state if the variable exists in the enclosing
+        # scope. Use try/except to avoid NameError if EMA wasn't created.
+        ema_state = None
+        try:
+            if ema_model is not None:
+                ema_state = ema_model.state_dict()
+        except NameError:
+            ema_state = None
+
         checkpoint_payload = {
             "step": step,
             "model": model_to_save.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
+            "ema": ema_state,
             "config": resolved_cfg,
         }
         torch.save(checkpoint_payload, ckpt_path)
@@ -644,6 +659,7 @@ def main(cfg: DictConfig) -> None:
         loss = loss.float()
         loss.backward()
         optimizer.step()
+        ema_model.update(unwrap_model(model))
         step_scheduler_on_step(scheduler, scheduler_interval)
 
         reduced_loss = reduce_tensor(loss.detach(), world_size) if distributed else loss.detach()
@@ -662,6 +678,9 @@ def main(cfg: DictConfig) -> None:
         if global_step % cfg.trainer.eval_interval == 0:
             local_val_loss: Optional[float] = None
             if val_loader is not None:
+                # switch to ema model for evaluation
+                ema_model.store(unwrap_model(model))
+                ema_model.copy_to(unwrap_model(model))
                 local_val_loss = evaluate(
                     unwrap_model(model),
                     val_loader,
@@ -691,6 +710,13 @@ def main(cfg: DictConfig) -> None:
                             wandb_run=wandb_run,
                             latent_mode=latent_mode,
                         )
+
+                # restore original (non-EMA) parameters so training continues
+                try:
+                    ema_model.restore(unwrap_model(model))
+                except Exception:
+                    # Best-effort: if restore fails, warn but continue
+                    print("Warning: failed to restore model parameters after EMA evaluation")
 
             if distributed:
                 loss_tensor = torch.full((1,), float("nan"), device=device, dtype=torch.float32)
