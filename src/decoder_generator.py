@@ -155,6 +155,7 @@ class ArbitraryOrderGenerator(nn.Module):
         num_diffusion_steps: int = 10,
         diffusion_depth: int = 4,
         diffusion_width: int = 128,
+        diffusion_batch_mul: int = 4,
         use_class_conditioning: bool = True,
         vae: Optional[AutoencoderKL] = None,
     ):
@@ -163,6 +164,7 @@ class ArbitraryOrderGenerator(nn.Module):
         self.dim_latent = dim_latent
         self.dim_patch = dim_patch
         self.patch_size = patch_size
+        self.diffusion_batch_mul = diffusion_batch_mul
         self.n_classes = int(n_classes)
         self.use_class_conditioning = bool(use_class_conditioning)
         self.vae: Optional[AutoencoderKL] = vae
@@ -279,8 +281,13 @@ class ArbitraryOrderGenerator(nn.Module):
         assert H % patch_size == 0 and W % patch_size == 0, "Image dimensions must be divisible by patch size."
         h_patches = H // patch_size
         w_patches = W // patch_size
-        patches = canvas.unfold(1, patch_size, patch_size).unfold(2, patch_size, patch_size)
-        patches = patches.contiguous().view(B, h_patches * w_patches, patch_size * patch_size * C) 
+        # Rearrange into (B, h, w, patch_size, patch_size, C) before flattening so unpatchify can invert this.
+        patches = (
+            canvas.view(B, h_patches, patch_size, w_patches, patch_size, C)
+            .permute(0, 1, 3, 2, 4, 5)
+            .contiguous()
+        )
+        patches = patches.view(B, h_patches * w_patches, patch_size * patch_size * C)
         assert self.dim_patch == patches.shape[-1], "Patch dimension mismatch."
         return patches
 
@@ -292,12 +299,15 @@ class ArbitraryOrderGenerator(nn.Module):
     
     def unpatchify(self, patches, patch_size, H, W):
         """
-        Args: Patches of shape (B, N_patches, patch_size*patch_size*C)
-        Returns: Canvas of shape (B, H, W, C)
+        Args: patches of shape (B, N_patches, patch_size*patch_size*C)
+        Returns: canvas of shape (B, H, W, C)
         """
         B, N_patches, _ = patches.shape
+        assert H % patch_size == 0 and W % patch_size == 0
         h_patches = H // patch_size
         w_patches = W // patch_size
+        assert N_patches == h_patches * w_patches, "N_patches mismatch."
+
         C = patches.shape[-1] // (patch_size * patch_size)
         patches = patches.view(B, h_patches, w_patches, patch_size, patch_size, C)
         patches = patches.permute(0, 1, 3, 2, 4, 5).contiguous()
@@ -380,7 +390,10 @@ class ArbitraryOrderGenerator(nn.Module):
         # put sequence in batch dimension for diffusion loss
         target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
         decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
-
+        # repeat diffusion_batch_mul times in batch dimension 
+        target = target.repeat_interleave(self.diffusion_batch_mul, dim=0)  # (B * N_patches * batch_mul, dim_patch)
+        decoder_out = decoder_out.repeat_interleave(self.diffusion_batch_mul, dim=0)  # (B * N_patches * batch_mul, dim_latent)
+        # compute diffusion loss
         loss = self.flow_head(
             target=target,
             z=decoder_out,

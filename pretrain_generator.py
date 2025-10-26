@@ -190,24 +190,6 @@ def scatter_to_canonical(permuted: torch.Tensor, permutation: torch.Tensor) -> t
     return canonical
 
 
-def unpatchify(patches: torch.Tensor, patch_size: int, channels: int) -> torch.Tensor:
-    """
-    Convert patch tokens back to images.
-    Args:
-        patches: (B, N, patch_size * patch_size * channels)
-    Returns:
-        Images as (B, C, H, W).
-    """
-    bsz, num_patches, dim = patches.shape
-    grid = int(num_patches**0.5)
-    assert grid * grid == num_patches, "Number of patches must form a square grid."
-    assert dim == patch_size * patch_size * channels, "Patch dimension mismatch in unpatchify."
-
-    patches = patches.view(bsz, grid, grid, patch_size, patch_size, channels)
-    patches = patches.permute(0, 5, 1, 3, 2, 4).contiguous()
-    images = patches.view(bsz, channels, grid * patch_size, grid * patch_size)
-    return images
-
 
 @torch.no_grad()
 def evaluate(
@@ -264,7 +246,7 @@ def log_eval_samples(
     num_patches: int,
     dim_patch: int,
     patch_size: int,
-    img_channels: int,
+    img_size: int,
     save_dir: Path,
     num_images: int = 4,
     amp_context: Callable[[], Any] | None = None,
@@ -314,7 +296,7 @@ def log_eval_samples(
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
-    recon = unpatchify(canonical_patches, patch_size, img_channels)
+    recon = model.unpatchify(canonical_patches, patch_size, img_size, img_size)
 
     if was_training:
         model.train()
@@ -336,10 +318,14 @@ def log_eval_samples(
         originals = decoded_originals
         reconstructions = decoded_recon
     else:
-        originals = images.cpu().clone()
+        # sanity check patchify and unpatchify
+        original_patches = model.patchify(images.permute(0, 2, 3, 1).contiguous(), patch_size)
+        originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
         reconstructions = recon.cpu().clone()
         originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
         reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
+        originals = originals.permute(0, 3, 1, 2).contiguous()
+        reconstructions = reconstructions.permute(0, 3, 1, 2).contiguous()
 
     logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
     for idx in range(num_to_save):
@@ -455,6 +441,7 @@ def main(cfg: DictConfig) -> None:
         positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
         num_diffusion_steps=cfg.model.num_diffusion_steps,
         diffusion_depth=cfg.model.diffusion_depth,
+        diffusion_batch_mul=cfg.model.diffusion_batch_mul,
         use_class_conditioning=use_class_conditioning,
     ).to(device)
     # print the number of parameters
@@ -645,7 +632,7 @@ def main(cfg: DictConfig) -> None:
             ordered_latents = gather_by_permutation(patch_latents, perm)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
-            loss = model.train_step(
+            loss = module_ref.train_step(
                 history=ordered_latents,
                 history_idx=perm,
                 query_idx=perm,
@@ -697,7 +684,7 @@ def main(cfg: DictConfig) -> None:
                             num_patches=num_patches,
                             dim_patch=dim_patch,
                             patch_size=patch_size,
-                            img_channels=img_channels,
+                            img_size=img_size,
                             save_dir=samples_dir,
                             num_images=num_eval_images,
                             amp_context=amp_context,

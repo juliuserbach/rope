@@ -10,6 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 from torchvision.utils import save_image
+from hydra.utils import instantiate
 
 from external.DiT.models import DiT
 
@@ -166,35 +167,94 @@ def main(cfg: DictConfig) -> None:
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Model has {total_params / 1e6:.2f}M parameters.")
 
-    transform = transforms.Compose(
-        [
-            transforms.Resize((img_size, img_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5] * img_channels, std=[0.5] * img_channels),
-        ]
-    )
-    train_dataset = datasets.MNIST(
-        root="data/MNIST", train=True, download=True, transform=transform
-    )
-    val_dataset = datasets.MNIST(
-        root="data/MNIST", train=False, download=True, transform=transform
-    )
+    def build_loader(
+        dataset,
+        loader_cfg,
+        *,
+        default_shuffle: bool,
+        default_drop_last: bool,
+    ) -> DataLoader:
+        cfg_dict = {}
+        if loader_cfg is not None:
+            cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) or {}
+        if not isinstance(cfg_dict, dict):
+            raise TypeError("cfg.data.*.loader must resolve to a mapping when provided.")
+        cfg_dict = dict(cfg_dict)
+        batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
+        shuffle = cfg_dict.pop("shuffle", default_shuffle)
+        drop_last = cfg_dict.pop("drop_last", default_drop_last)
+        num_workers = cfg_dict.pop("num_workers", cfg.trainer.num_workers)
+        pin_memory = cfg_dict.pop("pin_memory", device.type == "cuda")
+        collate_cfg = cfg_dict.pop("collate_fn", None)
+        sampler_cfg = cfg_dict.pop("sampler", None)
 
-    train_loader = DataLoader(
+        if collate_cfg is not None:
+            if isinstance(collate_cfg, dict) and "_target_" in collate_cfg:
+                collate_fn = instantiate(collate_cfg)
+            else:
+                collate_fn = collate_cfg
+            cfg_dict["collate_fn"] = collate_fn
+
+        if sampler_cfg is not None:
+            if isinstance(sampler_cfg, dict) and "_target_" in sampler_cfg:
+                sampler = instantiate(sampler_cfg, dataset=dataset)
+            else:
+                sampler = sampler_cfg
+            cfg_dict["sampler"] = sampler
+            shuffle = False
+
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            drop_last=drop_last,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            **cfg_dict,
+        )
+
+    train_dataset_cfg = OmegaConf.select(cfg, "data.train.dataset", default=None)
+    val_dataset_cfg = OmegaConf.select(cfg, "data.val.dataset", default=None)
+
+    fallback_transform = None
+
+    if train_dataset_cfg is not None:
+        train_dataset = instantiate(train_dataset_cfg)
+    else:
+        fallback_transform = transforms.Compose(
+            [
+                transforms.Resize((img_size, img_size)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5] * img_channels, std=[0.5] * img_channels),
+            ]
+        )
+        train_dataset = datasets.MNIST(
+            root="data/MNIST", train=True, download=True, transform=fallback_transform
+        )
+
+    if val_dataset_cfg is not None:
+        val_dataset = instantiate(val_dataset_cfg)
+    else:
+        if train_dataset_cfg is not None:
+            raise ValueError("cfg.data.val.dataset must be provided when using a custom dataset.")
+        val_dataset = datasets.MNIST(
+            root="data/MNIST", train=False, download=True, transform=fallback_transform
+        )
+
+    train_loader_cfg = OmegaConf.select(cfg, "data.train.loader", default=None)
+    val_loader_cfg = OmegaConf.select(cfg, "data.val.loader", default=None)
+
+    train_loader = build_loader(
         train_dataset,
-        batch_size=cfg.trainer.batch_size,
-        shuffle=True,
-        num_workers=cfg.trainer.num_workers,
-        drop_last=True,
-        pin_memory=device.type == "cuda",
+        train_loader_cfg,
+        default_shuffle=True,
+        default_drop_last=True,
     )
-    val_loader = DataLoader(
+    val_loader = build_loader(
         val_dataset,
-        batch_size=cfg.trainer.batch_size,
-        shuffle=False,
-        num_workers=cfg.trainer.num_workers,
-        drop_last=False,
-        pin_memory=device.type == "cuda",
+        val_loader_cfg,
+        default_shuffle=False,
+        default_drop_last=False,
     )
 
     optimizer = torch.optim.AdamW(
