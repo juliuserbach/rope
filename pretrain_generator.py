@@ -22,6 +22,8 @@ from hydra.utils import instantiate
 from src import ema
 
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.vae import AutoencoderKL
+from src.utils import decode
 
 WandbRun = Any
 
@@ -242,6 +244,7 @@ def evaluate(
 def log_eval_samples(
     global_step: int,
     model: ArbitraryOrderGenerator,
+    vae: AutoencoderKL | None,
     batch: Any,
     device: torch.device,
     num_patches: int,
@@ -309,13 +312,16 @@ def log_eval_samples(
     save_dir_step = save_dir / f"step_{global_step:06d}"
     save_dir_step.mkdir(parents=True, exist_ok=True)
 
-    uses_vae = latent_mode and getattr(model, "vae", None) is not None
+    uses_vae = latent_mode and vae is not None
 
     if uses_vae:
+        # sanity check patchify and unpatchify
+        original_patches = model.patchify(images.permute(0, 2, 3, 1), patch_size)
+        originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
         images_device = images.to(device)
         recon_device = recon.to(device)
-        decoded_originals = model.decode(images_device, output_range="unit").cpu()
-        decoded_recon = model.decode(recon_device, output_range="unit").cpu()
+        decoded_originals = decode(vae, originals, output_range="unit").cpu()
+        decoded_recon = decode(vae, recon, output_range="unit").cpu()
         originals = decoded_originals
         reconstructions = decoded_recon
     else:
@@ -467,9 +473,6 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        model.attach_vae(vae, latent_mode=latent_mode)
-    else:
-        model.attach_vae(None, latent_mode=latent_mode)
 
     if distributed:
         ddp_kwargs: dict[str, Any] = {}
@@ -698,6 +701,7 @@ def main(cfg: DictConfig) -> None:
                         log_eval_samples(
                             global_step=global_step,
                             model=unwrap_model(model),
+                            vae=vae,
                             batch=sample_batch,
                             device=device,
                             num_patches=num_patches,

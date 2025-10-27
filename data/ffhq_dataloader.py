@@ -208,8 +208,8 @@ class ImageDataset(torch.utils.data.Dataset):
         latent_tensor = torch.from_numpy(latent_array).float()
         # inintialize as DiagonalGaussianDistribution 
         posterior = DiagonalGaussianDistribution(latent_tensor.unsqueeze(0))
-        latent_tensor = posterior.sample().mul_(0.2325)[0]  # scale to match VAE output stddev
-        return latent_tensor
+        latent_tensor = posterior.sample().mul_(0.2325)[0]  # scale to match VAE output stddev # H, W, C
+        return latent_tensor.permute(2, 0, 1)  # C, H, W
 
     def __getitem__(self, idx):
         image_path, attr_path, attr_data, rel_path = self.samples[idx]
