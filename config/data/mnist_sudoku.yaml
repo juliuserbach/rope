@@ -1,6 +1,7 @@
 name: mnist_sudoku
 dataset: data.sudoku_dataloader.SimpleMnistSudokuDataset
 data_root: ${oc.env:SUDOKU_ROOT,data/sudoku_data/datasets/mnist_sudoku}
+latent: false
 train:
   dataset:
     _target_: data.sudoku_dataloader.SimpleMnistSudokuDataset
@@ -23,6 +24,7 @@ val:
     givens_range:
       - 0
       - 0
+    mnist_resize: 16
     deterministic_eval: true
   loader:
     batch_size: ${trainer.batch_size}

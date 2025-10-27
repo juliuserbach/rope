@@ -23,7 +23,7 @@ from src import ema
 
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.vae import AutoencoderKL
-from src.utils import decode
+from src.utils import decode, fill_sudoku_patches
 
 WandbRun = Any
 
@@ -256,6 +256,7 @@ def log_eval_samples(
     amp_context: Callable[[], Any] | None = None,
     wandb_run: Optional[WandbRun] = None,
     latent_mode: bool = False,
+    given_sudoku_numbers: int | None = None,
 ) -> None:
     if save_dir is None:
         return
@@ -281,6 +282,17 @@ def log_eval_samples(
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
+    if given_sudoku_numbers is not None:
+        # fill in given numbers
+        generated_latents, generated_patches, perm = fill_sudoku_patches(
+            patch_tokens=model.patchify(images.permute(0, 2, 3, 1).contiguous(), patch_size),
+            patches_latents=model.canvas_to_latent(images.permute(0, 2, 3, 1).contiguous()),
+            permuation=perm,
+            device=device,
+            given_patches=given_sudoku_numbers,
+            img_size=img_size,
+            patch_size=patch_size,
+        )
 
     context_factory = amp_context or nullcontext
 
@@ -318,8 +330,6 @@ def log_eval_samples(
         # sanity check patchify and unpatchify
         original_patches = model.patchify(images.permute(0, 2, 3, 1), patch_size)
         originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
-        images_device = images.to(device)
-        recon_device = recon.to(device)
         decoded_originals = decode(vae, originals, output_range="unit").cpu()
         decoded_recon = decode(vae, recon, output_range="unit").cpu()
         originals = decoded_originals
@@ -448,6 +458,7 @@ def main(cfg: DictConfig) -> None:
         positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
         num_diffusion_steps=cfg.model.num_diffusion_steps,
         diffusion_depth=cfg.model.diffusion_depth,
+        diffusion_width=cfg.model.diffusion_width,
         diffusion_batch_mul=cfg.model.diffusion_batch_mul,
         use_class_conditioning=use_class_conditioning,
     ).to(device)
@@ -473,6 +484,10 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
+    else:
+        vae = None
+        if latent_mode:
+            raise ValueError("Latent mode enabled but no VAE configured.")
 
     if distributed:
         ddp_kwargs: dict[str, Any] = {}

@@ -5,6 +5,7 @@ root: ${oc.env:MNIST_ROOT,data/MNIST}
 download: true
 img_size: ${model.img_size}
 num_classes: 10
+latent: false
 train:
   dataset:
     _target_: torchvision.datasets.MNIST
