@@ -1,4 +1,7 @@
+import math
 import torch
+from contextlib import nullcontext
+from typing import Any, Callable, Optional
 
 
 def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> torch.Tensor:
@@ -55,3 +58,69 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     raise ValueError(f"Unsupported output_range '{output_range}'. Expected 'normalized' or 'unit'.")
 
 
+def fill_sudoku_patches(patch_tokens: torch.Tensor, 
+                        patches_latents: torch.Tensor,
+                        permuation: torch.Tensor,
+                        device: torch.device,
+                        given_patches, 
+                        img_size: int, 
+                        patch_size: int,
+):
+
+    batch_size, num_patches, dim_patch = patch_tokens.size()
+    generated_latents = torch.zeros(
+        batch_size, num_patches, patches_latents.size(-1), device=device, dtype=patches_latents.dtype
+    )
+    generated_patches = torch.zeros(
+        batch_size, num_patches, dim_patch, device=device, dtype=patch_tokens.dtype
+    )
+    grid_side = img_size // patch_size
+    num_patches = grid_side * grid_side
+    if grid_side * grid_side != num_patches:
+        raise ValueError("Number of patches must form a square grid.")
+    sudoku_side = 9
+    if grid_side % sudoku_side != 0:
+        raise ValueError("Patch grid resolution must be divisible by the Sudoku grid.")
+    patches_per_cell_side = grid_side // sudoku_side
+    patches_per_cell = patches_per_cell_side * patches_per_cell_side
+    given_cells = max(0, min(int(given_patches), sudoku_side * sudoku_side))
+    num_prefill = min(given_cells * patches_per_cell, num_patches)
+
+    if num_prefill > 0:
+        cell_patch_indices = torch.empty(
+            sudoku_side * sudoku_side,
+            patches_per_cell,
+            dtype=torch.long,
+            device=device,
+        )
+        idx = 0
+        for row in range(sudoku_side):
+            row_start = row * patches_per_cell_side
+            for col in range(sudoku_side):
+                col_start = col * patches_per_cell_side
+                patch_rows = torch.arange(
+                    row_start, row_start + patches_per_cell_side, device=device
+                ).unsqueeze(1)
+                patch_cols = torch.arange(
+                    col_start, col_start + patches_per_cell_side, device=device
+                ).unsqueeze(0)
+                cell_patch_indices[idx] = (patch_rows * grid_side + patch_cols).reshape(-1)
+                idx += 1
+
+        for b in range(batch_size):
+            base_perm = permuation[b].clone()
+            chosen_cells = torch.randperm(cell_patch_indices.size(0), device=device)[:given_cells]
+            prefill_indices = cell_patch_indices[chosen_cells].reshape(-1)
+            shuffle_order = torch.randperm(prefill_indices.numel(), device=device)
+            prefill_indices = prefill_indices[shuffle_order]
+            keep_mask = torch.ones(num_patches, dtype=torch.bool, device=device)
+            keep_mask[prefill_indices] = False
+            remaining = base_perm[keep_mask[base_perm]]
+            permuation[b, :num_prefill] = prefill_indices
+            permuation[b, num_prefill:] = remaining
+
+        batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
+        prefill_idx = permuation[:, :num_prefill]
+        generated_latents[:, :num_prefill, :] = patches_latents[batch_idx, prefill_idx, :]
+        generated_patches[:, :num_prefill, :] = patch_tokens[batch_idx, prefill_idx, :]
+    return generated_latents, generated_patches, permuation
