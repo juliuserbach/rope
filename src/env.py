@@ -1,5 +1,6 @@
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
+from src.vae import AutoencoderKL
 
 import lpips
 import torch
@@ -12,16 +13,26 @@ class Environment():
     """
     Reinforcement learning environment class for image generation.
     """
-    def __init__(self, generator: "ArbitraryOrderGenerator", dataloader, config):
+    def __init__(self, generator: "ArbitraryOrderGenerator", 
+                 dataloader, 
+                 vae: Optional[AutoencoderKL],
+                 device, 
+                 patch_size,
+                 image_size,
+                 config):
         self.generator = generator
         self.dataloader = dataloader
-        self.lpips_fn = lpips.LPIPS(net='alex').to(config.device)
+        self.device = device
+        self.lpips_fn = lpips.LPIPS(net='alex').to(device)
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
         self.config = config
         # sequence length for each episode (n patches to generate)
         # N_patches = H * W / patch_size**2
-        self.seq_len = (config.image_size // config.patch_size) ** 2
+        self.image_size = image_size
+        self.seq_len = (image_size // patch_size) ** 2
+        self.diffusion_reward = config["reward"].get("diffusion_reward", False)
+        self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
     
     def reset(self):
         try:
@@ -30,9 +41,9 @@ class Environment():
             self.data_iter = iter(self.dataloader)
             sample = next(self.data_iter)
 
-        gt, condition = self._split_sample(sample)
+        gt, condition = sample
 
-        device = self.config.device
+        device = self.device
         gt = gt.to(device)
         if condition is not None and hasattr(condition, "to"):
             condition = condition.to(device=device, dtype=torch.long)
@@ -48,21 +59,22 @@ class Environment():
         else:
             raise ValueError(f"Unexpected ground-truth shape {gt.shape} for image channels {img_channels}.")
 
-        gt_patches = self.generator.patchify(gt_bhwc, self.generator.patch_size)
+        # generator.patchify now expects canonical B,C,H,W - pass gt_bchw
+        gt_patches = self.generator.patchify(gt_bchw, self.generator.patch_size)
 
-        if self.config.latent and getattr(self.generator, "vae", None) is not None:
-            generator_device = next(self.generator.parameters()).device
-            gt_image_decoded = self.generator.decode(
-                gt_bchw.to(generator_device),
-                output_range="normalized",
-            ).to(gt_bchw.device)
-        else:
-            gt_image_decoded = gt_bchw
+        # if self.generator.latent and getattr(self.generator, "vae", None) is not None:
+        #     generator_device = next(self.generator.parameters()).device
+        #     gt_image_decoded = self.generator.decode(
+        #         gt_bchw.to(generator_device),
+        #         output_range="normalized",
+        #     ).to(gt_bchw.device)
+        # else:
+        gt_image_decoded = gt_bchw
 
         # mask to indicate which patches have been generated already (0 = generated, 1 = not generated)
         mask = torch.ones(batch_size, self.seq_len, device=device)
         history = torch.empty(batch_size, 0, self.generator.dim_patch, device=device)
-        history_latent = torch.empty(batch_size, 0, self.config.dim_latent, device=device)
+        history_latent = torch.empty(batch_size, 0, self.generator.dim_latent, device=device)
         history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
 
         self.mask = mask
@@ -78,45 +90,6 @@ class Environment():
         }
         return state
 
-    @staticmethod
-    def _split_sample(sample):
-        """
-        Split a dataset sample into (images, condition). Supports tuples, mappings and simple dataclasses.
-        """
-        if isinstance(sample, dict):
-            image = (
-                sample.get("image")
-                or sample.get("images")
-                or sample.get("gt")
-                or sample.get("input")
-            )
-            condition = (
-                sample.get("condition")
-                or sample.get("label")
-                or sample.get("labels")
-                or sample.get("y")
-            )
-            if image is None:
-                raise ValueError("Could not find image tensor in dataset batch.")
-            return image, condition
-
-        if isinstance(sample, (list, tuple)):
-            if not sample:
-                raise ValueError("Received empty batch from dataloader.")
-            image = sample[0]
-            condition = sample[1] if len(sample) > 1 else None
-            return image, condition
-
-        image_attr = getattr(sample, "image", None)
-        if image_attr is not None:
-            condition = getattr(sample, "condition", None)
-            if condition is None:
-                condition = getattr(sample, "label", None)
-            if condition is None:
-                condition = getattr(sample, "labels", None)
-            return image_attr, condition
-
-        return sample, None
 
     def step(self, state, action, t):
         """
@@ -152,41 +125,50 @@ class Environment():
         if flat_query_idx.ndim == 0:
             flat_query_idx = flat_query_idx.unsqueeze(0)
         mask[batch_indices, flat_query_idx] = 0
-        # update history
-        history = torch.cat([history, sampled_patch], dim=1)
-        history_latent = torch.cat([history_latent, sampled_patch_latent], dim=1)
-        history_idx = torch.cat([history_idx, query_idx], dim=1)
 
         # per-step patch reward (negative MSE of the generated tile)
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
         predicted_patch = sampled_patch.squeeze(1)
         patch_mse = torch.nn.functional.mse_loss(predicted_patch, target_patch)
-        reward = -patch_mse
+        reward = -patch_mse * self.config["reward"]["mse_weight"]
+
+        if self.diffusion_reward:
+            # compute diffusion model reward for the generated patch
+            diffusion_loss = self.generator.train_step(
+                history_latent,
+                history_idx,
+                query_idx,
+                condition=condition,
+                target=target_patch.unsqueeze(1),
+                deterministic_loss=True,
+            )
+            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+        
+        
+        # update history
+        history = torch.cat([history, sampled_patch], dim=1)
+        history_latent = torch.cat([history_latent, sampled_patch_latent], dim=1)
+        history_idx = torch.cat([history_idx, query_idx], dim=1)
 
         done = (t == self.seq_len - 1)
         if done:
-            # permute to canocical order
+            # scatter history back to spatial order and unpatchify. The generator
+            # now returns images in canonical B,C,H,W order.
             canvas = self.generator.scatter_to_canonical(history, history_idx)
             canvas = self.generator.unpatchify(
                 canvas,
                 self.generator.patch_size,
-                self.config.image_size,
-                self.config.image_size,
+                self.image_size,
+                self.image_size,
             )
             # compute reward (MSE, LPIPS, etc.) between generated image and gt
-            if self.config.latent:
-                # decode
-                canvas = self.generator.decode(canvas)
-            if canvas.ndim == 4 and canvas.shape[1] != state['gt_image'].shape[1]:
-                generated_bchw = canvas.permute(0, 3, 1, 2).contiguous()
-            else:
-                generated_bchw = canvas
+            generated_bchw = canvas  # already B,C,H,W
             mse = torch.nn.functional.mse_loss(generated_bchw, state['gt_image'])
             reward += -mse  # negative MSE as reward
-            if self.config.use_lpips:
+            if self.config.reward.lpips_weight > 0.0:
                 lpips_score = self.lpips_fn(generated_bchw, state['gt_image']).mean()
-                reward += -lpips_score  # negative LPIPS as reward
+                reward += -lpips_score * self.config.reward.lpips_weight # negative LPIPS as reward
 
         next_state = {
             'history': history,

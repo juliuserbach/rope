@@ -10,7 +10,6 @@ from __future__ import annotations
 import time
 import math
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple, Optional, Callable
 
 import hydra
@@ -64,6 +63,7 @@ def load_pretrained_generator(
         dropout=float(model_cfg.get("dropout", 0.0)),
         flash=bool(model_cfg.get("flash_attention", False)),
     )
+    print(model_cfg)
     generator = ArbitraryOrderGenerator(
         decoder=decoder,
         N_patches=num_patches,
@@ -162,11 +162,12 @@ def _prepare_history_batch(
     selection: torch.Tensor,
     dim_patch: int,
     device: torch.device,
-) -> Tuple[Tensor, Tensor]:
+) -> Tuple[Tensor, Tensor, Tensor]:
     if selection.numel() == 0:
         return (
             torch.zeros(0, 0, dim_patch, device=device),
             torch.zeros(0, 0, dtype=torch.long, device=device),
+            torch.zeros(0, 0, dtype=torch.bool, device=device),
         )
 
     selected_histories = [histories[i] for i in selection.tolist()]
@@ -177,30 +178,21 @@ def _prepare_history_batch(
     if max_len == 0:
         history_batch = torch.zeros(batch_size, 0, dim_patch, device=device)
         index_batch = torch.zeros(batch_size, 0, dtype=torch.long, device=device)
-        return history_batch, index_batch
+        mask_batch = torch.zeros(batch_size, 0, dtype=torch.bool, device=device)
+        return history_batch, index_batch, mask_batch
 
     history_batch = torch.zeros(batch_size, max_len, dim_patch, device=device)
     index_batch = torch.full((batch_size, max_len), -1, dtype=torch.long, device=device)
+    mask_batch = torch.zeros(batch_size, max_len, dtype=torch.bool, device=device)
     for row, (hist_row, idx_row) in enumerate(zip(selected_histories, selected_indices)):
-            length = hist_row.shape[0]
-            if length > 0:
-                history_batch[row, :length] = hist_row.to(device)
-                index_batch[row, :length] = idx_row.to(device)
-    return history_batch, index_batch
+        length = hist_row.shape[0]
+        if length > 0:
+            history_batch[row, :length] = hist_row.to(device)
+            index_batch[row, :length] = idx_row.to(device)
+            mask_batch[row, :length] = True
+    return history_batch, index_batch, mask_batch
 
 
-def unpatchify(patches: Tensor, patch_size: int, channels: int) -> Tensor:
-    bsz, num_patches, dim = patches.shape
-    grid = int(math.isqrt(num_patches))
-    if grid * grid != num_patches:
-        raise ValueError("Number of patches must form a square grid.")
-    if dim != patch_size * patch_size * channels:
-        raise ValueError("Patch dimension mismatch.")
-
-    patches = patches.view(bsz, grid, grid, patch_size, patch_size, channels)
-    patches = patches.permute(0, 5, 1, 3, 2, 4).contiguous()
-    images = patches.view(bsz, channels, grid * patch_size, grid * patch_size)
-    return images
 
 
 def render_policy_rollout(
@@ -210,7 +202,6 @@ def render_policy_rollout(
     meta: Dict[str, int],
     *,
     sample_mode: str = "greedy",
-    use_sparse_queries: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     device = next(generator.parameters()).device
     dtype = next(generator.parameters()).dtype
@@ -225,7 +216,7 @@ def render_policy_rollout(
     num_patches = meta["num_patches"]
     dim_patch = meta["dim_patch"]
     patch_size = meta["patch_size"]
-    img_chs = meta["img_chs"]
+    image_size = meta["image_size"]
 
     mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
     history_patches = torch.empty(batch_size, 0, dim_patch, device=device, dtype=dtype)
@@ -241,7 +232,6 @@ def render_policy_rollout(
                 history_idx,
                 mask,
                 labels,
-                use_sparse_queries=use_sparse_queries,
             )
             if sample_mode == "greedy":
                 action = torch.argmax(dist.probs, dim=-1)
@@ -263,7 +253,7 @@ def render_policy_rollout(
             history_idx = torch.cat([history_idx, query_idx], dim=1)
             mask[batch_indices, action] = False
 
-            frame = unpatchify(generated_patches, patch_size, img_chs).clamp(0.0, 1.0)
+            frame = generator.unpatchify(generated_patches, patch_size, image_size, image_size).clamp(0.0, 1.0)
             frames.append(frame.detach().cpu())
 
     if was_policy_train:
@@ -326,7 +316,8 @@ class CheckpointManager:
         self.best_mode = str(cfg.get("best_mode", "max")).lower()
         if self.best_mode not in {"max", "min"}:
             raise ValueError("checkpoint.best_mode must be 'max' or 'min'.")
-        self.save_final = bool(cfg.get("save_final", True))
+        # avoid name collision with the `save_final` method
+        self.save_final_flag = bool(cfg.get("save_final", True))
 
         self._saved_paths: List[Path] = []
         self._best_value: Optional[float] = None
@@ -359,7 +350,7 @@ class CheckpointManager:
         payload_fn: Callable[[], Dict[str, Any]],
         metrics: Dict[str, Any],
     ) -> None:
-        if not (self.enabled and self.save_final):
+        if not (self.enabled and self.save_final_flag):
             return
         payload = payload_fn()
         normalized_metrics = _normalize_metrics(metrics)
@@ -433,6 +424,7 @@ def collect_episode(
     policy: PointerPlanner,
     device: torch.device,
 ) -> Dict[str, Any]:
+    
     state = env.reset()
     batch_size = state["mask"].shape[0]
     initial_condition = state.get("condition")
@@ -551,7 +543,7 @@ def ppo_update(
             history_idx_entries.append(idx_t[b])
             mask_entries.append(mask_t[b])
 
-    mask_flat = torch.stack(mask_entries, dim=0)
+    mask_flat = torch.stack(mask_entries, dim=0) > 0
 
     mb_size = int(ppo_cfg.minibatch_size)
     clip_coef = float(ppo_cfg.clip_coef)
@@ -576,7 +568,7 @@ def ppo_update(
             if mb_idx.numel() == 0:
                 continue
 
-            history_batch, history_idx_batch = _prepare_history_batch(
+            history_batch, history_idx_batch, history_mask_batch = _prepare_history_batch(
                 history_entries,
                 history_idx_entries,
                 mb_idx,
@@ -591,7 +583,13 @@ def ppo_update(
             value_prev_mb = value_flat[mb_idx]
             condition_mb = condition_flat[mb_idx] if has_condition else None
 
-            dist_mb, value_mb = policy(history_batch, history_idx_batch, mask_batch, condition_mb)
+            dist_mb, value_mb = policy(
+                history_batch,
+                history_idx_batch,
+                mask_batch,
+                condition_mb,
+                history_mask=history_mask_batch,
+            )
             logprob_mb = dist_mb.log_prob(action_mb)
             entropy_mb = dist_mb.entropy().mean()
 
@@ -652,6 +650,8 @@ def main(cfg: DictConfig) -> None:
         device=device,
         freeze=bool(cfg.freeze_generator),
     )
+    # overwrite diffusion_batch_mul 
+    generator.diffusion_batch_mul = int(cfg.get("diffusion_batch_mul", 15))
 
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
@@ -666,7 +666,7 @@ def main(cfg: DictConfig) -> None:
         "num_patches": num_patches,
         "dim_patch": dim_patch,
         "patch_size": patch_size,
-        "img_chs": img_chs,
+        "image_size": image_size,
         "n_classes": n_classes,
         "use_class_conditioning": use_class_conditioning,
     }
@@ -679,16 +679,20 @@ def main(cfg: DictConfig) -> None:
         num_workers=int(cfg.dataloader.num_workers),
     )
 
-    env_config = SimpleNamespace(
+    # Pass the Hydra environment config directly to Environment. This keeps
+    # the original config structure (with OmegaConf features) and avoids
+    # constructing an ad-hoc SimpleNamespace which caused confusion.
+    # If Environment needs explicit overrides, pass them as separate kwargs.
+    env_config = cfg.env
+    env = Environment(
+        generator=generator,
+        dataloader=dataloader,
+        vae=None,
+        config=env_config,
         device=device,
-        batch_size=int(cfg.trainer.batch_size),
-        dim_latent=dim_latent,
-        image_size=image_size,
         patch_size=patch_size,
-        latent=bool(cfg.env.latent),
-        use_lpips=bool(cfg.env.use_lpips),
-    )
-    env = Environment(generator=generator, dataloader=dataloader, config=env_config)
+        image_size=image_size,
+        )
 
     policy = instantiate(
         cfg.policy,
@@ -733,7 +737,8 @@ def main(cfg: DictConfig) -> None:
 
     for update_idx in range(1, int(cfg.ppo.total_updates) + 1):
         start_time = time.perf_counter()
-        trajectory = collect_episode(env, policy, device)
+        with torch.no_grad():
+            trajectory = collect_episode(env, policy, device)
         collection_time = time.perf_counter() - start_time
 
         rewards = trajectory["rewards"]
@@ -791,7 +796,6 @@ def main(cfg: DictConfig) -> None:
                         render_labels,
                         meta,
                         sample_mode=qual_mode,
-                        use_sparse_queries=True,
                     )
                     if frame_stack is not None and qual_dir is not None:
                         for sample_idx in range(min(qual_num, frame_stack.shape[1])):

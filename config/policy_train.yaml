@@ -21,7 +21,7 @@ save_policy:
 ppo:
   total_updates: 1000
   ppo_epochs: 4
-  minibatch_size: 256
+  minibatch_size: 128
   lr: 3e-4
   clip_coef: 0.5
   gamma: 1.

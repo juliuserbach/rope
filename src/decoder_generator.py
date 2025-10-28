@@ -38,12 +38,14 @@ class ArbitraryOrderDecoder(nn.Module):
             ))
 
     def forward(
-        self, 
+        self,
         x: Tensor,
         context: Tensor,
         *,
         attn_mask: Optional[Tensor] = None,
-        return_attn: bool = False
+        mask: Optional[Tensor] = None,
+        context_mask: Optional[Tensor] = None,
+        return_attn: bool = False,
     ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
         """
         Args:
@@ -64,7 +66,9 @@ class ArbitraryOrderDecoder(nn.Module):
                 x,
                 context,
                 attn_mask=attn_mask,
-                record_attn=return_attn
+                mask=mask,
+                context_mask=context_mask,
+                record_attn=return_attn,
             )
             if return_attn:
                 attn_intermediates.append(intermediates)
@@ -113,11 +117,15 @@ class _DecoderBlock(nn.Module):
         context: Tensor,
         *,
         attn_mask: Optional[Tensor],
-        record_attn: bool=False
+        mask: Optional[Tensor],
+        context_mask: Optional[Tensor],
+        record_attn: bool = False,
     ) -> Tuple[Tensor, Optional[Intermediates]]:
         # Cross-attention
         attn_inputs = dict(
             context=context,
+            mask=mask,
+            context_mask=context_mask,
             attn_mask=attn_mask,
             return_intermediates=record_attn,
         )
@@ -157,7 +165,6 @@ class ArbitraryOrderGenerator(nn.Module):
         diffusion_width: int = 128,
         diffusion_batch_mul: int = 4,
         use_class_conditioning: bool = True,
-        vae: Optional[AutoencoderKL] = None,
     ):
         super().__init__()
         self.decoder = decoder
@@ -167,7 +174,6 @@ class ArbitraryOrderGenerator(nn.Module):
         self.diffusion_batch_mul = diffusion_batch_mul
         self.n_classes = int(n_classes)
         self.use_class_conditioning = bool(use_class_conditioning)
-        self.vae: Optional[AutoencoderKL] = vae
 
         pos_embed_type = positional_embedding.lower()
         if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
@@ -202,71 +208,6 @@ class ArbitraryOrderGenerator(nn.Module):
         self.latent_mode = False
         self._vae_device = None
 
-    # def attach_vae(self, vae: Optional[AutoencoderKL], *, latent_mode: Optional[bool] = None) -> None:
-    #     """
-    #     Attach a (frozen) VAE for decoding cached latents back to pixel space.
-    #     """
-    #     self.vae = vae
-    #     if vae is not None:
-    #         self._vae_device = next(vae.parameters()).device
-    #     else:
-    #         self._vae_device = None
-    #     if latent_mode is not None:
-    #         self.latent_mode = bool(latent_mode)
-
-    # def decode(self, latent: torch.Tensor, *, output_range: str = "normalized") -> torch.Tensor:
-    #     """
-    #     Decode VAE latents back to images.
-
-    #     Args:
-    #         latent: Tensor of shape (B, C, H, W) or (B, H, W, C) with channels equal to the VAE embed_dim.
-    #         output_range: "normalized" for [-1, 1], "unit" for [0, 1].
-    #     Returns:
-    #         Decoded images as (B, C, H, W) in the requested range.
-    #     """
-    #     if self.vae is None:
-    #         raise RuntimeError("VAE is not attached; cannot decode latents.")
-    #     if latent.ndim != 4:
-    #         raise ValueError(f"Expected 4D latent tensor, got shape {latent.shape}.")
-
-    #     # accept either channels-first or channels-last layout
-    #     if latent.shape[1] == self.vae.embed_dim:
-    #         z = latent
-    #     elif latent.shape[-1] == self.vae.embed_dim:
-    #         z = latent.permute(0, 3, 1, 2).contiguous()
-    #     else:
-    #         raise ValueError(
-    #             f"Latent tensor channel dimension ({latent.shape[1]} or {latent.shape[-1]}) "
-    #             f"does not match VAE embed_dim ({self.vae.embed_dim})."
-    #         )
-
-    #     target_device = latent.device
-    #     vae_device = self._vae_device or next(self.vae.parameters()).device
-    #     if z.device != vae_device:
-    #         z = z.to(vae_device)
-
-    #     with torch.no_grad():
-    #         # iterate through slices of the batch if necessary to fit in memory
-    #         max_batch_size = 64  # adjust based on memory constraints
-    #         if z.shape[0] <= max_batch_size:
-    #             decoded = self.vae.decode(z / 0.2325)
-    #         else:
-    #             decoded_slices = []
-    #             for i in range(0, z.shape[0], max_batch_size):
-    #                 z_slice = z[i:i + max_batch_size]
-    #                 decoded_slice = self.vae.decode(z_slice / 0.2325)
-    #                 decoded_slices.append(decoded_slice)
-    #             decoded = torch.cat(decoded_slices, dim=0)
-
-    #     if decoded.device != target_device:
-    #         decoded = decoded.to(target_device)
-
-    #     if output_range == "normalized":
-    #         return decoded
-    #     if output_range == "unit":
-    #         return torch.clamp((decoded + 1.0) * 0.5, 0.0, 1.0)
-    #     raise ValueError(f"Unsupported output_range '{output_range}'. Expected 'normalized' or 'unit'.")
-
     @staticmethod
     def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
         position = torch.arange(num_positions, dtype=torch.float32).unsqueeze(1)
@@ -284,16 +225,20 @@ class ArbitraryOrderGenerator(nn.Module):
 
     def patchify(self, canvas, patch_size):
         """
-        Args: Canvas of shape (B, H, W, C)
+        Args: Canvas of shape (B, C, H, W)
         Returns: Patches of shape (B, N_patches, patch_size*patch_size*C)
+
+        Implementation detail: We internally rearrange to (B, H, W, C) to extract
+        patches in spatial order, then flatten to (B, N_patches, dim_patch).
         """
-        B, H, W, C = canvas.shape
+        B, C, H, W = canvas.shape
         assert H % patch_size == 0 and W % patch_size == 0, "Image dimensions must be divisible by patch size."
         h_patches = H // patch_size
         w_patches = W // patch_size
-        # Rearrange into (B, h, w, patch_size, patch_size, C) before flattening so unpatchify can invert this.
+        # Move channels to the last axis so we can slice spatial patches easily: (B, H, W, C)
+        canvas_bhwc = canvas.permute(0, 2, 3, 1).contiguous()
         patches = (
-            canvas.view(B, h_patches, patch_size, w_patches, patch_size, C)
+            canvas_bhwc.view(B, h_patches, patch_size, w_patches, patch_size, C)
             .permute(0, 1, 3, 2, 4, 5)
             .contiguous()
         )
@@ -310,7 +255,7 @@ class ArbitraryOrderGenerator(nn.Module):
     def unpatchify(self, patches, patch_size, H, W):
         """
         Args: patches of shape (B, N_patches, patch_size*patch_size*C)
-        Returns: canvas of shape (B, H, W, C)
+        Returns: canvas of shape (B, C, H, W)
         """
         B, N_patches, _ = patches.shape
         assert H % patch_size == 0 and W % patch_size == 0
@@ -321,12 +266,14 @@ class ArbitraryOrderGenerator(nn.Module):
         C = patches.shape[-1] // (patch_size * patch_size)
         patches = patches.view(B, h_patches, w_patches, patch_size, patch_size, C)
         patches = patches.permute(0, 1, 3, 2, 4, 5).contiguous()
-        canvas = patches.view(B, H, W, C)
-        return canvas
+        canvas_bhwc = patches.view(B, H, W, C)
+        # return canonical order B, C, H, W
+        canvas_bchw = canvas_bhwc.permute(0, 3, 1, 2).contiguous()
+        return canvas_bchw
     
     def canvas_to_latent(self, canvas, mask=None):
         """
-        Args: Canvas of shape (B, H, W, C)
+        Args: Canvas of shape (B, C, H, W)
               mask: Optional mask of shape (B, N_patches) indicating which patches to include (0 = include/already generated, 1 = exclude/not generated)
         Returns: Patch latents of shape (B, N_patches, dim_latent)
         """
@@ -379,7 +326,7 @@ class ArbitraryOrderGenerator(nn.Module):
         )  # (B, N_patches, dim_latent)
         return decoder_out
         
-    def train_step(self, history, history_idx, query_idx, condition, target):
+    def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False):
         """
         Compute the diffusion loss for the given inputs.
         Args:
@@ -407,7 +354,8 @@ class ArbitraryOrderGenerator(nn.Module):
         loss = self.flow_head(
             target=target,
             z=decoder_out,
-            loss_weight=None
+            loss_weight=None,
+            deterministic=deterministic_loss,
         )
         return loss
     

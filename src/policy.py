@@ -12,7 +12,7 @@ from collections import OrderedDict
 import einops
 from einops.layers.torch import Rearrange
 from torch.distributions.categorical import Categorical
-from typing import List
+from typing import Any, List, Optional, Tuple
 from src.decoder_generator import ArbitraryOrderDecoder
 
 
@@ -121,69 +121,71 @@ class PointerPlanner(nn.Module):
         return self.sinusoidal_positions[indices]
 
     
-    def forward(self, history, history_idx, mask, condition, *, use_sparse_queries: bool = False):
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        **_: Any,
+    ) -> Tuple[Categorical, torch.Tensor]:
         """
-        history: (B, L, dim_patch) observed patches in generation order
-        history_idx: (B, L) long indices of observed patches (use -1 for padding)
-        mask: (B, N_patches) bool, True = unobserved
-        condition: optional class labels 
-        returns: dist (masked categorical), value (B,)
+        Args:
+            history: (B, L, dim_patch) padded history patches.
+            history_idx: (B, L) padded indices for history entries (unused positions set to -1).
+            candidate_mask: (B, N) bool tensor, True where the patch is still available.
+            condition: optional class labels.
+            history_mask: optional (B, L) bool mask indicating valid history slots.
+        Returns:
+            dist: masked categorical distribution over patches.
+            value: (B,) state-value estimates.
         """
-        B, L, _ = history.shape
-        device = history.device
-        N = mask.shape[1]
 
+        device = history.device
+        B = history.shape[0]
         pointer_d = self.mask_token.size(-1)
 
-        if L > 0:
-            history_proj = self.in_proj(history)  # (B, L, pointer_d)
-            history_pos = self._positional_lookup(history_idx.clamp(min=0))
-            history_valid = (history_idx >= 0).unsqueeze(-1)
-            history_context = (history_proj + history_pos) * history_valid
-        else:
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        if history.shape[1] == 0:
             history_context = history.new_zeros(B, 0, pointer_d)
-        if condition is not None:
-            class_emb = self.class_token(condition).unsqueeze(1)  # (B, 1, pointer_d)
-            history_context = torch.cat([class_emb, history_context], dim=1)  # (B, L+1, pointer_d)
-
-        position_ids = torch.arange(N, device=device, dtype=torch.long).unsqueeze(0).expand(B, -1)
-        candidate_mask = mask.to(torch.bool)
-
-        if use_sparse_queries:
-            avail_counts = candidate_mask.sum(dim=1)
-            max_len = int(avail_counts.max().item())
-            if max_len == 0:
-                raise RuntimeError("PointerPlanner received a state with no available candidates.")
-
-            base_token = self.mask_token[0, 0].unsqueeze(0)  # (1, pointer_d)
-            candidate_queries = torch.zeros(B, max_len, pointer_d, device=device, dtype=history_context.dtype)
-            full_feats = torch.zeros(B, N, pointer_d, device=device, dtype=history_context.dtype)
-            positions_list: List[torch.Tensor] = []
-
-            for b in range(B):
-                pos_b = position_ids[b][candidate_mask[b]]
-                positions_list.append(pos_b)
-                len_b = pos_b.numel()
-                if len_b == 0:
-                    continue
-                pos_embed = self._positional_lookup(pos_b)
-                candidate_queries[b, :len_b] = base_token.expand(len_b, -1) + pos_embed
-
-            cand_feats, _ = self.encoder(candidate_queries, history_context)
-
-            for b, pos_b in enumerate(positions_list):
-                len_b = pos_b.numel()
-                if len_b == 0:
-                    continue
-                full_feats[b, pos_b] = cand_feats[b, :len_b]
-
-            cand_feats = full_feats
+            context_mask = history_mask
         else:
-            query_pos = self._positional_lookup(position_ids)
-            candidate_queries = self.mask_token.expand(B, N, -1) + query_pos
-            cand_feats, _ = self.encoder(candidate_queries, history_context)
+            history_proj = self.in_proj(history)
+            safe_idx = history_idx.clamp(min=0)
+            history_pos = self._positional_lookup(safe_idx)
+            history_context = history_proj + history_pos
+            history_context = torch.where(
+                history_mask.unsqueeze(-1),
+                history_context,
+                torch.zeros_like(history_context),
+            )
+            context_mask = history_mask
 
-        dist, value = self.pointer_policy(cand_feats, mask)
+        if condition is not None and self.use_class_conditioning:
+            class_emb = self.class_token(condition).unsqueeze(1)
+            history_context = torch.cat([class_emb, history_context], dim=1)
+            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
+            context_mask = torch.cat([class_mask, context_mask], dim=1)
+
+        candidate_mask = candidate_mask.to(torch.bool)
+        num_candidates = candidate_mask.shape[1]
+        position_ids = torch.arange(num_candidates, device=device, dtype=torch.long).unsqueeze(0).expand(B, -1)
+        candidate_pos = self._positional_lookup(position_ids)
+        mask_token = self.mask_token.expand(B, num_candidates, pointer_d)
+        candidate_queries = mask_token + candidate_pos
+        candidate_queries = candidate_queries * candidate_mask.unsqueeze(-1).to(candidate_queries.dtype)
+
+        encoded, _ = self.encoder(
+            x=candidate_queries,
+            context=history_context,
+            context_mask=context_mask,
+        )
+        dist, value = self.pointer_policy(encoded, candidate_mask)
         return dist, value
             
     

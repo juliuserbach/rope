@@ -30,12 +30,19 @@ class FlowMatchLoss(nn.Module):
         loss = ((model_out - u) ** 2)
         return loss.mean(dim=-1)  # mean over channels
     
-    def forward(self, target, z, loss_weight):
+    def forward(self, target, z, loss_weight, deterministic=False):
         """
         In case a loss_weight is provided it is used to weight the loss per element.
         """
         # sample t
-        t = torch.rand(target.shape[0], 1, device=target.device)
+        if deterministic:
+            # repeat along batch dimension self.num_sampling_steps times
+            t = torch.linspace(0.0, 1.0, self.num_sampling_steps+2, device=target.device)[1:-1]  # exclude 0 and 1
+            t = t.unsqueeze(1).repeat(1, target.shape[0]).view(-1, 1)
+            target = target.repeat(self.num_sampling_steps, 1).view(-1, target.shape[1])
+            z = z.repeat(self.num_sampling_steps, 1).view(-1, z.shape[1])
+        else:
+            t = torch.rand(target.shape[0], 1, device=target.device)
         loss = self.flow_step(target, t, z)
         if loss_weight is not None:
             loss = (loss * loss_weight).sum() / loss_weight.sum().clamp_min(1.0)

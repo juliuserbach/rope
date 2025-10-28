@@ -3,50 +3,51 @@ Entry point for generator pre-training experiments.
 Uses Hydra to compose hierarchical configuration files under the config/ tree.
 """
 
-import math
-import os
-from pathlib import Path
-from typing import Any, Callable, Optional
+@torch.no_grad()
+def evaluate(
+    model: ArbitraryOrderGenerator,
+    loader: DataLoader,
+    device: torch.device,
+    num_patches: int,
+    dim_patch: int,
+    amp_context: Callable[[], Any] | None = None,
+) -> float:
+    model.eval()
+    total_loss = 0.0
+    total_batches = 0
+    use_class_conditioning = getattr(model, "use_class_conditioning", True)
 
-from contextlib import nullcontext
-import hydra
-from omegaconf import DictConfig, OmegaConf
-import torch
-import torch.distributed as dist
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
-from torchvision.utils import save_image
-import wandb
-from hydra.utils import instantiate
-from src import ema
+    for batch in loader:
+        images, labels = batch
+        images = images.to(device)
+        if labels is not None:
+            labels = labels.to(device=device, dtype=torch.long)
+        elif use_class_conditioning:
+            raise ValueError("Class conditioning enabled but dataset did not provide labels.")
 
-from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
-from src.vae import AutoencoderKL
-from src.utils import decode, fill_sudoku_patches
+        context_factory = amp_context or nullcontext
+        with context_factory():
+            # images are canonical B,C,H,W; pass directly to canvas helpers
+            canvas = images.contiguous()
+            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
+            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
 
-WandbRun = Any
+            perm = sample_permutations(images.size(0), num_patches, device)
+            ordered_latents = gather_by_permutation(patch_latents, perm)
+            ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
+            loss = model.train_step(
+                history=ordered_latents,
+                history_idx=perm,
+                query_idx=perm,
+                condition=labels,
+                target=ordered_tokens,
+            )
+        total_loss += loss.float().item()
+        total_batches += 1
 
-def init_distributed() -> tuple[bool, int, int, int]:
-    """
-    Initialise torch.distributed if the launch environment defines a multi-process world.
-
-    Returns:
-        is_distributed, global_rank, world_size, local_rank.
-    """
-    if not dist.is_available():
-        return False, 0, 1, 0
-
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if world_size <= 1:
-        return False, 0, 1, int(os.environ.get("LOCAL_RANK", "0"))
-
-    if dist.is_initialized():
-        rank = dist.get_rank()
-        local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
-        return True, rank, dist.get_world_size(), local_rank
-
+    model.train()
+    return total_loss / max(total_batches, 1)
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
     backend = "nccl" if torch.cuda.is_available() else "gloo"
@@ -218,7 +219,8 @@ def evaluate(
 
         context_factory = amp_context or nullcontext
         with context_factory():
-            canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
+            # images are canonical B,C,H,W; pass directly
+            canvas = images.contiguous()
             patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
             patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
 
@@ -285,8 +287,8 @@ def log_eval_samples(
     if given_sudoku_numbers is not None:
         # fill in given numbers
         generated_latents, generated_patches, perm = fill_sudoku_patches(
-            patch_tokens=model.patchify(images.permute(0, 2, 3, 1).contiguous(), patch_size),
-            patches_latents=model.canvas_to_latent(images.permute(0, 2, 3, 1).contiguous()),
+            patch_tokens=model.patchify(images.contiguous(), patch_size),
+            patches_latents=model.canvas_to_latent(images.contiguous()),
             permuation=perm,
             device=device,
             given_patches=given_sudoku_numbers,
@@ -327,8 +329,8 @@ def log_eval_samples(
     uses_vae = latent_mode and vae is not None
 
     if uses_vae:
-        # sanity check patchify and unpatchify
-        original_patches = model.patchify(images.permute(0, 2, 3, 1), patch_size)
+        # sanity check patchify and unpatchify using canonical B,C,H,W images
+        original_patches = model.patchify(images.contiguous(), patch_size)
         originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
         decoded_originals = decode(vae, originals, output_range="unit").cpu()
         decoded_recon = decode(vae, recon, output_range="unit").cpu()
@@ -336,13 +338,11 @@ def log_eval_samples(
         reconstructions = decoded_recon
     else:
         # sanity check patchify and unpatchify
-        original_patches = model.patchify(images.permute(0, 2, 3, 1).contiguous(), patch_size)
+        original_patches = model.patchify(images.contiguous(), patch_size)
         originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
         reconstructions = recon.cpu().clone()
         originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
         reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
-        originals = originals.permute(0, 3, 1, 2).contiguous()
-        reconstructions = reconstructions.permute(0, 3, 1, 2).contiguous()
 
     logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
     for idx in range(num_to_save):
@@ -657,7 +657,8 @@ def main(cfg: DictConfig) -> None:
         module_ref = unwrap_model(model)
 
         with amp_context():
-            canvas = images.permute(0, 2, 3, 1).contiguous()  # (B, H, W, C)
+            # images are B,C,H,W; pass directly
+            canvas = images.contiguous()
             patch_latents = module_ref.canvas_to_latent(canvas)     # (B, N, D)
             patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
