@@ -207,6 +207,7 @@ def evaluate(
     latent_mode: bool = False,
     real_dataset_path: Optional[Path] = None,
     amp_context: Callable[[], Any] | None = None,
+    metrics: Optional[dict[str, float]] = None,
 ) -> dict[str, float]:
     model.eval()
     total_loss = 0.0
@@ -216,18 +217,21 @@ def evaluate(
 
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
-    metrics = fid_eval.evaluate_fid_combined(
-        planner=RandomPlanner(),
-        generator=model,
-        vae=vae,
-        device=device,
-        num_images=50000,
-        batch_size=16,
-        num_classes=model.n_classes,
-        tmp_dir="fid_eval_tmp",
-        fid_statistics_file=None,
-        real_dataset_path=real_dataset_path,
-    )
+    if "fid" in metrics or "inception_score" in metrics:
+        _metrics = fid_eval.evaluate_fid_combined(
+            planner=RandomPlanner(),
+            generator=model,
+            vae=vae,
+            device=device,
+            num_images=50000,
+            batch_size=16,
+            num_classes=model.n_classes,
+            tmp_dir="fid_eval_tmp",
+            fid_statistics_file=None,
+            real_dataset_path=real_dataset_path,
+        )
+        metrics["fid"] = _metrics.get("fid", float("nan"))
+        metrics["inception_score"] = _metrics.get("inception_score", float("nan"))
     model.train()
     return metrics
 
@@ -272,7 +276,6 @@ def log_eval_samples(
 
     perm = sample_permutations(batch_size, num_patches, device)
     param_dtype = next(model.parameters()).dtype
-    latent_dtype = param_dtype
     patch_dtype = param_dtype
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
@@ -280,9 +283,8 @@ def log_eval_samples(
     if given_sudoku_numbers is not None:
         images, label = batch
         # fill in given numbers
-        generated_latents, generated_patches, perm = fill_sudoku_patches(
+        generated_patches, perm, num_prefill = fill_sudoku_patches(
             patch_tokens=model.patchify(images.contiguous(), patch_size),
-            patches_latents=model.canvas_to_latent(images.contiguous()),
             permuation=perm,
             device=device,
             given_patches=given_sudoku_numbers,
@@ -293,7 +295,7 @@ def log_eval_samples(
     context_factory = amp_context or nullcontext
 
     with context_factory():
-        for seq_idx in range(num_patches):
+        for seq_idx in range(num_prefill, num_patches):
             history = generated_patches[:, :seq_idx, :]
             history_indices = perm[:, :seq_idx]
             query_indices = perm[:, seq_idx: seq_idx + 1]
@@ -709,15 +711,29 @@ def main(cfg: DictConfig) -> None:
                 latent_mode=latent_mode,
                 real_dataset_path=fid_reference_path,
                 amp_context=amp_context,
+                metrics=cfg.trainer.get("eval_metrics", {}),
             )
             fid = metrics.get("fid", None)
             inception_score = metrics.get("isc", None)
             if is_main_process:
-                print(f"[Eval] Step {global_step}: FID = {fid:.6f}, Inception Score = {inception_score:.6f}")
+                if fid is not None:
+                    print(f"[Eval] Step {global_step}: FID = {fid:.6f}")
+                if inception_score is not None:
+                    print(f"[Eval] Step {global_step}: Inception Score = {inception_score:.6f}")
                 if wandb_run is not None:
-                    wandb_run.log({"eval/FID": fid}, step=global_step)
-                    wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
+                    if fid is not None:
+                        wandb_run.log({"eval/FID": fid}, step=global_step)
+                    if inception_score is not None:
+                        wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
                 if num_eval_images > 0:
+                    # if sudoku, pass a batch with given numbers
+                    given_sudoku_numbers = None
+                    # check if val dataset config has given_numbers field
+                    given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
+                    try:
+                        batch = next(iter(val_loader))
+                    except Exception:
+                        batch = None
                     log_eval_samples(
                         global_step=global_step,
                         model=unwrap_model(model),
@@ -730,10 +746,12 @@ def main(cfg: DictConfig) -> None:
                         save_dir=samples_dir,
                         num_images=num_eval_images,
                         batch_size=4,
+                        batch=batch,
                         num_classes=model.n_classes,
                         amp_context=amp_context,
                         wandb_run=wandb_run,
                         latent_mode=latent_mode,
+                        given_sudoku_numbers=given_sudoku_numbers,
                     )
 
                 # restore original (non-EMA) parameters so training continues

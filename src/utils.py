@@ -58,26 +58,48 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     raise ValueError(f"Unsupported output_range '{output_range}'. Expected 'normalized' or 'unit'.")
 
 
-def fill_sudoku_patches(patch_tokens: torch.Tensor, 
-                        patches_latents: torch.Tensor,
-                        permuation: torch.Tensor,
-                        device: torch.device,
-                        given_patches, 
-                        img_size: int, 
-                        patch_size: int,
+def fill_sudoku_patches(
+    patch_tokens: torch.Tensor,
+    permuation: torch.Tensor,
+    device: torch.device,
+    given_patches,
+    img_size: int,
+    patch_size: int,
 ):
+    target_device = permuation.device
+    if device != target_device:
+        device = target_device
 
-    batch_size, num_patches, dim_patch = patch_tokens.size()
-    generated_latents = torch.zeros(
-        batch_size, num_patches, patches_latents.size(-1), device=device, dtype=patches_latents.dtype
-    )
+    tokens_batch, num_patches, dim_patch = patch_tokens.size()
+    perm_batch = permuation.size(0)
+
+    if perm_batch > tokens_batch:
+        raise ValueError(
+            f"Permutation batch size ({perm_batch}) cannot exceed patch token batch size ({tokens_batch})."
+        )
+    if perm_batch < tokens_batch:
+        # Align patch tokens with the number of permutations we will process.
+        patch_tokens = patch_tokens[:perm_batch]
+        tokens_batch = perm_batch
+
+    if patch_tokens.device != device:
+        patch_tokens = patch_tokens.to(device)
+
+    batch_size = tokens_batch
+    if permuation.size(1) != num_patches:
+        raise ValueError(
+            f"Permutation length ({permuation.size(1)}) does not match number of patches ({num_patches})."
+        )
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_tokens.dtype
     )
+
     grid_side = img_size // patch_size
-    num_patches = grid_side * grid_side
-    if grid_side * grid_side != num_patches:
-        raise ValueError("Number of patches must form a square grid.")
+    expected_patches = grid_side * grid_side
+    if num_patches != expected_patches:
+        raise ValueError(
+            f"Number of patches ({num_patches}) does not form a square grid of side {grid_side}."
+        )
     sudoku_side = 9
     if grid_side % sudoku_side != 0:
         raise ValueError("Patch grid resolution must be divisible by the Sudoku grid.")
@@ -121,6 +143,5 @@ def fill_sudoku_patches(patch_tokens: torch.Tensor,
 
         batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
         prefill_idx = permuation[:, :num_prefill]
-        generated_latents[:, :num_prefill, :] = patches_latents[batch_idx, prefill_idx, :]
         generated_patches[:, :num_prefill, :] = patch_tokens[batch_idx, prefill_idx, :]
-    return generated_latents, generated_patches, permuation
+    return generated_patches, permuation, num_prefill
