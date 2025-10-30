@@ -2,6 +2,7 @@ name: ffhq256
 root: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images1024x1024}
 attributes_root: ${oc.env:FFHQ_ATTR_ROOT,data/FFHQ/json}
 latents_root: ${oc.env:FFHQ_LATENTS_ROOT,data/FFHQ_latents}
+fid_dataset: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images256x256}
 latent: true
 train:
   dataset:
@@ -10,7 +11,7 @@ train:
     attributes_folder: ${data.attributes_root}
     resolution: ${model.img_size}
     load_latents: ${data.latent}
-    latents_folder: ${data.latents_root}/train
+    latents_folder: ${data.latents_root}
     latents_key: moments
     latents_flip_key: moments_flip
     latents_random_flip: true
@@ -30,22 +31,4 @@ train:
     batch_size: ${trainer.batch_size}
     shuffle: true
     drop_last: true
-    num_workers: ${trainer.num_workers}
-val:
-  dataset:
-    _target_: data.ffhq_dataloader.ImageDataset
-    folder: ${data.root}
-    attributes_folder: ${data.attributes_root}
-    resolution: ${model.img_size}
-    load_latents: ${data.latent}
-    latents_folder: ${data.latents_root}/val
-    latents_key: moments
-    latents_flip_key: moments_flip
-    latents_random_flip: false
-    latent_transform: null
-    transform: ${data.train.dataset.transform}
-  loader:
-    batch_size: ${trainer.batch_size}
-    shuffle: false
-    drop_last: false
     num_workers: ${trainer.num_workers}

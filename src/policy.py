@@ -173,19 +173,96 @@ class PointerPlanner(nn.Module):
             context_mask = torch.cat([class_mask, context_mask], dim=1)
 
         candidate_mask = candidate_mask.to(torch.bool)
-        num_candidates = candidate_mask.shape[1]
-        position_ids = torch.arange(num_candidates, device=device, dtype=torch.long).unsqueeze(0).expand(B, -1)
-        candidate_pos = self._positional_lookup(position_ids)
-        mask_token = self.mask_token.expand(B, num_candidates, pointer_d)
+        candidate_counts = candidate_mask.sum(dim=1, dtype=torch.long)
+        max_candidates = int(candidate_counts.max().item())
+        if max_candidates == 0:
+            raise RuntimeError("PointerPlanner received a batch with no valid candidate patches.")
+
+        candidate_indices = torch.full(
+            (B, max_candidates),
+            fill_value=-1,
+            dtype=torch.long,
+            device=device,
+        )
+
+        batch_idx, row_idx = candidate_mask.nonzero(as_tuple=True)
+        if batch_idx.numel() > 0:
+            offset_chunks = [torch.arange(int(c.item()), device=device) for c in candidate_counts.tolist()]
+            offsets = torch.cat(offset_chunks) if offset_chunks else torch.empty(0, device=device, dtype=torch.long)
+            candidate_indices[batch_idx, offsets] = row_idx
+
+        valid_candidate_mask = candidate_indices >= 0
+        safe_candidate_indices = candidate_indices.clamp(min=0)
+
+        candidate_pos = self._positional_lookup(safe_candidate_indices)
+        mask_token = self.mask_token.expand(B, max_candidates, pointer_d)
         candidate_queries = mask_token + candidate_pos
-        candidate_queries = candidate_queries * candidate_mask.unsqueeze(-1).to(candidate_queries.dtype)
+        candidate_queries = torch.where(
+            valid_candidate_mask.unsqueeze(-1),
+            candidate_queries,
+            torch.zeros_like(candidate_queries),
+        )
 
         encoded, _ = self.encoder(
             x=candidate_queries,
             context=history_context,
+            mask=valid_candidate_mask,
             context_mask=context_mask,
         )
-        dist, value = self.pointer_policy(encoded, candidate_mask)
+
+        encoded_full = torch.zeros(
+            B,
+            candidate_mask.shape[1],
+            pointer_d,
+            device=device,
+            dtype=encoded.dtype,
+        )
+        for b in range(B):
+            valid_count = int(candidate_counts[b].item())
+            if valid_count == 0:
+                continue
+            indices = candidate_indices[b, :valid_count]
+            encoded_full[b, indices] = encoded[b, :valid_count]
+
+        dist, value = self.pointer_policy(encoded_full, candidate_mask)
         return dist, value
             
     
+class RandomPlanner(nn.Module):
+    """ Planner that selects patches uniformly at random.
+    """
+    def __init__(self):
+        super().__init__()
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        **_: Any,
+    ) -> Tuple[Categorical, torch.Tensor]:
+        """
+        Args:
+            history: (B, L, dim_patch) padded history patches.
+            history_idx: (B, L) padded indices for history entries (unused positions set to -1).
+            candidate_mask: (B, N) bool tensor, True where the patch is still available.
+            condition: optional class labels.
+            history_mask: optional (B, L) bool mask indicating valid history slots.
+        Returns:
+            dist: masked categorical distribution over patches.
+            value: (B,) state-value estimates (always zero).
+        """
+        device = history.device
+        B = history.shape[0]
+
+        candidate_mask = candidate_mask.to(torch.bool)
+        dist = Categorical(logits=torch.where(
+            candidate_mask,
+            torch.zeros_like(candidate_mask, dtype=torch.float32),
+            torch.full_like(candidate_mask, float("-inf"), dtype=torch.float32),
+        ))
+        value = torch.zeros(B, device=device, dtype=torch.float32)
+        return dist, value

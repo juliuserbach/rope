@@ -2,52 +2,52 @@
 Entry point for generator pre-training experiments.
 Uses Hydra to compose hierarchical configuration files under the config/ tree.
 """
+import math
+import os
+from pathlib import Path
+from typing import Any, Callable, Optional
 
-@torch.no_grad()
-def evaluate(
-    model: ArbitraryOrderGenerator,
-    loader: DataLoader,
-    device: torch.device,
-    num_patches: int,
-    dim_patch: int,
-    amp_context: Callable[[], Any] | None = None,
-) -> float:
-    model.eval()
-    total_loss = 0.0
-    total_batches = 0
-    use_class_conditioning = getattr(model, "use_class_conditioning", True)
+from contextlib import nullcontext
+import hydra
+from omegaconf import DictConfig, OmegaConf
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+from torchvision.utils import save_image
+import wandb
+from hydra.utils import instantiate, to_absolute_path
+from src import ema
 
-    for batch in loader:
-        images, labels = batch
-        images = images.to(device)
-        if labels is not None:
-            labels = labels.to(device=device, dtype=torch.long)
-        elif use_class_conditioning:
-            raise ValueError("Class conditioning enabled but dataset did not provide labels.")
+from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.vae import AutoencoderKL
+from src.utils import decode, fill_sudoku_patches
+from src import fid_eval
+from src.policy import RandomPlanner
 
-        context_factory = amp_context or nullcontext
-        with context_factory():
-            # images are canonical B,C,H,W; pass directly to canvas helpers
-            canvas = images.contiguous()
-            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
-            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
+WandbRun = Any
 
-            perm = sample_permutations(images.size(0), num_patches, device)
-            ordered_latents = gather_by_permutation(patch_latents, perm)
-            ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
-            loss = model.train_step(
-                history=ordered_latents,
-                history_idx=perm,
-                query_idx=perm,
-                condition=labels,
-                target=ordered_tokens,
-            )
-        total_loss += loss.float().item()
-        total_batches += 1
+def init_distributed() -> tuple[bool, int, int, int]:
+    """
+    Initialise torch.distributed if the launch environment defines a multi-process world.
 
-    model.train()
-    return total_loss / max(total_batches, 1)
+    Returns:
+        is_distributed, global_rank, world_size, local_rank.
+    """
+    if not dist.is_available():
+        return False, 0, 1, 0
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return False, 0, 1, int(os.environ.get("LOCAL_RANK", "0"))
+
+    if dist.is_initialized():
+        rank = dist.get_rank()
+        local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
+        return True, rank, dist.get_world_size(), local_rank
+
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
     backend = "nccl" if torch.cuda.is_available() else "gloo"
@@ -202,6 +202,7 @@ def evaluate(
     device: torch.device,
     num_patches: int,
     dim_patch: int,
+    real_dataset_path: Optional[Path] = None,
     amp_context: Callable[[], Any] | None = None,
 ) -> float:
     model.eval()
@@ -209,38 +210,21 @@ def evaluate(
     total_batches = 0
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
 
-    for batch in loader:
-        images, labels = batch
-        images = images.to(device)
-        if labels is not None:
-            labels = labels.to(device=device, dtype=torch.long)
-        elif use_class_conditioning:
-            raise ValueError("Class conditioning enabled but dataset did not provide labels.")
-
-        context_factory = amp_context or nullcontext
-        with context_factory():
-            # images are canonical B,C,H,W; pass directly
-            canvas = images.contiguous()
-            patch_latents = model.canvas_to_latent(canvas)     # (B, N, D)
-            patch_tokens = model.patchify(canvas, model.patch_size)  # (B, N, dim_patch)
-
-            perm = sample_permutations(images.size(0), num_patches, device)
-            ordered_latents = gather_by_permutation(patch_latents, perm)
-            ordered_tokens = gather_by_permutation(patch_tokens, perm)
-
-            loss = model.train_step(
-                history=ordered_latents,
-                history_idx=perm,
-                query_idx=perm,
-                condition=labels,
-                target=ordered_tokens,
-            )
-        total_loss += loss.float().item()
-        total_batches += 1
-
+    # evaluate different metrics if available 
+    # supported metrics: [FID, Inception Score]
+    metrics = fid_eval.evaluate_fid_combined(
+        planner=RandomPlanner(),
+        generator=model,
+        device=device,
+        num_images=50000,
+        batch_size=16,
+        num_classes=model.n_classes,
+        tmp_dir="fid_eval_tmp",
+        fid_statistics_file=None,
+        real_dataset_path=real_dataset_path,
+    )
     model.train()
-    return total_loss / max(total_batches, 1)
-
+    return metrics
 
 @torch.no_grad()
 def log_eval_samples(
@@ -278,9 +262,6 @@ def log_eval_samples(
     param_dtype = next(model.parameters()).dtype
     latent_dtype = param_dtype
     patch_dtype = param_dtype
-    generated_latents = torch.zeros(
-        batch_size, num_patches, model.dim_latent, device=device, dtype=latent_dtype
-    )
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
@@ -300,17 +281,16 @@ def log_eval_samples(
 
     with context_factory():
         for seq_idx in range(num_patches):
-            history_latents = generated_latents[:, :seq_idx, :]
+            history = generated_patches[:, :seq_idx, :]
             history_indices = perm[:, :seq_idx]
             query_indices = perm[:, seq_idx: seq_idx + 1]
-            sampled_patch, sampled_patch_latent = model.generate(
-                history=history_latents,
+            sampled_patch = model.generate(
+                history=history,
                 history_idx=history_indices,
                 query_idx=query_indices,
                 condition=labels,
             )
             generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
-            generated_latents[:, seq_idx, :] = sampled_patch_latent.squeeze(1)
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
@@ -562,15 +542,24 @@ def main(cfg: DictConfig) -> None:
         sampler=train_sampler,
     )
 
+    # Only build a validation loader if a loader config is explicitly provided.
+    # Otherwise keep `val_loader` as None so it can be passed through as a
+    # placeholder to downstream evaluation code.
     val_loader_cfg = OmegaConf.select(cfg.data, "val.loader", default=None)
     val_loader = None
-    if val_dataset is not None and is_main_process:
+    if val_dataset is not None and is_main_process and val_loader_cfg is not None:
         val_loader = build_loader(
             val_dataset,
             val_loader_cfg,
             default_shuffle=False,
             default_drop_last=False,
         )
+
+    fid_reference_path = OmegaConf.select(cfg, "data.fid_dataset", default=None)
+    if fid_reference_path is None:
+        fid_reference_path = OmegaConf.select(cfg, "data.root", default=None)
+    if fid_reference_path is not None:
+        fid_reference_path = Path(to_absolute_path(str(fid_reference_path)))
 
     optimizer = torch.optim.AdamW(
         [
@@ -659,15 +648,13 @@ def main(cfg: DictConfig) -> None:
         with amp_context():
             # images are B,C,H,W; pass directly
             canvas = images.contiguous()
-            patch_latents = module_ref.canvas_to_latent(canvas)     # (B, N, D)
             patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
             perm = sample_permutations(images.size(0), num_patches, device)
-            ordered_latents = gather_by_permutation(patch_latents, perm)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
 
             loss = module_ref.train_step(
-                history=ordered_latents,
+                history=ordered_tokens,
                 history_idx=perm,
                 query_idx=perm,
                 condition=labels,
@@ -700,18 +687,22 @@ def main(cfg: DictConfig) -> None:
                 # switch to ema model for evaluation
                 ema_model.store(unwrap_model(model))
                 ema_model.copy_to(unwrap_model(model))
-                local_val_loss = evaluate(
+                metrics = evaluate(
                     unwrap_model(model),
                     val_loader,
                     device,
                     num_patches,
                     dim_patch,
+                    real_dataset_path=fid_reference_path,
                     amp_context=amp_context,
                 )
+                fid = metrics.get("fid", None)
+                inception_score = metrics.get("isc", None)
                 if is_main_process:
-                    print(f"[Eval] Step {global_step}: val_loss = {local_val_loss:.6f}")
+                    print(f"[Eval] Step {global_step}: FID = {fid:.6f}, Inception Score = {inception_score:.6f}")
                     if wandb_run is not None:
-                        wandb_run.log({"eval/loss": local_val_loss}, step=global_step)
+                        wandb_run.log({"eval/FID": fid}, step=global_step)
+                        wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
                     if num_eval_images > 0:
                         sample_batch = next(iter(val_loader))
                         log_eval_samples(

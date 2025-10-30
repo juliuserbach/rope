@@ -173,6 +173,7 @@ class ArbitraryOrderGenerator(nn.Module):
         self.patch_size = patch_size
         self.diffusion_batch_mul = diffusion_batch_mul
         self.n_classes = int(n_classes)
+        self.N_patches = N_patches
         self.use_class_conditioning = bool(use_class_conditioning)
 
         pos_embed_type = positional_embedding.lower()
@@ -223,7 +224,7 @@ class ArbitraryOrderGenerator(nn.Module):
         assert self.sinusoidal_positions is not None
         return self.sinusoidal_positions[indices]
 
-    def patchify(self, canvas, patch_size):
+    def patchify(self, canvas, patch_size=None):
         """
         Args: Canvas of shape (B, C, H, W)
         Returns: Patches of shape (B, N_patches, patch_size*patch_size*C)
@@ -232,6 +233,8 @@ class ArbitraryOrderGenerator(nn.Module):
         patches in spatial order, then flatten to (B, N_patches, dim_patch).
         """
         B, C, H, W = canvas.shape
+        if patch_size is None:
+            patch_size = self.patch_size
         assert H % patch_size == 0 and W % patch_size == 0, "Image dimensions must be divisible by patch size."
         h_patches = H // patch_size
         w_patches = W // patch_size
@@ -286,11 +289,13 @@ class ArbitraryOrderGenerator(nn.Module):
     def forward(self, history, history_idx, query_idx, condition, causal=True):
         """
         Args:
-            history: (B, L, dim_latent) current history of generated patches
+            history: (B, L, dim_patch) current history of generated patches
             history_idx:   (B, L) position idxes of known patches
             query_idx:     (B, L) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
         """
+        # encode history to latent space
+        history = self.to_latent(history)  # (B, N_patches, dim_latent)
         # add positional embeddings
         history_pos_embeddings = self._positional_lookup(history_idx)
         query_pos_embeddings = self._positional_lookup(query_idx)
@@ -363,7 +368,7 @@ class ArbitraryOrderGenerator(nn.Module):
         """
         Generate the next patch conditioning vectors.
         Args:
-            history: (B, L, dim_latent) current history of generated patches
+            history: (B, L, dim_patch) current history of generated patches
             history_idx:   (B, L) position idxes of known patches
             query_idx:     (B, 1) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
@@ -371,6 +376,7 @@ class ArbitraryOrderGenerator(nn.Module):
             sampled_patch: (B, N_patches, dim_patch) generated patches
             sampled_patch_latent: (B, N_patches, dim_latent) generated patch latents
         """
+        history = self.to_latent(history)  # (B, L, dim_latent)
         decoder_out = self.forward(
             history,
             history_idx,
@@ -387,7 +393,68 @@ class ArbitraryOrderGenerator(nn.Module):
         )  # (B * N_patches, dim_patch)
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
         # also encode to latent for history update
-        sampled_patch_latent = self.to_latent(sampled_patch)  # (B, 1, dim_latent)
-        return sampled_patch, sampled_patch_latent
+        return sampled_patch
 
     
+class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
+    """
+    An arbitrary order decoder which generates discrete VAE tokens.
+    """
+    def __init__(
+        self,
+        decoder: ArbitraryOrderDecoder,
+        N_patches,
+        patch_size,
+        n_classes,
+        n_discrete_tokens,
+        dim_latent,
+        dim_patch,
+        positional_embedding: str = "learned",
+        num_diffusion_steps: int = 10,
+        diffusion_depth: int = 4,
+        diffusion_width: int = 128,
+        diffusion_batch_mul: int = 4,
+        use_class_conditioning: bool = True,
+    ):
+        super().__init__(
+            decoder=decoder,
+            N_patches=N_patches,
+            patch_size=patch_size,
+            n_classes=n_classes,
+            dim_latent=dim_latent,
+            dim_patch=dim_patch,
+            positional_embedding=positional_embedding,
+            num_diffusion_steps=num_diffusion_steps,
+            diffusion_depth=diffusion_depth,
+            diffusion_width=diffusion_width,
+            diffusion_batch_mul=diffusion_batch_mul,
+            use_class_conditioning=use_class_conditioning,
+        )
+        self.n_discrete_tokens = n_discrete_tokens
+        self.to_logits = nn.Linear(dim_latent, n_discrete_tokens)
+
+    def train_step(self, history, history_idx, query_idx, condition, target):
+        """
+        Compute the Cross entropy loss for the given inputs.
+        Args:
+            history: (B, L, dim_latent) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, L) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+        Returns:
+            loss: Cross Entropy loss
+        """
+        decoder_out = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            causal=True
+        )  # (B, N_patches, dim_latent)
+        # put sequence in batch dimension for diffusion loss
+        target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        # compute cross entropy loss
+        logits = self.to_logits(decoder_out)  # (B * N_patches, n_discrete_tokens)
+        loss = nn.functional.cross_entropy(logits, target.long())
+        return loss
