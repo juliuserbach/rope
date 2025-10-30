@@ -202,19 +202,24 @@ def evaluate(
     device: torch.device,
     num_patches: int,
     dim_patch: int,
+    *,
+    vae: AutoencoderKL | None = None,
+    latent_mode: bool = False,
     real_dataset_path: Optional[Path] = None,
     amp_context: Callable[[], Any] | None = None,
-) -> float:
+) -> dict[str, float]:
     model.eval()
     total_loss = 0.0
     total_batches = 0
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
+
 
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
     metrics = fid_eval.evaluate_fid_combined(
         planner=RandomPlanner(),
         generator=model,
+        vae=vae,
         device=device,
         num_images=50000,
         batch_size=16,
@@ -231,14 +236,16 @@ def log_eval_samples(
     global_step: int,
     model: ArbitraryOrderGenerator,
     vae: AutoencoderKL | None,
-    batch: Any,
     device: torch.device,
     num_patches: int,
     dim_patch: int,
     patch_size: int,
     img_size: int,
     save_dir: Path,
+    num_classes: int | None = None,
+    batch: tuple[torch.Tensor, Optional[torch.Tensor]] | None = None,
     num_images: int = 4,
+    batch_size: int = 4,
     amp_context: Callable[[], Any] | None = None,
     wandb_run: Optional[WandbRun] = None,
     latent_mode: bool = False,
@@ -246,9 +253,14 @@ def log_eval_samples(
 ) -> None:
     if save_dir is None:
         return
+    
+    # sample deterministic labels if using class conditioning if num_classes is
+    if num_classes is not None and num_classes > 0:
+        labels = torch.arange(num_classes, device=device).repeat(math.ceil(num_images / num_classes))[:num_images]
+    else:
+        labels = None
 
-    images, labels = batch
-    batch_size = images.size(0)
+    batch_size = batch_size
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
     if labels is not None:
         labels = labels.to(device=device, dtype=torch.long)
@@ -266,6 +278,7 @@ def log_eval_samples(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
     if given_sudoku_numbers is not None:
+        images, label = batch
         # fill in given numbers
         generated_latents, generated_patches, perm = fill_sudoku_patches(
             patch_tokens=model.patchify(images.contiguous(), patch_size),
@@ -683,44 +696,45 @@ def main(cfg: DictConfig) -> None:
 
         if global_step % cfg.trainer.eval_interval == 0:
             local_val_loss: Optional[float] = None
-            if val_loader is not None:
-                # switch to ema model for evaluation
-                ema_model.store(unwrap_model(model))
-                ema_model.copy_to(unwrap_model(model))
-                metrics = evaluate(
-                    unwrap_model(model),
-                    val_loader,
-                    device,
-                    num_patches,
-                    dim_patch,
-                    real_dataset_path=fid_reference_path,
-                    amp_context=amp_context,
-                )
-                fid = metrics.get("fid", None)
-                inception_score = metrics.get("isc", None)
-                if is_main_process:
-                    print(f"[Eval] Step {global_step}: FID = {fid:.6f}, Inception Score = {inception_score:.6f}")
-                    if wandb_run is not None:
-                        wandb_run.log({"eval/FID": fid}, step=global_step)
-                        wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
-                    if num_eval_images > 0:
-                        sample_batch = next(iter(val_loader))
-                        log_eval_samples(
-                            global_step=global_step,
-                            model=unwrap_model(model),
-                            vae=vae,
-                            batch=sample_batch,
-                            device=device,
-                            num_patches=num_patches,
-                            dim_patch=dim_patch,
-                            patch_size=patch_size,
-                            img_size=img_size,
-                            save_dir=samples_dir,
-                            num_images=num_eval_images,
-                            amp_context=amp_context,
-                            wandb_run=wandb_run,
-                            latent_mode=latent_mode,
-                        )
+            # switch to ema model for evaluation
+            ema_model.store(unwrap_model(model))
+            ema_model.copy_to(unwrap_model(model))
+            metrics = evaluate(
+                unwrap_model(model),
+                val_loader,
+                device,
+                num_patches,
+                dim_patch,
+                vae=vae,
+                latent_mode=latent_mode,
+                real_dataset_path=fid_reference_path,
+                amp_context=amp_context,
+            )
+            fid = metrics.get("fid", None)
+            inception_score = metrics.get("isc", None)
+            if is_main_process:
+                print(f"[Eval] Step {global_step}: FID = {fid:.6f}, Inception Score = {inception_score:.6f}")
+                if wandb_run is not None:
+                    wandb_run.log({"eval/FID": fid}, step=global_step)
+                    wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
+                if num_eval_images > 0:
+                    log_eval_samples(
+                        global_step=global_step,
+                        model=unwrap_model(model),
+                        vae=vae,
+                        device=device,
+                        num_patches=num_patches,
+                        dim_patch=dim_patch,
+                        patch_size=patch_size,
+                        img_size=img_size,
+                        save_dir=samples_dir,
+                        num_images=num_eval_images,
+                        batch_size=4,
+                        num_classes=model.n_classes,
+                        amp_context=amp_context,
+                        wandb_run=wandb_run,
+                        latent_mode=latent_mode,
+                    )
 
                 # restore original (non-EMA) parameters so training continues
                 try:

@@ -15,8 +15,9 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import List, Optional
 import argparse
+from contextlib import contextmanager
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -32,6 +33,7 @@ except Exception:  # pragma: no cover - informative fallback
     torch_fidelity = None
 
 from src.combined_generator import CombinedGenerator
+from src.utils import decode
 # hydra imports are only required for the hydra-config helper; import lazily
 from torchvision import transforms, datasets, models
 
@@ -55,6 +57,8 @@ def evaluate_fid_combined(
     planner: object,
     generator: object,
     device: torch.device,
+    *,
+    vae: object | None = None,
     num_images: int = 1000,
     batch_size: int = 16,
     num_classes: Optional[int] = None,
@@ -99,10 +103,18 @@ def evaluate_fid_combined(
             "FID evaluation requires either `fid_statistics_file` or `real_dataset_path` to be provided."
         )
 
+    latent_mode = vae is not None
+    if latent_mode and vae is None:
+        raise ValueError(
+            "Generator is configured for latent_mode but no VAE was provided for decoding."
+        )
+
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
         return _evaluate_fid_distributed(
             planner=planner,
             generator=generator,
+            vae=vae,
+            latent_mode=latent_mode,
             device=device,
             num_images=num_images,
             batch_size=batch_size,
@@ -115,6 +127,8 @@ def evaluate_fid_combined(
     return _evaluate_fid_single(
         planner=planner,
         generator=generator,
+        vae=vae,
+        latent_mode=latent_mode,
         device=device,
         num_images=num_images,
         batch_size=batch_size,
@@ -129,6 +143,9 @@ def evaluate_fid_combined(
 def _evaluate_fid_single(
     planner: object,
     generator: object,
+    *,
+    vae: object | None,
+    latent_mode: bool,
     device: torch.device | str,
     num_images: int,
     batch_size: int,
@@ -152,19 +169,30 @@ def _evaluate_fid_single(
 
     generated = 0
     t0 = time.time()
-    while generated < num_images:
-        cur_indices = list(range(generated, min(generated + batch_size, num_images)))
-        cond = _build_condition_tensor(labels_seq, cur_indices, device)
 
-        with torch.no_grad():
-            images, _, _ = combo.sample(batch_size=len(cur_indices), condition=cond, greedy=(sample_mode == "greedy"))
+    with _vae_on_device(vae, device) as active_vae:
+        while generated < num_images:
+            cur_indices = list(range(generated, min(generated + batch_size, num_images)))
+            cond = _build_condition_tensor(labels_seq, cur_indices, device)
 
-        images = images.detach().cpu().clamp(0.0, 1.0)
-        for b, global_idx in enumerate(cur_indices):
-            path = tmp_path / f"{global_idx:0{width}d}.png"
-            _save_image_tensor(images[b], path)
+            with torch.no_grad():
+                images, _, _ = combo.sample(
+                    batch_size=len(cur_indices),
+                    condition=cond,
+                    greedy=(sample_mode == "greedy"),
+                )
 
-        generated += len(cur_indices)
+            if latent_mode:
+                decoded = decode(active_vae, images, output_range="unit")
+            else:
+                decoded = images.clamp(0.0, 1.0)
+
+            decoded = decoded.detach().cpu()
+            for b, global_idx in enumerate(cur_indices):
+                path = tmp_path / f"{global_idx:0{width}d}.png"
+                _save_image_tensor(decoded[b], path)
+
+            generated += len(cur_indices)
 
     elapsed = time.time() - t0
     print(f"Generated {num_images} images in {elapsed:.2f}s -> saved to {tmp_path}")
@@ -194,6 +222,9 @@ def _evaluate_fid_single(
 def _evaluate_fid_distributed(
     planner: object,
     generator: object,
+    *,
+    vae: object | None,
+    latent_mode: bool,
     device: torch.device | str,
     num_images: int,
     batch_size: int,
@@ -223,18 +254,30 @@ def _evaluate_fid_distributed(
 
     t0 = time.time()
     produced = 0
-    while produced < local_count:
-        cur_indices = local_indices[produced : produced + min(batch_size, local_count - produced)]
-        if not cur_indices:
-            break
-        cond = _build_condition_tensor(labels_seq, cur_indices, device)
-        with torch.no_grad():
-            images, _, _ = combo.sample(batch_size=len(cur_indices), condition=cond, greedy=(sample_mode == "greedy"))
-        images = images.detach().cpu().clamp(0.0, 1.0)
-        for b, global_idx in enumerate(cur_indices):
-            path = tmp_path / f"{global_idx:0{width}d}.png"
-            _save_image_tensor(images[b], path)
-        produced += len(cur_indices)
+
+    with _vae_on_device(vae, device) as active_vae:
+        while produced < local_count:
+            cur_indices = local_indices[
+                produced : produced + min(batch_size, local_count - produced)
+            ]
+            if not cur_indices:
+                break
+            cond = _build_condition_tensor(labels_seq, cur_indices, device)
+            with torch.no_grad():
+                images, _, _ = combo.sample(
+                    batch_size=len(cur_indices),
+                    condition=cond,
+                    greedy=(sample_mode == "greedy"),
+                )
+            if latent_mode:
+                decoded = decode(active_vae, images, output_range="unit")
+            else:
+                decoded = images.clamp(0.0, 1.0)
+            decoded = decoded.detach().cpu()
+            for b, global_idx in enumerate(cur_indices):
+                path = tmp_path / f"{global_idx:0{width}d}.png"
+                _save_image_tensor(decoded[b], path)
+            produced += len(cur_indices)
 
     dist.barrier()
     if rank == 0:
@@ -502,6 +545,36 @@ def _filename_width(num_images: int) -> int:
     return max(5, len(str(num_images - 1)))
 
 
+@contextmanager
+def _vae_on_device(vae: object | None, device: torch.device | str):
+    """Temporarily ensure the VAE is on the requested device for decoding."""
+    if vae is None:
+        yield None
+        return
+
+    target = torch.device(device)
+    try:
+        first_param = next(vae.parameters())
+    except StopIteration:
+        yield vae
+        return
+
+    orig_device = first_param.device
+    orig_training = vae.training
+
+    if orig_device != target:
+        vae.to(target)
+    vae.eval()
+
+    try:
+        yield vae
+    finally:
+        if orig_training:
+            vae.train()
+        if orig_device != target:
+            vae.to(orig_device)
+
+
 def compute_and_save_fid_stats_with_torch_fidelity(
     dataset_folder: Optional[str],
     out_path: str,
@@ -519,7 +592,7 @@ def compute_and_save_fid_stats_with_torch_fidelity(
     out_path = str(out_path)
     metrics = torch_fidelity.calculate_metrics(
         input1=dataset_folder,
-        input2=dataset_folder,
+        input2=None,
         fid_statistics_file=out_path,
         cuda=cuda and torch.cuda.is_available(),
         isc=isc,

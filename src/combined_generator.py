@@ -100,7 +100,6 @@ class CombinedGenerator(torch.nn.Module):
         history, history_idx, _, _ = state
         canvas = self.get_canvas_from_history(history, history_idx)
         images = self.generator.unpatchify(canvas, self.patch_size, self.height, self.width)
-
         out_state = state if return_state else None
         out_steps = steps if record_steps else None
         return images, out_state, out_steps

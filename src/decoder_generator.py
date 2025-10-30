@@ -295,7 +295,11 @@ class ArbitraryOrderGenerator(nn.Module):
             condition: optional class labels (ignored if classifier-free)
         """
         # encode history to latent space
-        history = self.to_latent(history)  # (B, N_patches, dim_latent)
+        if history.size(1) != 0:
+            history = self.to_latent(history)  # (B, L, dim_latent)
+        else:
+            # adapt dim to dim_latent
+            history = history.new_empty(history.size(0), 0, self.dim_latent)
         # add positional embeddings
         history_pos_embeddings = self._positional_lookup(history_idx)
         query_pos_embeddings = self._positional_lookup(query_idx)
@@ -335,7 +339,7 @@ class ArbitraryOrderGenerator(nn.Module):
         """
         Compute the diffusion loss for the given inputs.
         Args:
-            history: (B, L, dim_latent) current history of generated patches
+            history: (B, L, dim_patch) current history of generated patches
             history_idx:   (B, L) position idxes of known patches
             query_idx:     (B, L) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
@@ -376,7 +380,6 @@ class ArbitraryOrderGenerator(nn.Module):
             sampled_patch: (B, N_patches, dim_patch) generated patches
             sampled_patch_latent: (B, N_patches, dim_latent) generated patch latents
         """
-        history = self.to_latent(history)  # (B, L, dim_latent)
         decoder_out = self.forward(
             history,
             history_idx,
@@ -392,7 +395,6 @@ class ArbitraryOrderGenerator(nn.Module):
             cfg=1.0
         )  # (B * N_patches, dim_patch)
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
-        # also encode to latent for history update
         return sampled_patch
 
     
