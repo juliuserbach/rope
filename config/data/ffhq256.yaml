@@ -16,6 +16,9 @@ train:
     latents_flip_key: moments_flip
     latents_random_flip: true
     latent_transform: null
+    manifest_path: null
+    use_manifest_cache: true
+    force_manifest_refresh: false
     transform:
       _target_: torchvision.transforms.Compose
       transforms:

@@ -12,6 +12,10 @@ run:
   device: cuda
   output_dir: ${hydra:run.dir}
 
+trainer:
+  batch_size: 12
+
+
 # optim:
 #   lr: 1e-4        # replace with the Sudoku learning rate you want
 #   scheduler: null

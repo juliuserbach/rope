@@ -1,7 +1,7 @@
 name: mar
 _target_: src.decoder_generator.AbitraryOrderGenerator
 img_size: 144
-patch_size: 2
+patch_size: 4
 img_chs: 1
 dim_latent: 768
 n_classes: 0

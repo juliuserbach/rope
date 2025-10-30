@@ -15,6 +15,9 @@ run:
 
 trainer:
   batch_size: 64
+  eval_metrics:
+    - fid
+    - inception_score
 
 # expose frequently used fields at the root for legacy modules
 img_size: ${model.img_size}
