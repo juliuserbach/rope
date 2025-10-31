@@ -590,6 +590,43 @@ def main(cfg: DictConfig) -> None:
         optimizer, getattr(cfg.optim, "scheduler", None)
     )
 
+    start_step = 0
+    if checkpoint_cfg is not None:
+        load_path = checkpoint_cfg.get("load_path")
+        load_strict = bool(checkpoint_cfg.get("load_strict", True))
+        if load_path:
+            ckpt_path = Path(str(load_path)).expanduser()
+            if not ckpt_path.is_absolute():
+                ckpt_path = Path(to_absolute_path(str(ckpt_path)))
+            if not ckpt_path.exists():
+                raise FileNotFoundError(f"Checkpoint file '{ckpt_path}' not found.")
+            if is_main_process:
+                print(f"[Checkpoint] Loading checkpoint from {ckpt_path}")
+            checkpoint_payload = torch.load(ckpt_path, map_location="cpu")
+
+            module_to_load = unwrap_model(model)
+            model_state = checkpoint_payload.get("model")
+            if model_state is None:
+                raise KeyError("Checkpoint payload did not contain 'model' state.")
+            module_to_load.load_state_dict(model_state, strict=load_strict)
+
+            optimizer_state = checkpoint_payload.get("optimizer")
+            if optimizer_state is not None:
+                optimizer.load_state_dict(optimizer_state)
+
+            scheduler_state = checkpoint_payload.get("scheduler")
+            if scheduler is not None and scheduler_state is not None:
+                scheduler.load_state_dict(scheduler_state)
+
+            ema_state = checkpoint_payload.get("ema")
+            if ema_state is not None and ema_model is not None:
+                ema_model.load_state_dict(ema_state)
+
+            start_step = int(checkpoint_payload.get("step", 0))
+            if is_main_process:
+                print(f"[Checkpoint] Resuming from step {start_step}.")
+
+
     def maybe_save_checkpoint(step: int, *, is_final: bool = False) -> None:
         if (checkpoint_cfg is None or ckpt_dir is None or not is_main_process):
             return
@@ -634,13 +671,40 @@ def main(cfg: DictConfig) -> None:
             print(f"[Checkpoint] Saved checkpoint to {ckpt_path}")
 
     model.train()
-    train_iter = iter(train_loader)
+
+    try:
+        steps_per_epoch = len(train_loader)
+    except TypeError:
+        steps_per_epoch = None
+
     current_epoch = 0
+    steps_into_epoch = 0
+    if steps_per_epoch is not None and steps_per_epoch > 0:
+        current_epoch = start_step // steps_per_epoch
+        steps_into_epoch = start_step % steps_per_epoch
+
     if isinstance(train_sampler, DistributedSampler):
         train_sampler.set_epoch(current_epoch)
 
-    last_step = 0
-    for global_step in range(1, cfg.trainer.max_steps + 1):
+    train_iter = iter(train_loader)
+
+    if steps_into_epoch:
+        for _ in range(steps_into_epoch):
+            try:
+                next(train_iter)
+            except StopIteration:
+                current_epoch += 1
+                if isinstance(train_sampler, DistributedSampler):
+                    train_sampler.set_epoch(current_epoch)
+                train_iter = iter(train_loader)
+
+    if start_step >= cfg.trainer.max_steps and is_main_process:
+        print(
+            f"[Checkpoint] Loaded checkpoint at step {start_step}, which meets or exceeds max_steps {cfg.trainer.max_steps}."
+        )
+
+    last_step = start_step
+    for global_step in range(start_step + 1, cfg.trainer.max_steps + 1):
         last_step = global_step
         try:
             batch = next(train_iter)

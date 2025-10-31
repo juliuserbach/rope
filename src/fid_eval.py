@@ -290,7 +290,8 @@ def _evaluate_fid_distributed(
             fid_statistics_file=fid_statistics_file,
             real_dataset_path=real_dataset_path,
         )
-        metrics = _broadcast_metrics(metrics, src=0)
+        if metrics is None:
+            metrics = {}
     else:
         metrics = _calculate_metrics_distributed(
             tmp_path=tmp_path,
