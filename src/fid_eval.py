@@ -121,7 +121,6 @@ def evaluate_fid_combined(
             num_classes=num_classes,
             tmp_dir=tmp_dir,
             sample_mode=sample_mode,
-            fid_statistics_file=fid_statistics_file,
             real_dataset_path=real_dataset_path,
         )
     return _evaluate_fid_single(
@@ -135,7 +134,6 @@ def evaluate_fid_combined(
         num_classes=num_classes,
         tmp_dir=tmp_dir,
         sample_mode=sample_mode,
-        fid_statistics_file=fid_statistics_file,
         real_dataset_path=real_dataset_path,
     )
 
@@ -231,7 +229,6 @@ def _evaluate_fid_distributed(
     num_classes: Optional[int],
     tmp_dir: Optional[Path],
     sample_mode: str,
-    fid_statistics_file: Optional[Path],
     real_dataset_path: Optional[Path],
 ) -> dict:
     device = torch.device(device)
@@ -284,22 +281,24 @@ def _evaluate_fid_distributed(
         elapsed = time.time() - t0
         print(f"[FID] Generated {num_images} images across {world_size} ranks in {elapsed:.2f}s -> saved to {tmp_path}")
 
-    if fid_statistics_file is None:
-        metrics = _calculate_metrics_rank0_only(
-            tmp_path=tmp_path,
-            fid_statistics_file=fid_statistics_file,
-            real_dataset_path=real_dataset_path,
+    # compute FID/IS on rank 0 only; others wait
+    if rank == 0:
+        metrics = torch_fidelity.calculate_metrics(
+            input1=str(tmp_path),
+            input2=str(real_dataset_path) if real_dataset_path is not None else None,
+            cuda=torch.cuda.is_available(),
+            isc=True,
+            fid=True,
+            kid=False,
+            prc=False,
+            verbose=False,
+            samples_find_deep=True,
         )
-        if metrics is None:
-            metrics = {}
     else:
-        metrics = _calculate_metrics_distributed(
-            tmp_path=tmp_path,
-            local_indices=local_indices,
-            device=device,
-            fid_statistics_file=fid_statistics_file,
-            total_images=num_images,
-        )
+        metrics = None  
+
+    dist.barrier()
+    metrics = _broadcast_metrics(metrics, src=0)
 
     dist.barrier()
     if owns_tmp and rank == 0:
@@ -310,166 +309,6 @@ def _evaluate_fid_distributed(
 
     return metrics
 
-
-def _calculate_metrics_rank0_only(
-    tmp_path: Path,
-    fid_statistics_file: Optional[Path],
-    real_dataset_path: Optional[Path],
-) -> Optional[dict]:
-    rank = dist.get_rank()
-    if rank == 0:
-        return torch_fidelity.calculate_metrics(
-            input1=str(tmp_path),
-            input2=str(real_dataset_path) if real_dataset_path is not None else None,
-            fid_statistics_file=str(fid_statistics_file) if fid_statistics_file is not None else None,
-            cuda=torch.cuda.is_available(),
-            isc=True,
-            fid=True,
-            kid=False,
-            prc=False,
-            verbose=False,
-            samples_find_deep=True,
-        )
-    return None
-
-
-def _calculate_metrics_distributed(
-    tmp_path: Path,
-    local_indices: List[int],
-    device: torch.device,
-    fid_statistics_file: Path,
-    total_images: int,
-) -> dict:
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-
-    fid_feature = _FID_DEFAULTS["feature_layer_fid"]
-    isc_feature = _FID_DEFAULTS["feature_layer_isc"]
-    needs_isc = True  # mirror single-device behavior (FID + IS)
-
-    features_list = [fid_feature]
-    if needs_isc and isc_feature not in features_list:
-        features_list.append(isc_feature)
-
-    feat_extractor = create_feature_extractor(
-        _FID_DEFAULTS["feature_extractor"],
-        features_list,
-        cuda=torch.cuda.is_available(),
-        feature_extractor_weights_path=_FID_DEFAULTS["feature_extractor_weights_path"],
-        verbose=False,
-    )
-    feat_extractor.eval()
-
-    width = _filename_width(total_images)
-    image_paths = [tmp_path / f"{idx:0{width}d}.png" for idx in local_indices]
-
-    local_fid = None
-    local_logits = None
-    if image_paths:
-        dataset = ImagesPathDataset([str(p) for p in image_paths])
-        dataloader = DataLoader(
-            dataset,
-            batch_size=min(_FID_DEFAULTS["batch_size"], len(dataset)),
-            shuffle=False,
-            num_workers=0,
-            pin_memory=torch.cuda.is_available(),
-        )
-        fid_chunks: List[torch.Tensor] = []
-        isc_chunks: List[torch.Tensor] = []
-        with torch.no_grad():
-            for batch in dataloader:
-                batch = batch.to(device=device, non_blocking=True)
-                outputs = feat_extractor(batch)
-                features = feat_extractor.convert_features_tuple_to_dict(outputs)
-                fid_chunks.append(features[fid_feature].to(device=device, dtype=torch.float64))
-                if needs_isc:
-                    isc_chunks.append(features[isc_feature].to(device=device, dtype=torch.float32))
-        if fid_chunks:
-            local_fid = torch.cat(fid_chunks, dim=0)
-        if needs_isc and isc_chunks:
-            local_logits = torch.cat(isc_chunks, dim=0)
-
-    fid_dim_tensor = torch.tensor(
-        [local_fid.shape[1] if local_fid is not None else 0],
-        dtype=torch.long,
-        device=device,
-    )
-    dist.all_reduce(fid_dim_tensor, op=dist.ReduceOp.MAX)
-    fid_dim = int(fid_dim_tensor.item())
-    if fid_dim == 0:
-        raise RuntimeError("No FID features were collected across ranks; cannot compute FID.")
-
-    count_tensor = torch.tensor(
-        [local_fid.shape[0] if local_fid is not None else 0],
-        dtype=torch.long,
-        device=device,
-    )
-    dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
-    total_count = int(count_tensor.item())
-    if total_count < 2:
-        raise RuntimeError("At least two samples are required to compute FID.")
-
-    if local_fid is None:
-        local_sum = torch.zeros(fid_dim, dtype=torch.float64, device=device)
-        local_sum_sq = torch.zeros(fid_dim, fid_dim, dtype=torch.float64, device=device)
-    else:
-        local_sum = local_fid.sum(dim=0)
-        local_sum_sq = local_fid.t().matmul(local_fid)
-
-    dist.all_reduce(local_sum, op=dist.ReduceOp.SUM)
-    dist.all_reduce(local_sum_sq, op=dist.ReduceOp.SUM)
-
-    global_mean = local_sum / total_count
-    global_cov = (local_sum_sq - total_count * torch.outer(global_mean, global_mean)) / (total_count - 1)
-
-    with np.load(str(fid_statistics_file)) as stats_ref:
-        ref_stats = {"mu": stats_ref["mu"], "sigma": stats_ref["sigma"]}
-
-    gen_stats = {"mu": global_mean.cpu().numpy(), "sigma": global_cov.cpu().numpy()}
-    fid_metric = fid_statistics_to_metric(gen_stats, ref_stats, verbose=False)
-
-    metrics = {KEY_METRIC_FID: fid_metric[KEY_METRIC_FID]}
-
-    if needs_isc:
-        logits_dim_tensor = torch.tensor(
-            [local_logits.shape[1] if local_logits is not None else 0],
-            dtype=torch.long,
-            device=device,
-        )
-        dist.all_reduce(logits_dim_tensor, op=dist.ReduceOp.MAX)
-        logits_dim = int(logits_dim_tensor.item())
-        if logits_dim > 0:
-            local_logits_count = torch.tensor(
-                [local_logits.shape[0] if local_logits is not None else 0],
-                dtype=torch.long,
-                device=device,
-            )
-            gathered_counts = [torch.zeros_like(local_logits_count) for _ in range(world_size)]
-            dist.all_gather(gathered_counts, local_logits_count)
-            counts = [int(t.item()) for t in gathered_counts]
-            max_count = max(counts)
-            padded = torch.zeros(max_count, logits_dim, dtype=torch.float32, device=device)
-            if local_logits is not None and local_logits.shape[0] > 0:
-                padded[: local_logits.shape[0]] = local_logits
-            gather_tensors = [torch.zeros_like(padded) for _ in range(world_size)]
-            dist.all_gather(gather_tensors, padded)
-            if rank == 0:
-                gathered = []
-                for tensor, count in zip(gather_tensors, counts):
-                    if count > 0:
-                        gathered.append(tensor[:count].cpu())
-                if gathered:
-                    logits_all = torch.cat(gathered, dim=0)
-                    isc_metrics = isc_features_to_metric(
-                        logits_all,
-                        splits=_FID_DEFAULTS["isc_splits"],
-                        shuffle=_FID_DEFAULTS["samples_shuffle"],
-                        rng_seed=_FID_DEFAULTS["rng_seed"],
-                    )
-                    metrics.update(isc_metrics)
-
-    metrics = _broadcast_metrics(metrics, src=0)
-    return metrics
 
 
 def _broadcast_metrics(metrics: Optional[dict], src: int = 0) -> dict:
@@ -593,15 +432,16 @@ def compute_and_save_fid_stats_with_torch_fidelity(
     out_path = str(out_path)
     metrics = torch_fidelity.calculate_metrics(
         input1=dataset_folder,
-        input2=None,
-        fid_statistics_file=out_path,
+        input2=dataset_folder,
+        fid_statistics_file=None,
         cuda=cuda and torch.cuda.is_available(),
         isc=isc,
         fid=True,
         kid=False,
         prc=False,
         verbose=verbose,
-        samples_find_deep=True
+        samples_find_deep=True,
+        cache_root=out_path,
     )
 
     # torch_fidelity will write the .npz file at out_path; return metrics and path

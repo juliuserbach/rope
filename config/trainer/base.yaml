@@ -12,5 +12,7 @@ checkpoint:
   interval: 1000
   keep_last: 5
   save_on_exit: true
+  load_path: null
+  load_strict: true
 num_eval_samples: 4
 ema_decay: 0.99

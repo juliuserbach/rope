@@ -571,10 +571,7 @@ def main(cfg: DictConfig) -> None:
         )
 
     fid_reference_path = OmegaConf.select(cfg, "data.fid_dataset", default=None)
-    if fid_reference_path is None:
-        fid_reference_path = OmegaConf.select(cfg, "data.root", default=None)
-    if fid_reference_path is not None:
-        fid_reference_path = Path(to_absolute_path(str(fid_reference_path)))
+    print(f"FID reference dataset path: {fid_reference_path}")
 
     optimizer = torch.optim.AdamW(
         [

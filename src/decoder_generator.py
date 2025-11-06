@@ -460,3 +460,17 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         logits = self.to_logits(decoder_out)  # (B * N_patches, n_discrete_tokens)
         loss = nn.functional.cross_entropy(logits, target.long())
         return loss
+    
+    def generate(self, history, history_idx, query_idx, condition):
+        decoder_out = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            causal=False
+        )  # (B, N_patches, dim_latent)
+        logits = self.to_logits(decoder_out)  # (B, N_patches, n_discrete_tokens)
+        probs = nn.functional.softmax(logits, dim=-1)  # (B, N_patches, n_discrete_tokens)
+        sampled_tokens = torch.multinomial(probs.view(-1, self.n_discrete_tokens), num_samples=1)  # (B * N_patches, 1)
+        sampled_tokens = sampled_tokens.view(-1, query_idx.shape[1])  # (B, N_patches)
+        return sampled_tokens        
