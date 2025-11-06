@@ -5,8 +5,9 @@ grad_accum_steps: 1
 num_workers: 4
 precision: bf16
 log_interval: 50
-eval_interval: 5000
+eval_interval: 10000
 log_img_interval: 1000
+num_fid_eval_images: 20000
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints

@@ -200,21 +200,13 @@ def evaluate(
     model: ArbitraryOrderGenerator,
     loader: DataLoader,
     device: torch.device,
-    num_patches: int,
-    dim_patch: int,
     *,
+    num_images: int = 50000,
     vae: AutoencoderKL | None = None,
-    latent_mode: bool = False,
     real_dataset_path: Optional[Path] = None,
-    amp_context: Callable[[], Any] | None = None,
     metrics: Optional[dict[str, float]] = None,
 ) -> dict[str, float]:
     model.eval()
-    total_loss = 0.0
-    total_batches = 0
-    use_class_conditioning = getattr(model, "use_class_conditioning", True)
-
-
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
     # print time needed for evaluation on rank 0
@@ -227,14 +219,15 @@ def evaluate(
             generator=model,
             vae=vae,
             device=device,
-            num_images=50000,
+            num_images=num_images,
             batch_size=16,
             num_classes=model.n_classes,
             tmp_dir="fid_eval_tmp",
             real_dataset_path=real_dataset_path,
         )
-        metrics["fid"] = _metrics.get("fid", float("nan"))
-        metrics["inception_score"] = _metrics.get("inception_score", float("nan"))
+        metrics["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
+        metrics["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
+        metrics["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if torch.distributed.is_initialized():
         if dist.get_rank() == 0:
             toc = torch.cuda.Event(enable_timing=True)
@@ -817,26 +810,25 @@ def main(cfg: DictConfig) -> None:
                 unwrap_model(model),
                 val_loader,
                 device,
-                num_patches,
-                dim_patch,
+                num_images=cfg.trainer.get("num_fid_eval_images", 50000),
                 vae=vae,
-                latent_mode=latent_mode,
                 real_dataset_path=fid_reference_path,
-                amp_context=amp_context,
                 metrics=cfg.trainer.get("eval_metrics", {}),
             )
             fid = metrics.get("fid", None)
-            inception_score = metrics.get("isc", None)
+            inception_score_mean = metrics.get("inception_score_mean", None)
+            inception_score_std = metrics.get("inception_score_std", None)
             if is_main_process:
                 if fid is not None:
                     print(f"[Eval] Step {global_step}: FID = {fid:.6f}")
-                if inception_score is not None:
-                    print(f"[Eval] Step {global_step}: Inception Score = {inception_score:.6f}")
+                if inception_score_mean is not None:
+                    print(f"[Eval] Step {global_step}: Inception Score = {inception_score_mean:.6f} ± {inception_score_std:.6f}")
                 if wandb_run is not None:
                     if fid is not None:
                         wandb_run.log({"eval/FID": fid}, step=global_step)
-                    if inception_score is not None:
-                        wandb_run.log({"eval/Inception_Score": inception_score}, step=global_step)
+                    if inception_score_mean is not None:
+                        wandb_run.log({"eval/Inception_Score": inception_score_mean}, step=global_step)
+                        wandb_run.log({"eval/Inception_Score_Std": inception_score_std}, step=global_step)
                 if num_eval_images > 0:
                     # if sudoku, pass a batch with given numbers
                     given_sudoku_numbers = None
