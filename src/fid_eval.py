@@ -64,7 +64,6 @@ def evaluate_fid_combined(
     num_classes: Optional[int] = None,
     tmp_dir: Optional[Path] = None,
     sample_mode: str = "sample",
-    fid_statistics_file: Optional[Path] = None,
     real_dataset_path: Optional[Path] = None,
 ) -> dict:
     """Generate `num_images` using planner+generator and compute FID/IS.
@@ -81,7 +80,6 @@ def evaluate_fid_combined(
         tmp_dir: optional directory to save generated images. If None, a temp
             dir is created and removed after metrics are computed.
         sample_mode: either 'sample' or 'greedy'.
-        fid_statistics_file: optional .npz statistics file for FID reference. When running
             with ``torch.distributed`` initialized this must be provided to leverage
             all GPUs for the FID computation; otherwise the fallback computes metrics
             on rank 0 only.
@@ -96,11 +94,6 @@ def evaluate_fid_combined(
     if torch_fidelity is None:
         raise RuntimeError(
             "torch_fidelity is required for FID calculation. Install with: ``pip install torch-fidelity``"
-        )
-
-    if fid_statistics_file is None and real_dataset_path is None:
-        raise ValueError(
-            "FID evaluation requires either `fid_statistics_file` or `real_dataset_path` to be provided."
         )
 
     latent_mode = vae is not None
@@ -150,7 +143,6 @@ def _evaluate_fid_single(
     num_classes: Optional[int],
     tmp_dir: Optional[Path],
     sample_mode: str,
-    fid_statistics_file: Optional[Path],
     real_dataset_path: Optional[Path],
 ) -> dict:
     device = torch.device(device)
@@ -198,7 +190,6 @@ def _evaluate_fid_single(
     metrics = torch_fidelity.calculate_metrics(
         input1=str(tmp_path),
         input2=str(real_dataset_path) if real_dataset_path is not None else None,
-        fid_statistics_file=str(fid_statistics_file) if fid_statistics_file is not None else None,
         cuda=torch.cuda.is_available(),
         isc=True,
         fid=True,
@@ -433,7 +424,6 @@ def compute_and_save_fid_stats_with_torch_fidelity(
     metrics = torch_fidelity.calculate_metrics(
         input1=dataset_folder,
         input2=dataset_folder,
-        fid_statistics_file=None,
         cuda=cuda and torch.cuda.is_available(),
         isc=isc,
         fid=True,

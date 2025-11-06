@@ -19,16 +19,17 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     if latent.ndim != 4:
         raise ValueError(f"Expected 4D latent tensor, got shape {latent.shape}.")
 
+    z = latent
     # accept either channels-first or channels-last layout
-    if latent.shape[1] == vae.embed_dim:
-        z = latent
-    elif latent.shape[-1] == vae.embed_dim:
-        z = latent.permute(0, 3, 1, 2).contiguous()
-    else:
-        raise ValueError(
-            f"Latent tensor channel dimension ({latent.shape[1]} or {latent.shape[-1]}) "
-            f"does not match VAE embed_dim ({vae.embed_dim})."
-        )
+    # if latent.shape[1] == vae.embed_dim:
+    #     z = latent
+    # elif latent.shape[-1] == vae.embed_dim:
+    #     z = latent.permute(0, 3, 1, 2).contiguous()
+    # else:
+    #     raise ValueError(
+    #         f"Latent tensor channel dimension ({latent.shape[1]} or {latent.shape[-1]}) "
+    #         f"does not match VAE embed_dim ({vae.embed_dim})."
+    #     )
 
     target_device = latent.device
     vae_device = next(vae.parameters()).device

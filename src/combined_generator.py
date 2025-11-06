@@ -134,7 +134,7 @@ class CombinedGenerator(torch.nn.Module):
             sampled = distribution.sample()
             indices = sampled.unsqueeze(-1)
 
-        patches = self.generator.generate(
+        patches, _ = self.generator.generate(
             history=history,
             history_idx=history_idx,
             query_idx=indices,

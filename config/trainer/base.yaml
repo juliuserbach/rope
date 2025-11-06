@@ -5,7 +5,8 @@ grad_accum_steps: 1
 num_workers: 4
 precision: bf16
 log_interval: 50
-eval_interval: 1000
+eval_interval: 5000
+log_img_interval: 1000
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -16,3 +17,6 @@ checkpoint:
   load_strict: true
 num_eval_samples: 4
 ema_decay: 0.99
+eval_metrics:
+  - fid
+  - inception_score

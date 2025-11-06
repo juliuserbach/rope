@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple, List
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -11,6 +12,21 @@ from x_transformers.x_transformers import Attention, FeedForward, Encoder, ViTra
 
 from src import diffusion_loss
 from src.vae import AutoencoderKL
+
+
+@dataclass
+class DecoderKVCache:
+    """
+    Lightweight container tracking cached key/value projections per decoder layer.
+    """
+    layer_states: list[Intermediates | None]
+    cached_len: int = 0
+
+    def clone(self) -> "DecoderKVCache":
+        return DecoderKVCache(
+            layer_states=list(self.layer_states),
+            cached_len=self.cached_len,
+        )
 
 class ArbitraryOrderDecoder(nn.Module):
     """
@@ -37,6 +53,10 @@ class ArbitraryOrderDecoder(nn.Module):
                 flash=flash,
             ))
 
+    def init_cache(self) -> DecoderKVCache:
+        """Create an empty cache matching the decoder depth."""
+        return DecoderKVCache(layer_states=[None] * len(self.layers))
+
     def forward(
         self,
         x: Tensor,
@@ -46,6 +66,7 @@ class ArbitraryOrderDecoder(nn.Module):
         mask: Optional[Tensor] = None,
         context_mask: Optional[Tensor] = None,
         return_attn: bool = False,
+        cache: DecoderKVCache | None = None,
     ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
         """
         Args:
@@ -58,21 +79,37 @@ class ArbitraryOrderDecoder(nn.Module):
             If `return_attn` is True, also returns a list with the attention intermediates
             (one per decoder layer).
         """
+        use_cache = cache is not None
+        if use_cache and len(cache.layer_states) != len(self.layers):
+            raise ValueError("DecoderKVCache has mismatched number of layers.")
 
-        attn_intermediates: List[Intermediates] = [] if return_attn else None
+        attn_intermediates: List[Intermediates] | None = [] if return_attn else None
 
-        for layer in self.layers:
-            x, intermediates = layer(
+        cached_len = cache.cached_len if use_cache else 0
+        if cached_len > context.size(1):
+            raise ValueError("Cached context length exceeds provided context.")
+
+        new_context = context[:, cached_len:, :]
+
+        for idx, layer in enumerate(self.layers):
+            layer_cache = cache.layer_states[idx] if use_cache else None
+            x, layer_intermediates, cache_update = layer(
                 x,
-                context,
+                new_context,
                 attn_mask=attn_mask,
                 mask=mask,
                 context_mask=context_mask,
                 record_attn=return_attn,
+                cache=layer_cache,
+                need_cache=use_cache,
             )
             if return_attn:
-                attn_intermediates.append(intermediates)
+                attn_intermediates.append(layer_intermediates)
+            if use_cache:
+                cache.layer_states[idx] = cache_update if cache_update is not None else layer_cache
 
+        if use_cache:
+            cache.cached_len = context.size(1)
 
         return (x, attn_intermediates) if return_attn else (x, None)
 
@@ -120,20 +157,25 @@ class _DecoderBlock(nn.Module):
         mask: Optional[Tensor],
         context_mask: Optional[Tensor],
         record_attn: bool = False,
-    ) -> Tuple[Tensor, Optional[Intermediates]]:
+        cache: Intermediates | None = None,
+        need_cache: bool = False,
+    ) -> Tuple[Tensor, Optional[Intermediates], Intermediates | None]:
         # Cross-attention
         attn_inputs = dict(
             context=context,
             mask=mask,
             context_mask=context_mask,
             attn_mask=attn_mask,
-            return_intermediates=record_attn,
         )
+        if cache is not None:
+            attn_inputs["cache"] = cache
+        return_intermediates = record_attn or need_cache
+        attn_inputs["return_intermediates"] = return_intermediates
         attn_result = self.attn(
             self.norm_attn(queries),
             **attn_inputs,
         )
-        if record_attn:
+        if return_intermediates:
             attn_out, intermediates = attn_result
         else:
             attn_out, intermediates = attn_result, None
@@ -143,9 +185,9 @@ class _DecoderBlock(nn.Module):
         ff_out = self.ff(self.norm_ff(queries))
         queries = queries + ff_out
 
-        if record_attn:
-            return queries, intermediates
-        return queries, None
+        attn_info = intermediates if record_attn else None
+        cache_out = intermediates if need_cache else None
+        return queries, attn_info, cache_out
 
         
 class ArbitraryOrderGenerator(nn.Module):
@@ -208,6 +250,10 @@ class ArbitraryOrderGenerator(nn.Module):
                               width=diffusion_width)
         self.latent_mode = False
         self._vae_device = None
+
+    def init_kv_cache(self) -> DecoderKVCache:
+        """Return an empty decoder KV cache compatible with this generator."""
+        return self.decoder.init_cache()
 
     @staticmethod
     def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
@@ -286,7 +332,7 @@ class ArbitraryOrderGenerator(nn.Module):
         patch_latents = self.to_latent(patches)  # (B, N_patches, dim_latent)
         return patch_latents
 
-    def forward(self, history, history_idx, query_idx, condition, causal=True):
+    def forward(self, history, history_idx, query_idx, condition, causal=True, cache: DecoderKVCache | None = None):
         """
         Args:
             history: (B, L, dim_patch) current history of generated patches
@@ -331,7 +377,8 @@ class ArbitraryOrderGenerator(nn.Module):
             x=query_embeddings,
             context=history,
             attn_mask=attn_mask,
-            return_attn=False
+            return_attn=False,
+            cache=cache,
         )  # (B, N_patches, dim_latent)
         return decoder_out
         
@@ -368,7 +415,14 @@ class ArbitraryOrderGenerator(nn.Module):
         )
         return loss
     
-    def generate(self, history, history_idx, query_idx, condition):
+    def generate(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        cache: DecoderKVCache | None = None,
+    ):
         """
         Generate the next patch conditioning vectors.
         Args:
@@ -376,26 +430,27 @@ class ArbitraryOrderGenerator(nn.Module):
             history_idx:   (B, L) position idxes of known patches
             query_idx:     (B, 1) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
+            cache: optional decoder KV cache for incremental generation.
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
-            sampled_patch_latent: (B, N_patches, dim_latent) generated patch latents
         """
         decoder_out = self.forward(
             history,
             history_idx,
             query_idx,
             condition,
-            causal=False
+            causal=False,
+            cache=cache,
         )  # (B, N_patches, dim_latent)
         # diffusion sampling
-        # put sequence in batch dimension for diffusion sampling
-        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        sampled_patch_latent = decoder_out  # (B, N_patches, dim_latent)
+        flat_latent = sampled_patch_latent.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         sampled_patch = self.flow_head.sample(
-            z=decoder_out,
+            z=flat_latent,
             cfg=1.0
         )  # (B * N_patches, dim_patch)
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
-        return sampled_patch
+        return sampled_patch, sampled_patch_latent
 
     
 class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
@@ -461,16 +516,24 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         loss = nn.functional.cross_entropy(logits, target.long())
         return loss
     
-    def generate(self, history, history_idx, query_idx, condition):
+    def generate(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        cache: DecoderKVCache | None = None,
+    ):
         decoder_out = self.forward(
             history,
             history_idx,
             query_idx,
             condition,
-            causal=False
+            causal=False,
+            cache=cache,
         )  # (B, N_patches, dim_latent)
         logits = self.to_logits(decoder_out)  # (B, N_patches, n_discrete_tokens)
         probs = nn.functional.softmax(logits, dim=-1)  # (B, N_patches, n_discrete_tokens)
         sampled_tokens = torch.multinomial(probs.view(-1, self.n_discrete_tokens), num_samples=1)  # (B * N_patches, 1)
         sampled_tokens = sampled_tokens.view(-1, query_idx.shape[1])  # (B, N_patches)
-        return sampled_tokens        
+        return sampled_tokens, decoder_out

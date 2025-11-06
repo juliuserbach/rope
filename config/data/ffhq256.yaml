@@ -19,6 +19,7 @@ train:
     manifest_path: null
     use_manifest_cache: true
     force_manifest_refresh: false
+    # first_n: 60000
     transform:
       _target_: torchvision.transforms.Compose
       transforms:
@@ -35,3 +36,22 @@ train:
     shuffle: true
     drop_last: true
     num_workers: ${trainer.num_workers}
+# val:
+#   dataset:
+#     _target_: data.ffhq_dataloader.ImageDataset
+#     folder: ${data.root}
+#     attributes_folder: ${data.attributes_root}
+#     resolution: ${model.img_size}
+#     load_latents: ${data.latent}
+#     latents_folder: ${data.latents_root}
+#     latents_key: moments
+#     latents_flip_key: moments_flip
+#     latents_random_flip: false
+#     latent_transform: null
+#     transform: ${data.train.dataset.transform}
+#     last_n: 10000
+#   loader:
+#     batch_size: ${trainer.batch_size}
+#     shuffle: false
+#     drop_last: false
+#     num_workers: ${trainer.num_workers}

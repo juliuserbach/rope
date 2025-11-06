@@ -15,6 +15,6 @@ label_drop_prob: 0.1
 num_diffusion_steps: 10
 diffusion_width: 1024
 diffusion_depth: 3
-diffusion_batch_mul: 4
+diffusion_batch_mul: 8
 grad_checkpointing: false
 positional_embedding: sinusoidal

@@ -119,6 +119,8 @@ class ImageDataset(torch.utils.data.Dataset):
         manifest_path: Optional[str] = None,
         use_manifest_cache: bool = True,
         force_manifest_refresh: bool = False,
+        first_n: Optional[int] = None,
+        last_n: Optional[int] = None,
     ):
         self.parent_folder = Path(folder)
         self.resolution = resolution
@@ -175,7 +177,12 @@ class ImageDataset(torch.utils.data.Dataset):
                     self._write_manifest(samples, missing_latents)
 
         self.samples = samples
+        if first_n is not None:
+            self.samples = self.samples[:first_n]
+        if last_n is not None:
+            self.samples = self.samples[-last_n:]
         self.image_paths = [sample[0] for sample in self.samples]
+        
         if self.load_latents and missing_latents:
             warnings.warn(
                 f"Skipped {missing_latents} files without cached latents under '{self.latents_folder}'.",
@@ -226,8 +233,8 @@ class ImageDataset(torch.utils.data.Dataset):
         latent_tensor = torch.from_numpy(latent_array).float()
         # inintialize as DiagonalGaussianDistribution 
         posterior = DiagonalGaussianDistribution(latent_tensor.unsqueeze(0))
-        latent_tensor = posterior.sample().mul_(0.2325)[0]  # scale to match VAE output stddev # H, W, C
-        return latent_tensor.permute(2, 0, 1)  # C, H, W
+        latent_tensor = posterior.sample().mul_(0.2325)[0]  # scale to match VAE output stddev # C, H, W
+        return latent_tensor
 
     def __getitem__(self, idx):
         image_path, attr_path, attr_data, rel_path = self.samples[idx]

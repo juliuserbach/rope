@@ -217,6 +217,10 @@ def evaluate(
 
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
+    # print time needed for evaluation on rank 0
+    if torch.distributed.is_initialized():
+        if dist.get_rank() == 0:
+            tic = torch.cuda.Event(enable_timing=True)
     if "fid" in metrics or "inception_score" in metrics:
         _metrics = fid_eval.evaluate_fid_combined(
             planner=RandomPlanner(),
@@ -227,11 +231,17 @@ def evaluate(
             batch_size=16,
             num_classes=model.n_classes,
             tmp_dir="fid_eval_tmp",
-            fid_statistics_file=None,
             real_dataset_path=real_dataset_path,
         )
         metrics["fid"] = _metrics.get("fid", float("nan"))
         metrics["inception_score"] = _metrics.get("inception_score", float("nan"))
+    if torch.distributed.is_initialized():
+        if dist.get_rank() == 0:
+            toc = torch.cuda.Event(enable_timing=True)
+            toc.record()
+            torch.cuda.synchronize()
+            elapsed_time = tic.elapsed_time(toc) / 1000.0  # seconds
+            print(f"[Eval] Completed evaluation in {elapsed_time:.2f} seconds.")
     model.train()
     return metrics
 
@@ -280,6 +290,7 @@ def log_eval_samples(
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
+    num_prefill = 0
     if given_sudoku_numbers is not None:
         images, label = batch
         # fill in given numbers
@@ -293,17 +304,19 @@ def log_eval_samples(
         )
 
     context_factory = amp_context or nullcontext
+    kv_cache = model.init_kv_cache()
 
     with context_factory():
         for seq_idx in range(num_prefill, num_patches):
             history = generated_patches[:, :seq_idx, :]
             history_indices = perm[:, :seq_idx]
             query_indices = perm[:, seq_idx: seq_idx + 1]
-            sampled_patch = model.generate(
+            sampled_patch, _ = model.generate(
                 history=history,
                 history_idx=history_indices,
                 query_idx=query_indices,
                 condition=labels,
+                cache=kv_cache,
             )
             generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
 
@@ -314,7 +327,7 @@ def log_eval_samples(
     if was_training:
         model.train()
 
-    num_to_save = min(num_images, images.size(0))
+    num_to_save = min(num_images, batch_size)
     if num_to_save == 0:
         return
 
@@ -324,24 +337,38 @@ def log_eval_samples(
     uses_vae = latent_mode and vae is not None
 
     if uses_vae:
-        # sanity check patchify and unpatchify using canonical B,C,H,W images
-        original_patches = model.patchify(images.contiguous(), patch_size)
-        originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
-        decoded_originals = decode(vae, originals, output_range="unit").cpu()
-        decoded_recon = decode(vae, recon, output_range="unit").cpu()
-        originals = decoded_originals
-        reconstructions = decoded_recon
+        if batch is not None:
+            images, _ = batch
+            originals = images.to(device=device, dtype=param_dtype)
+            # sanity check patchify and unpatchify using canonical B,C,H,W images
+            # example_permutation = sample_permutations(images.size(0), num_patches, device)
+            # original_patches = model.patchify(images.contiguous(), patch_size)
+            # permute
+            # original_patches = gather_by_permutation(original_patches, example_permutation)
+            # unpermute
+            # original_patches = scatter_to_canonical(original_patches, example_permutation)
+            # originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
+            originals = decode(vae, originals, output_range="unit").cpu() # decoder expects 
+        reconstructions = decode(vae, recon, output_range="unit").cpu().clone()
     else:
         # sanity check patchify and unpatchify
-        original_patches = model.patchify(images.contiguous(), patch_size)
-        originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
+        if batch is not None:
+            images, _ = batch
+            images = images.to(device=device, dtype=param_dtype)
+
+            original_patches = model.patchify(images.contiguous(), patch_size)
+            originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
+            originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
+        
         reconstructions = recon.cpu().clone()
-        originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
         reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
 
     logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
     for idx in range(num_to_save):
-        comparison = torch.stack([originals[idx], reconstructions[idx]], dim=0)
+        if batch is None:
+            comparison = reconstructions[idx].unsqueeze(0)
+        else:
+            comparison = torch.stack([originals[idx], reconstructions[idx]], dim=0)
         sample_path = save_dir_step / f"sample_{idx:02d}.png"
         save_image(comparison, sample_path, nrow=2)
         if logged_images is not None:
@@ -434,6 +461,18 @@ def main(cfg: DictConfig) -> None:
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
     num_eval_images = int(getattr(cfg.trainer, "num_eval_samples", 4))
+    eval_interval_value = getattr(cfg.trainer, "eval_interval", 0)
+    eval_interval = int(eval_interval_value)
+    if eval_interval <= 0:
+        eval_interval = None
+
+    log_img_interval_value = getattr(cfg.trainer, "log_img_interval", None)
+    if log_img_interval_value is None:
+        log_img_interval = eval_interval
+    else:
+        log_img_interval = int(log_img_interval_value)
+        if log_img_interval <= 0:
+            log_img_interval = None
 
     decoder = ArbitraryOrderDecoder(
         dim_latent=dim_latent,
@@ -483,7 +522,10 @@ def main(cfg: DictConfig) -> None:
         vae = None
         if latent_mode:
             raise ValueError("Latent mode enabled but no VAE configured.")
-
+    # check how many parameters the models has and how many are trainable
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if is_main_process:
+        print(f"Trainable parameters: {trainable_params / 1e6:.2f} million.")
     if distributed:
         ddp_kwargs: dict[str, Any] = {}
         if device.type == "cuda":
@@ -757,7 +799,16 @@ def main(cfg: DictConfig) -> None:
             if wandb_run is not None:
                 wandb_run.log(train_metrics, step=global_step)
 
-        if global_step % cfg.trainer.eval_interval == 0:
+        should_eval = eval_interval is not None and global_step % eval_interval == 0
+        should_log_images = (
+            num_eval_images > 0
+            and log_img_interval is not None
+            and global_step % log_img_interval == 0
+        )
+        logged_images_this_step = False
+
+        if should_eval:
+            logged_images_this_step = True
             local_val_loss: Optional[float] = None
             # switch to ema model for evaluation
             ema_model.store(unwrap_model(model))
@@ -852,6 +903,40 @@ def main(cfg: DictConfig) -> None:
 
             if distributed:
                 dist.barrier()
+
+        if should_log_images and not logged_images_this_step:
+            ema_model.store(unwrap_model(model))
+            ema_model.copy_to(unwrap_model(model))
+            if is_main_process:
+                given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
+                try:
+                    batch = next(iter(val_loader))
+                except Exception:
+                    batch = None
+                log_eval_samples(
+                    global_step=global_step,
+                    model=unwrap_model(model),
+                    vae=vae,
+                    device=device,
+                    num_patches=num_patches,
+                    dim_patch=dim_patch,
+                    patch_size=patch_size,
+                    img_size=img_size,
+                    save_dir=samples_dir,
+                    num_images=num_eval_images,
+                    batch_size=4,
+                    batch=batch,
+                    num_classes=model.n_classes,
+                    amp_context=amp_context,
+                    wandb_run=wandb_run,
+                    latent_mode=latent_mode,
+                    given_sudoku_numbers=given_sudoku_numbers,
+                )
+            try:
+                ema_model.restore(unwrap_model(model))
+            except Exception:
+                if is_main_process:
+                    print("Warning: failed to restore model parameters after EMA evaluation")
         maybe_save_checkpoint(global_step)
 
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
