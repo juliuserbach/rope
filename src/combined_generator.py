@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from src.policy import PointerPlanner
-from src.decoder_generator import ArbitraryOrderGenerator
+from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache
 
 
 # We'll keep a minimal, explicit state as a plain dict to avoid dataclasses and
@@ -85,6 +85,8 @@ class CombinedGenerator(torch.nn.Module):
         steps are a list of tuples (indices, patch, distribution).
         The state returned (if requested) is the same tuple produced by create_state.
         """
+        # create kv cache
+        self.generator.init_kv_cache(batch_size)
         state = self.create_state(batch_size, condition)
         steps: List[Tuple[Tensor, Tensor, torch.distributions.Categorical]] = []
 
@@ -104,7 +106,7 @@ class CombinedGenerator(torch.nn.Module):
         out_steps = steps if record_steps else None
         return images, out_state, out_steps
 
-    def generate_next(self, state: Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], *, greedy: bool = False) -> Tuple[Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], Tuple[Tensor, Tensor, torch.distributions.Categorical]]:
+    def generate_next(self, state: Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], *, greedy: bool = False, kv_cache: Optional[DecoderKVCache]=None) -> Tuple[Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], Tuple[Tensor, Tensor, torch.distributions.Categorical]]:
         """Given a state tuple, predict the next patch and return (new_state, step).
 
         new_state is the updated (history, history_idx, mask, condition).
@@ -139,6 +141,7 @@ class CombinedGenerator(torch.nn.Module):
             history_idx=history_idx,
             query_idx=indices,
             condition=condition,
+            cache=kv_cache,
         )
 
         if patches.ndim != 3:
