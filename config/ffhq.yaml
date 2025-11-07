@@ -21,6 +21,9 @@ trainer:
     - fid
     - inception_score
 
+logging:
+  name: ffhq
+
 # expose frequently used fields at the root for legacy modules
 img_size: ${model.img_size}
 image_size: ${env.image_size}

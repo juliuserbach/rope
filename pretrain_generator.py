@@ -87,9 +87,6 @@ def setup_wandb(
 ) -> Optional[WandbRun]:
     if logging_cfg is None:
         return None
-    name = str(getattr(logging_cfg, "name", "")).lower()
-    if name != "wandb":
-        return None
     if not is_main_process:
         return None
 
@@ -210,6 +207,7 @@ def evaluate(
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
     # print time needed for evaluation on rank 0
+    metrics_dict = {}
     if torch.distributed.is_initialized():
         if dist.get_rank() == 0:
             tic = torch.cuda.Event(enable_timing=True)
@@ -225,9 +223,9 @@ def evaluate(
             tmp_dir="fid_eval_tmp",
             real_dataset_path=real_dataset_path,
         )
-        metrics["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
-        metrics["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
-        metrics["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
+        metrics_dict["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
+        metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
+        metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if torch.distributed.is_initialized():
         if dist.get_rank() == 0:
             toc = torch.cuda.Event(enable_timing=True)
@@ -236,7 +234,7 @@ def evaluate(
             elapsed_time = tic.elapsed_time(toc) / 1000.0  # seconds
             print(f"[Eval] Completed evaluation in {elapsed_time:.2f} seconds.")
     model.train()
-    return metrics
+    return metrics_dict
 
 @torch.no_grad()
 def log_eval_samples(
@@ -286,6 +284,8 @@ def log_eval_samples(
     num_prefill = 0
     if given_sudoku_numbers is not None:
         images, label = batch
+        batch_size = images.size(0)
+        perm = sample_permutations(batch_size, num_patches, device)
         # fill in given numbers
         generated_patches, perm, num_prefill = fill_sudoku_patches(
             patch_tokens=model.patchify(images.contiguous(), patch_size),
@@ -403,11 +403,14 @@ def main(cfg: DictConfig) -> None:
     precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
     amp_context = make_amp_context(device, precision)
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    wandb_run = setup_wandb(
-        getattr(cfg, "logging", None),
-        resolved_cfg,
-        is_main_process=is_main_process,
-    )
+    if cfg.logging is not None:
+        wandb_run = setup_wandb(
+            cfg.logging,
+            resolved_cfg,
+            is_main_process=is_main_process,
+        )
+    else:
+        wandb_run = None
 
     checkpoint_cfg = None
     ckpt_dir = None
