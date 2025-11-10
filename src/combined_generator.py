@@ -86,7 +86,7 @@ class CombinedGenerator(torch.nn.Module):
         The state returned (if requested) is the same tuple produced by create_state.
         """
         # create kv cache
-        self.generator.init_kv_cache(batch_size)
+        self.generator.init_kv_cache()
         state = self.create_state(batch_size, condition)
         steps: List[Tuple[Tensor, Tensor, torch.distributions.Categorical]] = []
 

@@ -1,4 +1,5 @@
 enabled: true
+_target_: src.vae.AutoencoderKL
 embed_dim: 16
 ch_mult:
   - 1

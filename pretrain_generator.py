@@ -25,6 +25,7 @@ from src.vae import AutoencoderKL
 from src.utils import decode, fill_sudoku_patches
 from src import fid_eval
 from src.policy import RandomPlanner
+from src import mnist_sudoku_evalution
 
 WandbRun = Any
 
@@ -226,6 +227,53 @@ def evaluate(
         metrics_dict["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
         metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
         metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
+    if "accuracy" in metrics:
+        # compute sudoku accuracy
+        mnist_sudoku_evaluator = mnist_sudoku_evalution.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"])
+        # iterate over loader and compute accuracy
+        valid_list = []
+        for batch in loader:
+            images, labels = batch
+            images = images.to(device=device)
+            batch_size = images.size(0)
+            # generate samples
+            perm = sample_permutations(batch_size, model.num_patches, device)
+            param_dtype = next(model.parameters()).dtype
+            patch_dtype = param_dtype
+            generated_patches = torch.zeros(
+                batch_size, model.num_patches, model.dim_patch, device=device, dtype=patch_dtype
+            )
+            context_factory = nullcontext
+            kv_cache = model.init_kv_cache()
+
+            with context_factory():
+                for seq_idx in range(model.num_patches):
+                    history = generated_patches[:, :seq_idx, :]
+                    history_indices = perm[:, :seq_idx]
+                    query_indices = perm[:, seq_idx: seq_idx + 1]
+                    sampled_patch, _ = model.generate(
+                        history=history,
+                        history_idx=history_indices,
+                        query_idx=query_indices,
+                        condition=labels.to(device=device) if labels is not None else None,
+                        cache=kv_cache,
+                    )
+                    generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
+
+            canonical_patches = scatter_to_canonical(generated_patches, perm)
+            recon = model.unpatchify(canonical_patches, model.patch_size, model.height, model.width)
+            # decode if vae is provided
+            if vae is not None:
+                recon = decode(vae, recon, output_range="unit")
+            # classify digits
+            pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
+            # compute accuracy
+            valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
+            # append to list
+            valid_list.append(v for v in valid)
+        accuracy = torch.cat(valid_list, dim=0).mean().item()
+        metrics_dict["accuracy"] = accuracy
+
     if torch.distributed.is_initialized():
         if dist.get_rank() == 0:
             toc = torch.cuda.Event(enable_timing=True)
@@ -502,22 +550,22 @@ def main(cfg: DictConfig) -> None:
         print(f"Model has {total_params / 1e6:.2f} million parameters.")
     latent_mode = bool(getattr(cfg, "latent", False))
     vae_cfg = getattr(cfg, "vae", None)
+    vae = None
     if vae_cfg is not None and bool(getattr(vae_cfg, "enabled", False)):
-        from src.vae import AutoencoderKL
-
-        vae = AutoencoderKL(
-            embed_dim=int(getattr(vae_cfg, "embed_dim")),
-            ch_mult=tuple(int(x) for x in getattr(vae_cfg, "ch_mult")),
-            use_variational=bool(getattr(vae_cfg, "use_variational", True)),
-            ckpt_path=getattr(vae_cfg, "ckpt_path", None),
-        ).to(device)
+        vae_cfg_dict = OmegaConf.to_container(vae_cfg, resolve=True)
+        if not isinstance(vae_cfg_dict, dict):
+            raise TypeError("cfg.vae must resolve to a mapping when enabled.")
+        vae_cfg_dict = dict(vae_cfg_dict)
+        vae_cfg_dict.pop("enabled", None)
+        vae = instantiate(OmegaConf.create(vae_cfg_dict))
+        if not isinstance(vae, torch.nn.Module):
+            raise TypeError("Instantiated VAE is not a torch.nn.Module.")
+        vae.to(device)
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-    else:
-        vae = None
-        if latent_mode:
-            raise ValueError("Latent mode enabled but no VAE configured.")
+    if latent_mode and vae is None:
+        raise ValueError("Latent mode enabled but no VAE configured.")
     # check how many parameters the models has and how many are trainable
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if is_main_process:

@@ -19,5 +19,5 @@ checkpoint:
 num_eval_samples: 4
 ema_decay: 0.99
 eval_metrics:
-  - fid
-  - inception_score
+  fid: true
+  inception_score: true
