@@ -25,7 +25,7 @@ from src.vae import AutoencoderKL
 from src.utils import decode, fill_sudoku_patches
 from src import fid_eval
 from src.policy import RandomPlanner
-from src import mnist_sudoku_evalution
+from src import mnist_sudoku_evaluation
 
 WandbRun = Any
 
@@ -229,7 +229,7 @@ def evaluate(
         metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if "accuracy" in metrics:
         # compute sudoku accuracy
-        mnist_sudoku_evaluator = mnist_sudoku_evalution.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"])
+        mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"])
         # iterate over loader and compute accuracy
         valid_list = []
         for batch in loader:

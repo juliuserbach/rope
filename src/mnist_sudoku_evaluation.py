@@ -1,0 +1,242 @@
+
+
+from functools import cache
+from jaxtyping import Bool, Float, Integer
+import torch
+from torch import nn, Tensor
+import torch.nn.functional as F
+
+
+class MNISTClassifier(nn.Module): 
+    def __init__(self) -> None: 
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 32, kernel_size=3, padding=1) 
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1) 
+        self.pool = nn.MaxPool2d(2, 2) 
+        self.dropout1 = nn.Dropout2d(0.25) 
+        self.dropout2 = nn.Dropout2d(0.5) 
+        self.fc1 = nn.Linear(64 * 7 * 7, 128) 
+        self.fc2 = nn.Linear(128, 10) 
+  
+    def forward(
+        self, 
+        x: Float[Tensor, "batch 1 height width"]
+    ) -> Float[Tensor, "batch 10"]: 
+        x = self.pool(F.relu(self.conv1(x))) 
+        x = self.dropout1(x) 
+        x = self.pool(F.relu(self.conv2(x))) 
+        x = self.dropout2(x) 
+        x = x.view(-1, 64 * 7 * 7) 
+        x = F.relu(self.fc1(x)) 
+        x = self.fc2(x) 
+        return x
+
+
+@cache
+def get_classifier(
+    model_path: str,
+    device: torch.device,
+) -> MNISTClassifier:
+    classifier = MNISTClassifier()
+    classifier.load_state_dict(
+        torch.load(model_path, map_location="cpu", weights_only=True), 
+        strict=False
+    )
+    classifier.eval()
+    return classifier.to(device)
+
+
+class MNISTSudokuEvaluation:
+    """
+    Class to evaluate MNIST Sudoku predictions.
+    Functionalities:
+    1. Load a pre-trained MNIST classifier.
+    2. Classify individual MNIST digit images for each patch in the Sudoku grid. (takes care of 0 predictions as there are no 0 digits in Sudoku)
+    3. check Sudoku validity of the predicted grid.
+    """
+    def __init__(
+        self,
+        classifier_path: str,
+        device: torch.device,
+    ) -> None:
+        self.classifier = get_classifier(classifier_path, device)
+
+    @torch.no_grad()
+    def classify_digits(
+        self,
+        samples: Float[Tensor, "batch 1 height width"]
+    ) -> Integer[Tensor, "batch grid_height grid_width"]:
+        batch_size = samples.shape[0]
+        grid_size = 9
+        tile_shape = (samples.shape[-2] // grid_size, samples.shape[-1] // grid_size)
+        tiles = samples.unfold(2, tile_shape[0], tile_shape[0])\
+            .unfold(3, tile_shape[1], tile_shape[1]).reshape(-1, 1, *tile_shape)
+        logits: Float[Tensor, "batch 10"] = self.classifier(tiles)
+        idx = torch.topk(logits, k=2, dim=1).indices
+        pred = idx[:, 0]
+        # Replace zero predictions with second most probable number
+        zero_mask = pred == 0
+        pred[zero_mask] = idx[zero_mask, 1]
+        pred = pred.reshape(batch_size, grid_size, grid_size)
+        return pred
+
+    @torch.no_grad()
+    def is_valid_sudoku(
+        self,
+        pred: Integer[Tensor, "batch grid_size grid_size"]
+    ) -> torch.BoolTensor:
+        valid, _ = self._sudoku_distance_and_mask(pred - 1)
+        return valid
+
+    @torch.no_grad()
+    def is_valid_sudoku_with_mask(
+        self,
+        pred: Integer[Tensor, "batch grid_size grid_size"],
+    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid_size grid_size"]]:
+        valid, invalid_mask = self._sudoku_distance_and_mask(pred - 1)
+        return valid, invalid_mask
+
+    def visualize_predictions(
+        self,
+        samples: Float[Tensor, "batch channels height width"],
+        predictions: Integer[Tensor, "batch grid grid"],
+        givens: Integer[Tensor, "batch grid grid"],
+        *,
+        include_invalid_conflicts: bool = True,
+        border_color: tuple[float, float, float] = (1.0, 0.0, 0.0),
+        border_thickness: int = 2,
+    ) -> Float[Tensor, "batch 3 height width"]:
+        """
+        Overlay red borders on cells where the model violates Sudoku constraints or overwrites givens.
+
+        Args:
+            samples: Canvas that contains the rendered Sudoku grid (values in [-1, 1] or [0, 1]).
+            predictions: Predicted digits in [1, 9].
+            givens: Ground-truth givens (0 for blank cells).
+            include_invalid_conflicts: Whether to also highlight Sudoku-constraint violations.
+        Returns:
+            RGB tensor ready for visualization.
+        """
+        if samples.dim() != 4:
+            raise ValueError(f"Expected 4D tensor for samples, got shape {samples.shape}")
+        if predictions.shape != givens.shape:
+            raise ValueError("Predictions and givens must share the same shape.")
+
+        base = samples.float()
+        if base.min() < -1.0 or base.max() > 1.0:
+            base = base.clamp(0.0, 1.0)
+        else:
+            base = (base + 1.0) * 0.5
+
+        if base.size(1) == 1:
+            base = base.repeat(1, 3, 1, 1)
+        elif base.size(1) != 3:
+            raise ValueError("Visualization expects 1 or 3 channel inputs.")
+
+        givens = givens.to(predictions.device)
+        givens_mask = givens > 0
+        wrong_given_mask = givens_mask & (predictions != givens)
+
+        invalid_mask: Bool[Tensor, "batch grid grid"] | None = None
+        if include_invalid_conflicts:
+            _, invalid_mask = self.is_valid_sudoku_with_mask(predictions)
+
+        highlight_mask = wrong_given_mask
+        if invalid_mask is not None:
+            highlight_mask = highlight_mask | invalid_mask
+        highlight_mask = highlight_mask.to(base.device)
+
+        return self._draw_red_borders(
+            base,
+            highlight_mask,
+            border_color=border_color,
+            border_thickness=border_thickness,
+        )
+
+    def _sudoku_distance_and_mask(
+        self,
+        pred_zero_indexed: Integer[Tensor, "batch grid grid"],
+    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid grid"]]:
+        batch_size, grid_size, _ = pred_zero_indexed.shape
+        device = pred_zero_indexed.device
+        sub_grid = round(grid_size ** 0.5)
+        digits = pred_zero_indexed.clamp(min=0, max=grid_size - 1).long()
+
+        ones = torch.ones_like(digits, dtype=torch.long)
+        row_counts = torch.zeros(
+            (batch_size, grid_size, grid_size),
+            device=device,
+            dtype=torch.long,
+        )
+        row_counts.scatter_add_(dim=2, index=digits, src=ones)
+        row_dup = (row_counts - 1).clamp_min(0)
+        row_invalid = row_counts.gather(dim=2, index=digits) > 1
+
+        digits_t = digits.transpose(1, 2)
+        col_counts = torch.zeros_like(row_counts)
+        col_counts.scatter_add_(dim=2, index=digits_t, src=ones.transpose(1, 2))
+        col_dup = (col_counts - 1).clamp_min(0)
+        col_invalid = col_counts.gather(dim=2, index=digits_t).transpose(1, 2) > 1
+
+        grids = digits.view(batch_size, sub_grid, sub_grid, sub_grid, sub_grid)
+        grids = grids.permute(0, 1, 3, 2, 4).reshape(batch_size, grid_size, sub_grid * sub_grid)
+        grid_counts = torch.zeros_like(row_counts)
+        grid_counts.scatter_add_(
+            dim=2,
+            index=grids,
+            src=torch.ones_like(grids, dtype=torch.long),
+        )
+        grid_dup = (grid_counts - 1).clamp_min(0)
+        grid_invalid = grid_counts.gather(
+            dim=2, index=grids
+        ).view(
+            batch_size, sub_grid, sub_grid, sub_grid, sub_grid
+        ).permute(0, 1, 3, 2, 4).reshape(batch_size, grid_size, grid_size) > 1
+
+        dist = row_dup.sum(dim=(1, 2)) + col_dup.sum(dim=(1, 2)) + grid_dup.sum(dim=(1, 2))
+        invalid_mask = row_invalid | col_invalid | grid_invalid
+        valid = dist == 0
+        return valid, invalid_mask
+
+    @staticmethod
+    def _draw_red_borders(
+        image: Float[Tensor, "batch 3 height width"],
+        highlight_mask: Bool[Tensor, "batch grid grid"],
+        *,
+        border_color: tuple[float, float, float],
+        border_thickness: int,
+    ) -> Float[Tensor, "batch 3 height width"]:
+        if border_thickness <= 0:
+            raise ValueError("border_thickness must be positive.")
+
+        if not highlight_mask.any():
+            return image
+
+        batch, _, height, width = image.shape
+        grid_size = highlight_mask.shape[-1]
+        step_h = height / grid_size
+        step_w = width / grid_size
+        color = torch.tensor(border_color, dtype=image.dtype, device=image.device).view(3, 1, 1)
+        result = image.clone()
+
+        for b in range(batch):
+            cells = torch.nonzero(highlight_mask[b], as_tuple=False)
+            if cells.numel() == 0:
+                continue
+            for row, col in cells.tolist():
+                top = int(round(row * step_h))
+                bottom = int(round((row + 1) * step_h))
+                left = int(round(col * step_w))
+                right = int(round((col + 1) * step_w))
+                bottom = min(height, max(top + 1, bottom))
+                right = min(width, max(left + 1, right))
+
+                t = min(border_thickness, bottom - top)
+                w = min(border_thickness, right - left)
+
+                result[b, :, top : top + t, left:right] = color
+                result[b, :, bottom - t : bottom, left:right] = color
+                result[b, :, top:bottom, left : left + w] = color
+                result[b, :, top:bottom, right - w : right] = color
+
+        return result
