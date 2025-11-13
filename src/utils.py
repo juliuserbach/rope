@@ -39,13 +39,19 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     with torch.no_grad():
         # iterate through slices of the batch if necessary to fit in memory
         max_batch_size = 64  # adjust based on memory constraints
+        scale = getattr(vae, "scale_factor", None)
+        if scale is None:
+            scale = getattr(vae, "scaling_factor", None)
+        if scale is None:
+            scale = 0.2325
+        z = z / scale
         if z.shape[0] <= max_batch_size:
-            decoded = vae.decode(z / 0.2325)
+            decoded = vae.decode(z)
         else:
             decoded_slices = []
             for i in range(0, z.shape[0], max_batch_size):
                 z_slice = z[i:i + max_batch_size]
-                decoded_slice = vae.decode(z_slice / 0.2325)
+                decoded_slice = vae.decode(z_slice)
                 decoded_slices.append(decoded_slice)
             decoded = torch.cat(decoded_slices, dim=0)
 
@@ -66,6 +72,8 @@ def fill_sudoku_patches(
     given_patches,
     img_size: int,
     patch_size: int,
+    *,
+    return_cell_mask: bool = False,
 ):
     target_device = permuation.device
     if device != target_device:
@@ -109,6 +117,12 @@ def fill_sudoku_patches(
     given_cells = max(0, min(int(given_patches), sudoku_side * sudoku_side))
     num_prefill = min(given_cells * patches_per_cell, num_patches)
 
+    given_cell_mask = None
+    if return_cell_mask:
+        given_cell_mask = torch.zeros(
+            batch_size, sudoku_side * sudoku_side, dtype=torch.bool, device=device
+        )
+
     if num_prefill > 0:
         cell_patch_indices = torch.empty(
             sudoku_side * sudoku_side,
@@ -133,6 +147,8 @@ def fill_sudoku_patches(
         for b in range(batch_size):
             base_perm = permuation[b].clone()
             chosen_cells = torch.randperm(cell_patch_indices.size(0), device=device)[:given_cells]
+            if return_cell_mask and chosen_cells.numel() > 0:
+                given_cell_mask[b, chosen_cells] = True
             prefill_indices = cell_patch_indices[chosen_cells].reshape(-1)
             shuffle_order = torch.randperm(prefill_indices.numel(), device=device)
             prefill_indices = prefill_indices[shuffle_order]
@@ -145,4 +161,7 @@ def fill_sudoku_patches(
         batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
         prefill_idx = permuation[:, :num_prefill]
         generated_patches[:, :num_prefill, :] = patch_tokens[batch_idx, prefill_idx, :]
+    if return_cell_mask:
+        mask = given_cell_mask.view(batch_size, sudoku_side, sudoku_side) if given_cell_mask is not None else None
+        return generated_patches, permuation, num_prefill, mask
     return generated_patches, permuation, num_prefill

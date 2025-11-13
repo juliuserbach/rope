@@ -166,7 +166,7 @@ def _evaluate_fid_single(
             cond = _build_condition_tensor(labels_seq, cur_indices, device)
 
             with torch.no_grad():
-                images, _, _ = combo.sample(
+                images, _, _, _ = combo.sample(
                     batch_size=len(cur_indices),
                     condition=cond,
                     greedy=(sample_mode == "greedy"),
@@ -252,7 +252,7 @@ def _evaluate_fid_distributed(
                 break
             cond = _build_condition_tensor(labels_seq, cur_indices, device)
             with torch.no_grad():
-                images, _, _ = combo.sample(
+                images, _, _, _ = combo.sample(
                     batch_size=len(cur_indices),
                     condition=cond,
                     greedy=(sample_mode == "greedy"),

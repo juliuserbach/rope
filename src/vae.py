@@ -1,7 +1,7 @@
 # Adopted from LDM's KL-VAE: https://github.com/CompVis/latent-diffusion
 import torch
 import torch.nn as nn
-
+from typing import Iterable
 import numpy as np
 
 
@@ -488,3 +488,142 @@ class AutoencoderKL(nn.Module):
             return self.training_step(inputs, disable, optimizer_idx)
         else:
             return self.validation_step(inputs, disable)
+
+
+class VAE(nn.Module):
+    def __init__(self, latent_dim: int, hidden_dims: Iterable[int], image_shape: tuple[int, int, int]=(1, 28, 28), **kwargs):
+        super().__init__()
+        hidden_dims = tuple(hidden_dims)
+        if not hidden_dims:
+            raise ValueError("hidden_dims must contain at least one integer.")
+        self.latent_dim = latent_dim
+        self.image_shape = image_shape
+        flat_dim = int(torch.prod(torch.tensor(image_shape)))
+
+        encoder_layers: list[nn.Module] = []
+        prev_dim = flat_dim
+        for width in hidden_dims:
+            encoder_layers.append(nn.Linear(prev_dim, width))
+            encoder_layers.append(nn.SiLU())
+            prev_dim = width
+        self.encoder = nn.Sequential(*encoder_layers)
+        self.fc_mu = nn.Linear(prev_dim, latent_dim)
+        self.fc_logvar = nn.Linear(prev_dim, latent_dim)
+
+        decoder_layers: list[nn.Module] = []
+        prev_dim = latent_dim
+        for width in reversed(hidden_dims):
+            decoder_layers.append(nn.Linear(prev_dim, width))
+            decoder_layers.append(nn.SiLU())
+            prev_dim = width
+        decoder_layers.append(nn.Linear(prev_dim, flat_dim))
+        self.decoder = nn.Sequential(*decoder_layers)
+
+    def _split_into_tiles(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int]]:
+        if x.ndim != 4:
+            raise ValueError(f"Expected 4D tensor (B, C, H, W), got shape {tuple(x.shape)}.")
+        batch, channels, height, width = x.shape
+        tile_c, tile_h, tile_w = self.image_shape
+        if channels != tile_c:
+            raise ValueError(f"Expected {tile_c} channels, received {channels}.")
+        if height % tile_h != 0 or width % tile_w != 0:
+            raise ValueError(
+                f"Input spatial dims {(height, width)} must be divisible by tile size {(tile_h, tile_w)}."
+            )
+        grid_h = height // tile_h
+        grid_w = width // tile_w
+        tiles = (
+            x.view(batch, channels, grid_h, tile_h, grid_w, tile_w)
+            .permute(0, 2, 4, 1, 3, 5)
+            .contiguous()
+            .view(batch * grid_h * grid_w, -1)
+        )
+        return tiles, (batch, grid_h, grid_w)
+
+    def _reshape_latent_to_grid(
+        self, tensor: torch.Tensor, batch: int, grid_h: int, grid_w: int
+    ) -> torch.Tensor:
+        return (
+            tensor.view(batch, grid_h, grid_w, -1)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+
+    def encode(self, x: torch.Tensor, return_dist: bool = True):
+        tiles, (batch, grid_h, grid_w) = self._split_into_tiles(x)
+        hidden = self.encoder(tiles)
+        mu = self.fc_mu(hidden)
+        logvar = self.fc_logvar(hidden)
+        mu = self._reshape_latent_to_grid(mu, batch, grid_h, grid_w)
+        logvar = self._reshape_latent_to_grid(logvar, batch, grid_h, grid_w)
+        parameters = torch.cat((mu, logvar), dim=1)
+        if return_dist:
+            return DiagonalGaussianDistribution(parameters)
+        return mu, logvar
+
+    def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        std = torch.exp(0.5 * logvar)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        if z.ndim == 2:
+            batch = z.size(0)
+            grid_h = grid_w = 1
+            latents = z
+        elif z.ndim == 4:
+            batch, channels, grid_h, grid_w = z.shape
+            if channels != self.latent_dim:
+                raise ValueError(
+                    f"Latent channel dim ({channels}) must match latent_dim ({self.latent_dim})."
+                )
+            latents = (
+                z.permute(0, 2, 3, 1)
+                .contiguous()
+                .view(batch * grid_h * grid_w, self.latent_dim)
+            )
+        else:
+            raise ValueError(f"Expected latent tensor of rank 2 or 4, got shape {tuple(z.shape)}.")
+
+        reconstruction = self.decoder(latents)
+        reconstruction = torch.sigmoid(reconstruction)
+        # rescale to -1, 1
+        reconstruction = reconstruction * 2.0 - 1.0
+        tiles = reconstruction.view(-1, *self.image_shape)
+
+        if grid_h == 1 and grid_w == 1:
+            return tiles.view(batch, *self.image_shape)
+
+        tiles = tiles.view(batch, grid_h, grid_w, *self.image_shape)
+        tiles = tiles.permute(0, 3, 1, 4, 2, 5).contiguous()
+        return tiles.view(
+            batch,
+            self.image_shape[0],
+            grid_h * self.image_shape[1],
+            grid_w * self.image_shape[2],
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mu, logvar = self.encode(x, return_dist=False)
+        z = self.reparameterize(mu, logvar)
+        reconstruction = self.decode(z)
+        return reconstruction, mu, logvar
+
+    def sample(self, num_samples: int, device: torch.device) -> torch.Tensor:
+        noise = torch.randn(num_samples, self.latent_dim, device=device)
+        with torch.no_grad():
+            samples = self.decode(noise)
+        return samples
+    
+    @classmethod
+    def from_checkpoint(cls, ckpt_path: str) -> "VAE":
+        checkpoint = torch.load(ckpt_path, map_location="cpu")
+        model_args = checkpoint.get("config", {})
+        vae = cls(**model_args)
+        vae.load_state_dict(checkpoint["model_state_dict"])
+        print(f"Loaded VAE from checkpoint: {ckpt_path}")
+        # add scale if present
+        if "latent_std" in checkpoint:
+            vae.scale_factor = 1/checkpoint["latent_std"]
+            print(f"Loaded latent std: {vae.scale_factor}")
+        return vae

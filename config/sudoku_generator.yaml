@@ -5,6 +5,7 @@ defaults:
   - optim: adamw
   - logging: wandb
   - env: base
+  - vae: sudoku_vae
   - _self_
 
 run:
@@ -13,9 +14,22 @@ run:
   output_dir: ${hydra:run.dir}
 
 trainer:
-  batch_size: 12
+  batch_size: 128
+  online_encoding: true
+  eval_interval: 5000
+  log_attention_heatmaps: true
+  eval_metrics: 
+    accuracy: pretrained_models/classifiers/mnist_classifier.pth
+    fid: false
+    inception_score: false
+  max_steps: 250000
 
 
+logging:
+  name: sudoku_generator
+
+checkpoint:
+  load_path: outputs/2025-11-06/18-25-33/checkpoints/checkpoint_step_035000.pt  # replace with your checkpoint path
 # optim:
 #   lr: 1e-4        # replace with the Sudoku learning rate you want
 #   scheduler: null
@@ -35,4 +49,3 @@ device: ${run.device}
 
 latent: ${env.latent}
 use_lpips: ${env.use_lpips}
-pointer_d: ${env.pointer_d}

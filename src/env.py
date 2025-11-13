@@ -19,10 +19,13 @@ class Environment():
                  device, 
                  patch_size,
                  image_size,
+                 online_encode,
                  config):
         self.generator = generator
         self.dataloader = dataloader
         self.device = device
+        self.vae = vae
+        self.online_encode = online_encode
         self.lpips_fn = lpips.LPIPS(net='alex').to(device)
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
@@ -49,27 +52,17 @@ class Environment():
             condition = condition.to(device=device, dtype=torch.long)
 
         batch_size = gt.shape[0]
-        img_channels = self.generator.dim_patch // (self.generator.patch_size ** 2)
-        if gt.ndim == 4 and gt.shape[1] == img_channels:
-            gt_bchw = gt
-            gt_bhwc = gt.permute(0, 2, 3, 1).contiguous()
-        elif gt.ndim == 4 and gt.shape[-1] == img_channels:
-            gt_bhwc = gt
-            gt_bchw = gt.permute(0, 3, 1, 2).contiguous()
-        else:
-            raise ValueError(f"Unexpected ground-truth shape {gt.shape} for image channels {img_channels}.")
+        
 
-        # generator.patchify now expects canonical B,C,H,W - pass gt_bchw
-        gt_patches = self.generator.patchify(gt_bchw, self.generator.patch_size)
-
-        # if self.generator.latent and getattr(self.generator, "vae", None) is not None:
-        #     generator_device = next(self.generator.parameters()).device
-        #     gt_image_decoded = self.generator.decode(
-        #         gt_bchw.to(generator_device),
-        #         output_range="normalized",
-        #     ).to(gt_bchw.device)
-        # else:
-        gt_image_decoded = gt_bchw
+        if self.vae is not None and self.online_encode:
+            # encode ground-truth images to latent space
+            with torch.no_grad():
+                gt = self.vae.encode(gt).sample() * self.vae.scale_factor
+            
+        gt_patches = self.generator.patchify(
+            gt,
+            self.generator.patch_size,
+        )  # B, N_patches, dim_patch
 
         # mask to indicate which patches have been generated already (0 = generated, 1 = not generated)
         mask = torch.ones(batch_size, self.seq_len, device=device)
@@ -77,16 +70,21 @@ class Environment():
         history_latent = torch.empty(batch_size, 0, self.generator.dim_latent, device=device)
         history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
 
+        # init kv-cache 
+        kv_cache = self.generator.init_kv_cache()
+
+
         self.mask = mask
         state = {
             'mask': mask,
-            'gt_image': gt_image_decoded,
-            'gt': gt_bchw,
+            'gt_image': gt,
+            'gt': gt,
             'gt_patches': gt_patches,
             'condition': condition,
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
+            'kv_cache': kv_cache,
         }
         return state
 
@@ -105,6 +103,7 @@ class Environment():
         history = state['history']
         history_idx = state['history_idx']
         condition = state['condition']
+        kv_cache = state.get('kv_cache', None)
 
         if action.dim() == 1:
             query_idx = action.unsqueeze(1)
@@ -117,7 +116,8 @@ class Environment():
             history_latent,
             history_idx,
             query_idx=query_idx,
-            condition=condition
+            condition=condition,
+            cache=kv_cache,
         )
         # update mask: set the generated patch to 0
         batch_indices = torch.arange(mask.shape[0], device=mask.device)
@@ -143,12 +143,18 @@ class Environment():
                 target=target_patch.unsqueeze(1),
                 deterministic_loss=True,
             )
-            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"] * t
         
         
         # update history
-        history = torch.cat([history, sampled_patch], dim=1)
-        history_latent = torch.cat([history_latent, sampled_patch_latent], dim=1)
+        if self.config.teacher_forcing:
+            history = torch.cat([history, target_patch.unsqueeze(1)], dim=1)
+            # encode target patch to latent space
+            target_latent_patch = self.generator.to_latent(target_patch.unsqueeze(1))
+            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+        else: 
+            history = torch.cat([history, sampled_patch], dim=1)
+            history_latent = torch.cat([history_latent, sampled_patch_latent], dim=1)
         history_idx = torch.cat([history_idx, query_idx], dim=1)
 
         done = (t == self.seq_len - 1)
@@ -165,7 +171,7 @@ class Environment():
             # compute reward (MSE, LPIPS, etc.) between generated image and gt
             generated_bchw = canvas  # already B,C,H,W
             mse = torch.nn.functional.mse_loss(generated_bchw, state['gt_image'])
-            reward += -mse  # negative MSE as reward
+            reward += - self.config.reward.mse_weight * mse # negative MSE as reward
             if self.config.reward.lpips_weight > 0.0:
                 lpips_score = self.lpips_fn(generated_bchw, state['gt_image']).mean()
                 reward += -lpips_score * self.config.reward.lpips_weight # negative LPIPS as reward
@@ -179,6 +185,7 @@ class Environment():
             'gt': state['gt_image'],
             'gt_patches': state['gt_patches'],
             'condition': condition,
+            'kv_cache': kv_cache,
         }
 
         self.mask = mask

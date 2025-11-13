@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, Callable
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 from torchvision.datasets import MNIST
+import pandas as pd
 
 _DEFAULT_DATA_ROOT = (
     Path(__file__).resolve().parent
@@ -37,6 +38,7 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
         deterministic_eval: bool = True,
         mnist_resize: int = 28,
         seed: int = 0,
+        transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         data_root = Path(data_root) if data_root is not None else _DEFAULT_DATA_ROOT
@@ -49,6 +51,7 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
         self.givens_range = tuple(givens_range) if givens_range is not None else None
         self.deterministic_eval = deterministic_eval
         self.seed = seed
+        self.transform = transform
 
         sudokus = np.load(self.data_root / "sudokus.npy")
         if split == "train":
@@ -67,12 +70,32 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
                 align_corners=False,
             )
         digits = digits.squeeze(1)
-        self.digits_by_label = [
-            digits[mnist.targets == label].clone() for label in range(10)
-        ]
+        self.digits_by_label = self.get_chosen_mnist_images(digits, mnist.targets)
         self.grid_shape = (9, 9)
         self.tile_size = (mnist_resize, mnist_resize)
         self.cell_count = self.grid_shape[0] * self.grid_shape[1]
+
+    def get_chosen_mnist_images(self, digits, labels) -> torch.Tensor:
+
+
+            top_images_df = pd.read_csv(self.data_root / "top_5000_values.csv")
+
+            digits_by_label = []
+            for target_label in range(10):  # 0-9
+                selected_indices_df = top_images_df[top_images_df.label == target_label]
+                
+                selected_indices_df.sort_values(by="confidence", ascending=False, inplace=True)
+                selected_indices_df = selected_indices_df
+
+                selected_indices = selected_indices_df["image_index"].values
+
+                all_label_images = digits[labels == target_label]
+                selected_images = all_label_images[selected_indices]
+
+                # assert len(selected_images) == self.cfg.top_n
+                digits_by_label.append(selected_images)
+
+            return digits_by_label
 
     def __len__(self) -> int:
         return len(self.sudokus)
@@ -105,7 +128,7 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
         grid = self.sudokus[idx % len(self.sudokus)]
         rng = self._rng_for_index(idx)
 
-        tiles = [
+        tiles: list[torch.Tensor] = [
             self._sample_digit(int(digit.item()), rng) for digit in grid.view(-1)
         ]
         tiles_tensor = torch.stack(tiles).float() 
@@ -118,7 +141,9 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
             .reshape(1, self.grid_shape[0] * self.tile_size[0], -1)
             .contiguous()
         )
-        image = image.mul(2.0).sub_(1.0)
+        image = (image / 255.0).mul(2.0).sub_(1.0)
+        if self.transform is not None:
+            image = self.transform(image)
 
         givens_mask = self._sample_givens_mask(rng)
-        return image, grid
+        return image, 0

@@ -171,10 +171,19 @@ class _DecoderBlock(nn.Module):
             attn_inputs["cache"] = cache
         return_intermediates = record_attn or need_cache
         attn_inputs["return_intermediates"] = return_intermediates
-        attn_result = self.attn(
-            self.norm_attn(queries),
-            **attn_inputs,
-        )
+        attend_module = getattr(self.attn, "attend", None)
+        original_flash = getattr(attend_module, "flash", False) if attend_module is not None else False
+        disable_flash = record_attn and original_flash
+        if disable_flash and attend_module is not None:
+            attend_module.flash = False
+        try:
+            attn_result = self.attn(
+                self.norm_attn(queries),
+                **attn_inputs,
+            )
+        finally:
+            if disable_flash and attend_module is not None:
+                attend_module.flash = original_flash
         if return_intermediates:
             attn_out, intermediates = attn_result
         else:
@@ -332,25 +341,50 @@ class ArbitraryOrderGenerator(nn.Module):
         patch_latents = self.to_latent(patches)  # (B, N_patches, dim_latent)
         return patch_latents
 
-    def forward(self, history, history_idx, query_idx, condition, causal=True, cache: DecoderKVCache | None = None):
+    def forward(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        causal=True,
+        cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
+    ):
         """
         Args:
-            history: (B, L, dim_patch) current history of generated patches
+            history: (B, L, dim_patch) current history of generated patches or
+                     (B, L, dim_latent) when latents are provided directly.
             history_idx:   (B, L) position idxes of known patches
             query_idx:     (B, L) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
+            return_attn: when True, also return attention intermediates for analysis.
         """
         # encode history to latent space
-        if history.size(1) != 0:
-            history = self.to_latent(history)  # (B, L, dim_latent)
+        history_len = history.size(1)
+        if history_len == 0:
+            history_latents = history.new_empty(history.size(0), 0, self.dim_latent)
         else:
-            # adapt dim to dim_latent
-            history = history.new_empty(history.size(0), 0, self.dim_latent)
+            feat_dim = history.size(-1)
+            if feat_dim == self.dim_latent:
+                history_latents = history
+            elif feat_dim == self.dim_patch:
+                history_latents = self.to_latent(history)
+            else:
+                raise ValueError(
+                    f"Unsupported history feature dimension {feat_dim}. "
+                    f"Expected dim_patch={self.dim_patch} or dim_latent={self.dim_latent}."
+                )
         # add positional embeddings
-        history_pos_embeddings = self._positional_lookup(history_idx)
+        if history_idx.shape[1] != history_latents.shape[1]:
+            raise ValueError("history_idx length must match history sequence length.")
+
+        if history_idx.numel():
+            history_pos_embeddings = self._positional_lookup(history_idx)
+            history = history_latents + history_pos_embeddings
+        else:
+            history = history_latents
         query_pos_embeddings = self._positional_lookup(query_idx)
-        # add them to prepare decoder input (context)
-        history = history + history_pos_embeddings  # (B, N_patches, dim_latent)
         # add class conditioning if enabled
         B = history.shape[0]
         if condition is not None and self.use_class_conditioning:
@@ -373,14 +407,14 @@ class ArbitraryOrderGenerator(nn.Module):
         else:
             attn_mask = None
         # decode
-        decoder_out, _ = self.decoder(
+        decoder_out, attn_info = self.decoder(
             x=query_embeddings,
             context=history,
             attn_mask=attn_mask,
-            return_attn=False,
+            return_attn=return_attn,
             cache=cache,
         )  # (B, N_patches, dim_latent)
-        return decoder_out
+        return (decoder_out, attn_info) if return_attn else decoder_out
         
     def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False):
         """
@@ -393,6 +427,11 @@ class ArbitraryOrderGenerator(nn.Module):
         Returns:
             loss: diffusion loss
         """
+        # check if teacher forcing is used and then set causal to True
+        if history.shape[1] == query_idx.shape[1]:
+            causal = True
+        else:
+            causal = False
         decoder_out = self.forward(
             history,
             history_idx,
@@ -422,6 +461,7 @@ class ArbitraryOrderGenerator(nn.Module):
         query_idx,
         condition,
         cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
     ):
         """
         Generate the next patch conditioning vectors.
@@ -431,25 +471,34 @@ class ArbitraryOrderGenerator(nn.Module):
             query_idx:     (B, 1) position idxes of patches to generate
             condition: optional class labels (ignored if classifier-free)
             cache: optional decoder KV cache for incremental generation.
+            return_attn: when True, also return attention intermediates from the decoder.
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
         """
-        decoder_out = self.forward(
+        decoder_forward = self.forward(
             history,
             history_idx,
             query_idx,
             condition,
             causal=False,
             cache=cache,
-        )  # (B, N_patches, dim_latent)
+            return_attn=return_attn,
+        )
+        if return_attn:
+            decoder_out, attn_intermediates = decoder_forward
+        else:
+            decoder_out = decoder_forward
+            attn_intermediates = None
         # diffusion sampling
-        sampled_patch_latent = decoder_out  # (B, N_patches, dim_latent)
-        flat_latent = sampled_patch_latent.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         sampled_patch = self.flow_head.sample(
-            z=flat_latent,
+            z=decoder_out,
             cfg=1.0
         )  # (B * N_patches, dim_patch)
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
+        sampled_patch_latent = self.to_latent(sampled_patch)  # (B, N_patches, dim_latent)
+        if return_attn:
+            return sampled_patch, sampled_patch_latent, attn_intermediates
         return sampled_patch, sampled_patch_latent
 
     
@@ -523,17 +572,26 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         query_idx,
         condition,
         cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
     ):
-        decoder_out = self.forward(
+        decoder_forward = self.forward(
             history,
             history_idx,
             query_idx,
             condition,
             causal=False,
             cache=cache,
+            return_attn=return_attn,
         )  # (B, N_patches, dim_latent)
+        if return_attn:
+            decoder_out, attn_intermediates = decoder_forward
+        else:
+            decoder_out = decoder_forward
+            attn_intermediates = None
         logits = self.to_logits(decoder_out)  # (B, N_patches, n_discrete_tokens)
         probs = nn.functional.softmax(logits, dim=-1)  # (B, N_patches, n_discrete_tokens)
         sampled_tokens = torch.multinomial(probs.view(-1, self.n_discrete_tokens), num_samples=1)  # (B * N_patches, 1)
         sampled_tokens = sampled_tokens.view(-1, query_idx.shape[1])  # (B, N_patches)
+        if return_attn:
+            return sampled_tokens, decoder_out, attn_intermediates
         return sampled_tokens, decoder_out

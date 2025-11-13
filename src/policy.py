@@ -5,6 +5,8 @@ Supports:
     - Bidirectional Transformers
     - DiT (Diffusion Transformer)
 """
+from dataclasses import dataclass
+
 import torch
 import math
 from torch import nn
@@ -12,26 +14,25 @@ from collections import OrderedDict
 import einops
 from einops.layers.torch import Rearrange
 from torch.distributions.categorical import Categorical
-from typing import Any, List, Optional, Tuple
-from src.decoder_generator import ArbitraryOrderDecoder
+from typing import Any, List, Optional, Tuple, Union
+from x_transformers.attend import Intermediates
+from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
 
 
 class PointerPolicy(nn.Module):
-    def __init__(self, d=256):
+    def __init__(self, d=256, N_patches=None):
         super().__init__()
         # Features per candidate patch j will be concatenated later:
         # [coord_emb_j, global_ctx, per-candidate signals (uncertainty, edges, etc.)]
-        self.state_encoder = nn.Sequential(
-            nn.Linear(d, d), nn.ReLU(),
-            nn.Linear(d, d), nn.ReLU()
-        )
-        self.logit_head = nn.Linear(d, 1)   # per-candidate score
-        self.value_head = nn.Linear(d, 1)   # state-value for baseline
+        # projection to N_patches
+
+        self.logit_head = nn.Linear(d, N_patches)   # per-candidate score
+        self.value_head = nn.Linear(d, 1)   # state-value 
 
     def forward(self, cand_feats, mask):
         """
-        cand_feats: (B, N_patches, d) features for all candidate positions
+        cand_feats: (B, n_next_patches, d) features for all candidate positions
         mask:       (B, N_patches) bool, True = unobserved / valid candidate
         returns:    (dist, value)
         """
@@ -39,16 +40,20 @@ class PointerPolicy(nn.Module):
         if not torch.all(mask_bool.any(dim=1)):
             raise RuntimeError("PointerPolicy received a state with no available actions.")
 
-        h = self.state_encoder(cand_feats)  # (B, N_patches, d)
-        logits = self.logit_head(h).squeeze(-1)  # (B, N_patches)
-        logits = logits.masked_fill(~mask_bool, float("-inf"))
+        logits = self.logit_head(cand_feats).squeeze(-1)  # (B, n_next_patches, N_patches)
+        logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
+        assert logits.shape[1] == 1, "PointerPolicy currently only supports single-query inputs."
+        logits = logits.squeeze(1)  # (B, N_patches)
         dist = Categorical(logits=logits)
-
-        masked_h = torch.where(mask_bool.unsqueeze(-1), h, torch.zeros_like(h))
-        denom = mask_bool.sum(dim=1, keepdim=True).clamp(min=1).to(masked_h.dtype)
-        pooled = masked_h.sum(dim=1) / denom  # (B, d)
-        value = self.value_head(pooled).squeeze(-1)  # (B,)
+        # compute state-value
+        value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
         return dist, value
+
+
+@dataclass
+class PointerAttentionSnapshot:
+    attn_layers: List[Intermediates]
+    history_indices: torch.Tensor
     
 class PointerPlanner(nn.Module):
     SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
@@ -63,12 +68,12 @@ class PointerPlanner(nn.Module):
             pointer_n_heads=8,
             pointer_ff_mult=4.0,
             pointer_dropout=0.1,
-            pointer_flash=False,
+            pointer_flash=True,
             positional_embedding='learned',
             use_class_conditioning: bool = True,
         ):
         super().__init__()
-        self.in_proj = nn.Linear(dim_patch, pointer_d)  # +1 for mask channel
+        self.to_latent = nn.Linear(dim_patch, pointer_d)  # +1 for mask channel
         self.encoder = ArbitraryOrderDecoder(
             dim_latent=pointer_d,
             depth=pointer_depth,
@@ -77,7 +82,7 @@ class PointerPlanner(nn.Module):
             dropout=pointer_dropout,
             flash=pointer_flash
         )
-        self.pointer_policy = PointerPolicy(d=pointer_d)
+        self.pointer_policy = PointerPolicy(d=pointer_d, N_patches=N_patches)
 
         # learned candidate queries (fixed for all images) (mask + positional embeddings)
         self.mask_token = nn.Parameter(
@@ -105,6 +110,10 @@ class PointerPlanner(nn.Module):
             self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
             self.position_embeddings = None
     
+    def init_kv_cache(self) -> DecoderKVCache:
+        """Return an empty decoder KV cache compatible with this generator."""
+        return self.encoder.init_cache()
+
     @staticmethod
     def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
         position = torch.arange(num_positions, dtype=torch.float32).unsqueeze(1)
@@ -125,22 +134,30 @@ class PointerPlanner(nn.Module):
         self,
         history: torch.Tensor,
         history_idx: torch.Tensor,
+        n_queries: int,
         candidate_mask: torch.Tensor,
         condition: Optional[torch.Tensor],
         *,
         history_mask: Optional[torch.Tensor] = None,
+        cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
         **_: Any,
-    ) -> Tuple[Categorical, torch.Tensor]:
+    ) -> Tuple[Categorical, torch.Tensor] | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]:
         """
         Args:
             history: (B, L, dim_patch) padded history patches.
+                     or  (B, L, dim_latent).
             history_idx: (B, L) padded indices for history entries (unused positions set to -1).
+            n_queries: (B, ) int/long tensors with number of candidate patches per batch item (should be the same over batch for now)
             candidate_mask: (B, N) bool tensor, True where the patch is still available.
             condition: optional class labels.
-            history_mask: optional (B, L) bool mask indicating valid history slots.
+        history_mask: optional (B, L) bool mask indicating valid history slots.
+        cache: optional kv-cache for the decoder.
+        return_attn: when True, also returns the decoder attention intermediates.
         Returns:
             dist: masked categorical distribution over patches.
             value: (B,) state-value estimates.
+            PointerAttentionSnapshot when `return_attn` is True.
         """
 
         device = history.device
@@ -155,7 +172,7 @@ class PointerPlanner(nn.Module):
             history_context = history.new_zeros(B, 0, pointer_d)
             context_mask = history_mask
         else:
-            history_proj = self.in_proj(history)
+            history_proj = self.to_latent(history)
             safe_idx = history_idx.clamp(min=0)
             history_pos = self._positional_lookup(safe_idx)
             history_context = history_proj + history_pos
@@ -172,59 +189,25 @@ class PointerPlanner(nn.Module):
             class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
             context_mask = torch.cat([class_mask, context_mask], dim=1)
 
-        candidate_mask = candidate_mask.to(torch.bool)
-        candidate_counts = candidate_mask.sum(dim=1, dtype=torch.long)
-        max_candidates = int(candidate_counts.max().item())
-        if max_candidates == 0:
-            raise RuntimeError("PointerPlanner received a batch with no valid candidate patches.")
-
-        candidate_indices = torch.full(
-            (B, max_candidates),
-            fill_value=-1,
-            dtype=torch.long,
-            device=device,
-        )
-
-        batch_idx, row_idx = candidate_mask.nonzero(as_tuple=True)
-        if batch_idx.numel() > 0:
-            offset_chunks = [torch.arange(int(c.item()), device=device) for c in candidate_counts.tolist()]
-            offsets = torch.cat(offset_chunks) if offset_chunks else torch.empty(0, device=device, dtype=torch.long)
-            candidate_indices[batch_idx, offsets] = row_idx
-
-        valid_candidate_mask = candidate_indices >= 0
-        safe_candidate_indices = candidate_indices.clamp(min=0)
-
-        candidate_pos = self._positional_lookup(safe_candidate_indices)
-        mask_token = self.mask_token.expand(B, max_candidates, pointer_d)
-        candidate_queries = mask_token + candidate_pos
-        candidate_queries = torch.where(
-            valid_candidate_mask.unsqueeze(-1),
-            candidate_queries,
-            torch.zeros_like(candidate_queries),
-        )
-
-        encoded, _ = self.encoder(
-            x=candidate_queries,
+        # build queries
+        queries = self.mask_token.repeat(B, n_queries, 1)  # (B, N_queries, pointer_d)
+        encoded, attn_layers = self.encoder(
+            x=queries,
             context=history_context,
-            mask=valid_candidate_mask,
             context_mask=context_mask,
+            cache=cache,
+            return_attn=return_attn,
         )
 
-        encoded_full = torch.zeros(
-            B,
-            candidate_mask.shape[1],
-            pointer_d,
-            device=device,
-            dtype=encoded.dtype,
-        )
-        for b in range(B):
-            valid_count = int(candidate_counts[b].item())
-            if valid_count == 0:
-                continue
-            indices = candidate_indices[b, :valid_count]
-            encoded_full[b, indices] = encoded[b, :valid_count]
 
-        dist, value = self.pointer_policy(encoded_full, candidate_mask)
+        dist, value = self.pointer_policy(encoded, candidate_mask)
+        
+        if return_attn:
+            snapshot = PointerAttentionSnapshot(
+                attn_layers=attn_layers or [],
+                history_indices=history_idx.detach().clone(),
+            )
+            return dist, value, snapshot
         return dist, value
             
     

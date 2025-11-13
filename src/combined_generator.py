@@ -3,21 +3,23 @@ Utility to run a planner-guided generator for inference or iterative sampling.
 """
 
 import math
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
 
 from src.policy import PointerPlanner
 from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache
+from src.visualization import build_attention_heatmaps
 
 
 # We'll keep a minimal, explicit state as a plain dict to avoid dataclasses and
 # to reduce memory duplication. State keys:
-#   'history'    -> (B, L, dim_patch) sequence of generated patches in order
-#   'history_idx'-> (B, L) indices of those patches in canonical spatial order
-#   'mask'       -> (B, N_patches) bool mask (True = available/not generated)
-#   'condition'  -> optional class labels tensor (B,)
+#   'history'        -> (B, L, dim_patch) generated patches in order
+#   'history_latent' -> (B, L, dim_latent) cached decoder latents
+#   'history_idx'    -> (B, L) indices of those patches in canonical spatial order
+#   'mask'           -> (B, N_patches) bool mask (True = available/not generated)
+#   'condition'      -> optional class labels tensor (B,)
 
 
 
@@ -54,10 +56,11 @@ class CombinedGenerator(torch.nn.Module):
     def dtype(self) -> torch.dtype:
         return next(self.generator.parameters()).dtype
 
-    def create_state(self, batch_size: int, condition: Optional[Sequence[int] | int | Tensor] = None) -> Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]:
-        """Create an initial tuple state: (history, history_idx, mask, condition).
+    def create_state(self, batch_size: int, condition: Optional[Sequence[int] | int | Tensor] = None) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+        """Create an initial tuple state: (history, history_latent, history_idx, mask, condition).
 
         history: empty generated patches in generation order (B, L, dim_patch)
+        history_latent: cached decoder latents aligned with history (B, L, dim_latent)
         history_idx: indices of those patches in canonical spatial order (B, L)
         mask: bool mask (B, N_patches) True = available/not generated
         condition: optional (B,) class labels tensor
@@ -65,10 +68,11 @@ class CombinedGenerator(torch.nn.Module):
         cond_tensor = self._prepare_condition(condition, batch_size)
 
         history = torch.empty(batch_size, 0, self.dim_patch, device=self.device, dtype=self.dtype)
+        history_latent = torch.empty(batch_size, 0, self.dim_latent, device=self.device, dtype=self.dtype)
         history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=self.device)
         mask = torch.ones(batch_size, self.num_patches, dtype=torch.bool, device=self.device)
 
-        return history, history_idx, mask, cond_tensor
+        return history, history_latent, history_idx, mask, cond_tensor
 
     @torch.no_grad()
     def sample(
@@ -79,40 +83,100 @@ class CombinedGenerator(torch.nn.Module):
         greedy: bool = False,
         return_state: bool = False,
         record_steps: bool = False,
-    ) -> Tuple[Tensor, Optional[Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]], Optional[List[Tuple[Tensor, Tensor, torch.distributions.Categorical]]]]:
-        """Sample full images. Returns (images, state_or_None, steps_or_None).
+        log_attention: bool = False,
+        initial_state: Optional[Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]] = None,
+    ) -> Tuple[
+        Tensor,
+        Optional[Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]],
+        Optional[List[Tuple[Tensor, Tensor, torch.distributions.Categorical]]],
+        Optional[Dict[str, Dict[str, Any]]],
+    ]:
+        """Sample full images.
 
-        steps are a list of tuples (indices, patch, distribution).
-        The state returned (if requested) is the same tuple produced by create_state.
+        steps (when recorded) are tuples of (indices, patch, distribution).
+        Return value: (images, state_or_None, steps_or_None, attention_records_or_None).
+        When `log_attention` is True the final element contains attention heatmaps for
+        the planner and generator mirroring `render_policy_rollout`.
         """
-        # create kv cache
-        self.generator.init_kv_cache()
-        state = self.create_state(batch_size, condition)
+        if initial_state is not None:
+            state = initial_state
+            inferred_batch = state[0].shape[0]
+            if inferred_batch != batch_size:
+                raise ValueError(
+                    f"Initial state batch ({inferred_batch}) does not match requested batch_size ({batch_size})."
+                )
+            if condition is not None:
+                cond_tensor = self._prepare_condition(condition, batch_size)
+                state = (state[0], state[1], state[2], state[3], cond_tensor)
+        else:
+            state = self.create_state(batch_size, condition)
+
+        # create kv caches so repeated decoding/planning reuses projections
+        kv_cache_generator = self.generator.init_kv_cache()
+        kv_cache_planner = (
+            self.planner.init_kv_cache() if hasattr(self.planner, "init_kv_cache") else None
+        )
         steps: List[Tuple[Tensor, Tensor, torch.distributions.Categorical]] = []
+        attention_records: Optional[Dict[str, Dict[str, Any]]] = None
+        generator_attn_ctx: Optional[Dict[str, Any]] = None
+        policy_attn_ctx: Optional[Dict[str, Any]] = None
+        generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
+        policy_n_cond_tokens = 1 if (getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None) else 0
 
         for _ in range(self.num_patches):
-            _, _, mask, _ = state
+            _, _, _, mask, _ = state
             if not mask.any(dim=1).all():
                 break
-            state, step = self.generate_next(state, greedy=greedy)
+            state, step, attn_payload = self.generate_next(
+                state,
+                greedy=greedy,
+                kv_cache_generator=kv_cache_generator,
+                kv_cache_planner=kv_cache_planner,
+                log_attention=log_attention,
+            )
             if record_steps:
                 steps.append(step)
+            if log_attention and attn_payload:
+                if "generator" in attn_payload:
+                    generator_attn_ctx = attn_payload["generator"]
+                if "planner" in attn_payload:
+                    policy_attn_ctx = attn_payload["planner"]
 
         # Build canonical canvas from history lazily and unpatchify
-        history, history_idx, _, _ = state
+        history, _, history_idx, _, _ = state
         canvas = self.get_canvas_from_history(history, history_idx)
         images = self.generator.unpatchify(canvas, self.patch_size, self.height, self.width)
         out_state = state if return_state else None
         out_steps = steps if record_steps else None
-        return images, out_state, out_steps
+        if log_attention:
+            attention_records = self._build_attention_records(
+                generator_ctx=generator_attn_ctx,
+                policy_ctx=policy_attn_ctx,
+                generator_n_cond_tokens=generator_n_cond_tokens,
+                policy_n_cond_tokens=policy_n_cond_tokens,
+            )
+        return images, out_state, out_steps, attention_records
 
-    def generate_next(self, state: Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], *, greedy: bool = False, kv_cache: Optional[DecoderKVCache]=None) -> Tuple[Tuple[Tensor, Tensor, Tensor, Optional[Tensor]], Tuple[Tensor, Tensor, torch.distributions.Categorical]]:
+    def generate_next(
+        self,
+        state: Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]],
+        *,
+        greedy: bool = False,
+        kv_cache_generator: Optional[DecoderKVCache] = None,
+        kv_cache_planner: Optional[DecoderKVCache] = None,
+        log_attention: bool = False,
+    ) -> Tuple[
+        Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]],
+        Tuple[Tensor, Tensor, torch.distributions.Categorical],
+        Optional[Dict[str, Dict[str, Any]]],
+    ]:
         """Given a state tuple, predict the next patch and return (new_state, step).
 
-        new_state is the updated (history, history_idx, mask, condition).
-        step is (indices, patch, distribution).
+        new_state is the updated (history, history_latent, history_idx, mask, condition).
+        step is (indices, patch, distribution). When `log_attention` is True an optional
+        attention payload describing planner/generator attention snapshots is returned.
         """
-        history, history_idx, mask, condition = state
+        history, history_latent, history_idx, mask, condition = state
 
         if history.shape[0] == 0:
             # empty batch is probably a user error
@@ -122,13 +186,27 @@ class CombinedGenerator(torch.nn.Module):
             raise RuntimeError("No available patches left to generate.")
 
         candidate_mask = mask
-        distribution, _ = self.planner(
+        planner_snapshot = None
+        planner_kwargs = dict(
             history=history,
             history_idx=history_idx,
             candidate_mask=candidate_mask,
+            n_queries=1,
             condition=condition,
             history_mask=None,
+            cache=kv_cache_planner,
         )
+        if log_attention:
+            planner_kwargs["return_attn"] = True
+        try:
+            planner_out = self.planner(**planner_kwargs)
+        except TypeError:
+            planner_kwargs.pop("return_attn", None)
+            planner_out = self.planner(**planner_kwargs)
+        if log_attention and isinstance(planner_out, tuple) and len(planner_out) == 3:
+            distribution, _, planner_snapshot = planner_out
+        else:
+            distribution, _ = planner_out  # type: ignore[misc]
 
         if greedy:
             indices = torch.argmax(distribution.probs, dim=-1, keepdim=True)
@@ -136,19 +214,32 @@ class CombinedGenerator(torch.nn.Module):
             sampled = distribution.sample()
             indices = sampled.unsqueeze(-1)
 
-        patches, _ = self.generator.generate(
-            history=history,
+        generator_kwargs = dict(
+            history=history_latent,
             history_idx=history_idx,
             query_idx=indices,
             condition=condition,
-            cache=kv_cache,
+            cache=kv_cache_generator,
         )
+        generator_attn_layers = None
+        if log_attention:
+            generator_kwargs["return_attn"] = True
+        try:
+            generator_out = self.generator.generate(**generator_kwargs)
+        except TypeError:
+            generator_kwargs.pop("return_attn", None)
+            generator_out = self.generator.generate(**generator_kwargs)
+        if log_attention and isinstance(generator_out, tuple) and len(generator_out) == 3:
+            patches, patch_latent, generator_attn_layers = generator_out
+        else:
+            patches, patch_latent = generator_out  # type: ignore[misc]
 
         if patches.ndim != 3:
             raise RuntimeError("Generator returned unexpected patch shape.")
 
         # Append to history and history_idx
         new_history = torch.cat([history, patches], dim=1)
+        new_history_latent = torch.cat([history_latent, patch_latent], dim=1)
         new_history_idx = torch.cat([history_idx, indices.long()], dim=1)
 
         # update mask: set selected indices to False
@@ -157,16 +248,31 @@ class CombinedGenerator(torch.nn.Module):
         new_mask = mask.clone()
         new_mask[batch_range, flat_idx] = False
 
-        new_state = (new_history, new_history_idx, new_mask, condition)
+        new_state = (new_history, new_history_latent, new_history_idx, new_mask, condition)
         step = (indices, patches, distribution)
-        return new_state, step
+        attention_payload: Optional[Dict[str, Dict[str, Any]]] = None
+        if log_attention and (planner_snapshot is not None or generator_attn_layers is not None):
+            attention_payload = {}
+            if generator_attn_layers is not None:
+                attention_payload["generator"] = {
+                    "attn_layers": generator_attn_layers,
+                    "history_indices": history_idx.detach().clone(),
+                    "query_indices": indices.detach().clone(),
+                }
+            if planner_snapshot is not None:
+                attention_payload["planner"] = {
+                    "attn_layers": planner_snapshot.attn_layers,
+                    "history_indices": planner_snapshot.history_indices,
+                    "actions": indices.squeeze(-1).detach().clone(),
+                }
+        return new_state, step, attention_payload
 
     def get_canvas_from_history(self, history: Tensor, history_idx: Tensor) -> Tensor:
         """Scatter `history` (B, L, dim_patch) into canonical canvas (B, N_patches, dim_patch)."""
         return self.generator.scatter_to_canonical(history, history_idx)
 
-    def get_image(self, state: Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]) -> Tensor:
-        history, history_idx, _, _ = state
+    def get_image(self, state: Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]) -> Tensor:
+        history, _, history_idx, _, _ = state
         canvas = self.get_canvas_from_history(history, history_idx)
         return self.generator.unpatchify(canvas, self.patch_size, self.height, self.width)
 
@@ -201,3 +307,49 @@ class CombinedGenerator(torch.nn.Module):
 
     def _canvas_to_images(self, canvas: Tensor) -> Tensor:
         return self.generator.unpatchify(canvas, self.patch_size, self.height, self.width)
+
+    def _build_attention_records(
+        self,
+        *,
+        generator_ctx: Optional[Dict[str, Any]],
+        policy_ctx: Optional[Dict[str, Any]],
+        generator_n_cond_tokens: int,
+        policy_n_cond_tokens: int,
+    ) -> Optional[Dict[str, Dict[str, Any]]]:
+        if generator_ctx is None and policy_ctx is None:
+            return None
+
+        records: Dict[str, Dict[str, Any]] = {}
+        grid_side = self.grid_size
+
+        if generator_ctx is not None:
+            heatmaps = build_attention_heatmaps(
+                generator_ctx["attn_layers"],
+                generator_ctx["history_indices"],
+                grid_side=grid_side,
+                n_cond_tokens=generator_n_cond_tokens,
+            )
+            if heatmaps:
+                records["generator"] = {
+                    "heatmaps": heatmaps,
+                    "query_indices": generator_ctx["query_indices"].view(-1).cpu(),
+                    "title_prefix": "Generator query attention",
+                }
+
+        if policy_ctx is not None:
+            actions_cpu = policy_ctx["actions"].detach().cpu()
+            
+            heatmaps = build_attention_heatmaps(
+                policy_ctx["attn_layers"],
+                policy_ctx["history_indices"],
+                grid_side=grid_side,
+                n_cond_tokens=policy_n_cond_tokens,
+            )
+            if heatmaps:
+                records["policy"] = {
+                    "heatmaps": heatmaps,
+                    "query_indices": actions_cpu,
+                    "title_prefix": "Policy query attention",
+                }
+
+        return records or None
