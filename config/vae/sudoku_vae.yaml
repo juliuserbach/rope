@@ -1,0 +1,3 @@
+enabled: true
+_target_: src.vae.VAE.from_checkpoint
+ckpt_path: ${oc.env:SUDOKU_VAE,pretrained_models/vae/mnist_vae.pt}

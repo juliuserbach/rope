@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Optional, Callable
+from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 
 import hydra
 from hydra.utils import get_class, instantiate, to_absolute_path
@@ -21,10 +21,18 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from torchvision import transforms
 from torchvision.utils import save_image
+import wandb
 
+from src.combined_generator import CombinedGenerator
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.env import Environment
 from src.policy import PointerPlanner
+from src.visualization import save_attention_heatmap
+from src.utils import decode, fill_sudoku_patches
+from src.vae import AutoencoderKL
+from src import fid_eval, mnist_sudoku_evaluation
+
+WandbRun = Any
 
 
 def set_seed(seed: int) -> None:
@@ -93,7 +101,36 @@ def build_dataloader(
     img_channels: int,
     batch_size: int,
     num_workers: int,
+    split: str = "train",
 ) -> DataLoader:
+    """
+    Build a dataloader either by instantiating the structured Hydra config
+    (preferred) or by falling back to the legacy root/transform path.
+    """
+    split_cfg = OmegaConf.select(data_cfg, split, default=None)
+    if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
+        dataset = instantiate(split_cfg.dataset)
+        loader_cfg = getattr(split_cfg, "loader", None)
+        loader_kwargs = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
+        if not isinstance(loader_kwargs, dict):
+            raise TypeError(f"cfg.data.{split}.loader must resolve to a mapping.")
+
+        collate_cfg = loader_kwargs.pop("collate_fn", None)
+        if isinstance(collate_cfg, dict) and "_target_" in collate_cfg:
+            collate_fn = instantiate(collate_cfg)
+        else:
+            collate_fn = collate_cfg
+        if collate_fn is not None:
+            loader_kwargs["collate_fn"] = collate_fn
+
+        loader_kwargs.setdefault("batch_size", batch_size)
+        loader_kwargs.setdefault("shuffle", True)
+        loader_kwargs.setdefault("drop_last", True)
+        loader_kwargs.setdefault("num_workers", num_workers)
+        loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
+        return DataLoader(dataset, **loader_kwargs)
+
+    # Legacy fallback
     mean = [0.5] * img_channels
     std = [0.5] * img_channels
     transform = transforms.Compose(
@@ -109,13 +146,20 @@ def build_dataloader(
     shuffle_flag = True
     if "train" in data_cfg and "shuffle" in data_cfg.train:
         shuffle_flag = bool(data_cfg.train.shuffle)
-    root_path = to_absolute_path(str(data_cfg.root))
-    dataset = dataset_cls(
-        root=root_path,
-        train=True,
-        download=download_flag,
-        transform=transform,
-    )
+    root_attr = "root" if hasattr(data_cfg, "root") else "data_root"
+    root_value = getattr(data_cfg, root_attr, None)
+    if root_value is None:
+        raise ValueError("Legacy data configs must expose either 'root' or 'data_root'.")
+    root_path = to_absolute_path(str(root_value))
+    dataset_kwargs = {
+        "train": True,
+        "download": download_flag,
+        "transform": transform,
+    }
+    try:
+        dataset = dataset_cls(root=root_path, **dataset_kwargs)
+    except TypeError:
+        dataset = dataset_cls(data_root=root_path, **dataset_kwargs)
 
     return DataLoader(
         dataset,
@@ -154,6 +198,165 @@ def compute_gae(
 
     returns = advantages + values
     return advantages, returns
+
+
+def sample_permutations(batch_size: int, num_patches: int, device: torch.device) -> torch.Tensor:
+    """Return a batch of random patch permutations (B, N)."""
+    return torch.argsort(torch.rand(batch_size, num_patches, device=device), dim=-1)
+
+
+@torch.no_grad()
+def evaluate_policy_metrics(
+    policy: PointerPlanner,
+    generator: ArbitraryOrderGenerator,
+    *,
+    eval_loader: Optional[DataLoader],
+    metrics_cfg: Dict[str, Any],
+    device: torch.device,
+    num_eval_images: int,
+    sample_batch_size: int,
+    vae: Optional[AutoencoderKL],
+    vae_scale_factor: float,
+    sample_mode: str,
+    real_dataset_path: Optional[str | Path],
+    given_sudoku_numbers: Optional[int],
+    online_encoding: bool,
+    latent_mode: bool,
+    image_size: int,
+    patch_size: int,
+    num_classes: Optional[int],
+) -> Dict[str, float]:
+    """
+    Evaluate the current policy/generator pair for FID/IS/Sudoku accuracy.
+    """
+    if not metrics_cfg:
+        return {}
+
+    results: Dict[str, float] = {}
+    want_fid = bool(metrics_cfg.get("fid"))
+    want_is = bool(metrics_cfg.get("inception_score"))
+    accuracy_ckpt = metrics_cfg.get("accuracy")
+    real_dataset = metrics_cfg.get("real_dataset_path", None)
+    if real_dataset_path is not None:
+        real_dataset = real_dataset_path
+    if isinstance(real_dataset, str):
+        real_dataset = Path(real_dataset)
+
+    sample_mode = sample_mode.lower().strip()
+    greedy_sampling = sample_mode == "greedy"
+
+    if want_fid or want_is:
+        fid_metrics = fid_eval.evaluate_fid_combined(
+            planner=policy,
+            generator=generator,
+            device=device,
+            vae=vae if latent_mode else None,
+            num_images=num_eval_images,
+            batch_size=sample_batch_size,
+            num_classes=num_classes if num_classes and num_classes > 0 else None,
+            tmp_dir="fid_eval_tmp",
+            sample_mode=sample_mode if sample_mode in {"sample", "greedy"} else "sample",
+            real_dataset_path=real_dataset,
+        )
+        if want_fid:
+            results["fid"] = fid_metrics.get("frechet_inception_distance", float("nan"))
+        if want_is:
+            results["inception_score_mean"] = fid_metrics.get("inception_score_mean", float("nan"))
+            results["inception_score_std"] = fid_metrics.get("inception_score_std", float("nan"))
+
+    if accuracy_ckpt and eval_loader is not None:
+        evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+            classifier_path=str(accuracy_ckpt),
+            device=device,
+        )
+        combo = CombinedGenerator(planner=policy, generator=generator)
+        was_policy_train = policy.training
+        was_generator_train = generator.training
+        policy.eval()
+        generator.eval()
+
+        processed = 0
+        valid_scores: list[torch.Tensor] = []
+        max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
+        for batch_idx, batch in enumerate(eval_loader):
+            if batch_idx >= max_batches or processed >= num_eval_images:
+                break
+            images, labels = batch
+            images = images.to(device=device, dtype=combo.dtype)
+            batch_size = images.size(0)
+            if batch_size == 0:
+                continue
+            labels_tensor = None
+            if labels is not None and hasattr(labels, "to"):
+                labels_tensor = labels.to(device=device, dtype=torch.long)
+
+            patch_source = images
+            if online_encoding and vae is not None:
+                vae_device = next(vae.parameters()).device
+                vae_dtype = next(vae.parameters()).dtype
+                encoded = vae.encode(images.to(device=vae_device, dtype=vae_dtype)).sample()
+                patch_source = (encoded * vae_scale_factor).to(device=combo.device, dtype=combo.dtype)
+
+            patch_tokens = combo.generator.patchify(patch_source.contiguous(), patch_size)
+            num_patches = patch_tokens.size(1)
+            perm = sample_permutations(batch_size, num_patches, device=device)
+
+            if given_sudoku_numbers is not None and given_sudoku_numbers > 0:
+                prefilled, perm, num_prefill = fill_sudoku_patches(
+                    patch_tokens=patch_tokens,
+                    permuation=perm,
+                    device=device,
+                    given_patches=given_sudoku_numbers,
+                    img_size=image_size,
+                    patch_size=patch_size,
+                )
+                history = prefilled[:, :num_prefill, :]
+                history_idx = perm[:, :num_prefill]
+            else:
+                num_prefill = 0
+                history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
+                history_idx = perm[:, :0]
+
+            if history.shape[1] > 0:
+                history_latent = combo.generator.to_latent(history)
+            else:
+                history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
+
+            mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
+            if num_prefill > 0:
+                batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+                mask[batch_indices, history_idx] = False
+
+            initial_state = (history, history_latent, history_idx, mask, labels_tensor)
+            generated, _, _, _ = combo.sample(
+                batch_size=batch_size,
+                greedy=greedy_sampling,
+                initial_state=initial_state,
+            )
+
+            if latent_mode and vae is not None:
+                recon = decode(vae, generated) * 2.0 - 1.0
+            else:
+                recon = generated.clamp(-1.0, 1.0)
+                recon = (recon + 1.0) * 0.5
+
+            pred_digits = evaluator.classify_digits(recon)
+            valid = evaluator.is_valid_sudoku(pred_digits).float()
+            valid_scores.append(valid)
+            processed += batch_size
+
+        if valid_scores:
+            accuracy = torch.cat(valid_scores, dim=0)[: num_eval_images].mean().item()
+            results["accuracy"] = accuracy
+
+        if was_policy_train:
+            policy.train()
+        if was_generator_train:
+            generator.train()
+    elif accuracy_ckpt and eval_loader is None:
+        print("[Eval] Accuracy metric requested but no evaluation dataloader is available; skipping.")
+
+    return results
 
 
 def _prepare_history_batch(
@@ -199,71 +402,153 @@ def render_policy_rollout(
     policy: PointerPlanner,
     generator: ArbitraryOrderGenerator,
     labels: Tensor,
-    meta: Dict[str, int],
     *,
     sample_mode: str = "greedy",
-) -> Tuple[Tensor, Tensor]:
-    device = next(generator.parameters()).device
-    dtype = next(generator.parameters()).dtype
+    log_attention: bool = False,
+    latent: bool = False,
+    vae: Optional[AutoencoderKL] = None,
+    vae_scale_factor: float = 1.0,
+    online_encoding: bool = False,
+    given_sudoku_numbers: Optional[int] = None,
+    givens_batch: Optional[Tuple[Tensor, Optional[Tensor]]] = None,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Dict[str, Dict[str, Any]]]]:
+    combo = CombinedGenerator(planner=policy, generator=generator)
+    device = combo.device
     labels = labels.to(device=device, dtype=torch.long)
     batch_size = labels.shape[0]
+
+    if latent and vae is None:
+        raise ValueError("latent rollouts require a VAE for decoding visualizations.")
 
     was_policy_train = policy.training
     was_generator_train = generator.training
     policy.eval()
     generator.eval()
 
-    num_patches = meta["num_patches"]
-    dim_patch = meta["dim_patch"]
-    patch_size = meta["patch_size"]
-    image_size = meta["image_size"]
+    def _convert_for_display(image_tensor: Tensor) -> Tensor:
+        if latent:
+            assert vae is not None
+            return decode(vae, image_tensor)
+        return image_tensor.clamp(0.0, 1.0)
 
-    mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
-    history_patches = torch.empty(batch_size, 0, dim_patch, device=device, dtype=dtype)
-    history_latents = torch.empty(batch_size, 0, generator.dim_latent, device=device, dtype=dtype)
-    history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
-    generated_patches = torch.ones(batch_size, num_patches, dim_patch, device=device, dtype=dtype) * 0.5
-    frames: List[Tensor] = []
+    def _prepare_prefill_state() -> Tuple[
+        Optional[Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]],
+        Optional[Tensor],
+    ]:
+        if (
+            given_sudoku_numbers is None
+            or given_sudoku_numbers <= 0
+            or givens_batch is None
+        ):
+            return None, None
+        givens_images, _ = givens_batch
+        if givens_images is None:
+            return None, None
+
+        images_src = givens_images
+        if images_src.size(0) < batch_size:
+            repeats = math.ceil(batch_size / max(images_src.size(0), 1))
+            images_src = images_src.repeat(repeats, 1, 1, 1)
+        images_src = images_src[:batch_size]
+
+        if online_encoding:
+            if vae is None:
+                raise ValueError("online encoding requires a VAE for givens prefill.")
+            vae_device = next(vae.parameters()).device
+            vae_dtype = next(vae.parameters()).dtype
+            with torch.no_grad():
+                encoded = vae.encode(images_src.to(device=vae_device, dtype=vae_dtype)).sample()
+            patch_source = (encoded * vae_scale_factor).to(device=device, dtype=combo.dtype)
+        else:
+            patch_source = images_src.to(device=device, dtype=combo.dtype)
+
+        patch_tokens = combo.generator.patchify(
+            patch_source.contiguous(),
+            combo.patch_size,
+        )
+        permutation = torch.arange(
+            combo.num_patches,
+            device=device,
+            dtype=torch.long,
+        ).unsqueeze(0).expand(batch_size, -1).clone()
+        prefilled, permutation, num_prefill = fill_sudoku_patches(
+            patch_tokens=patch_tokens,
+            permuation=permutation,
+            device=device,
+            given_patches=given_sudoku_numbers,
+            img_size=combo.height,
+            patch_size=combo.patch_size,
+        )
+        if num_prefill <= 0:
+            return None, None
+
+        history = prefilled[:, :num_prefill, :]
+        history_idx = permutation[:, :num_prefill]
+        history_latent = combo.generator.to_latent(history)
+
+        mask = torch.ones(batch_size, combo.num_patches, dtype=torch.bool, device=device)
+        batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
+        mask[batch_idx, history_idx] = False
+
+        state = (history, history_latent, history_idx, mask, labels)
+        canvas = torch.ones(
+            batch_size,
+            combo.num_patches,
+            combo.dim_patch,
+            device=device,
+            dtype=combo.dtype,
+        )
+        canvas[batch_idx, history_idx] = history
+        return state, canvas
+
+    prefill_state, prefill_canvas = _prepare_prefill_state()
 
     with torch.no_grad():
-        for _step in range(num_patches):
-            dist, _ = policy(
-                history_patches,
-                history_idx,
-                mask,
-                labels,
-            )
-            if sample_mode == "greedy":
-                action = torch.argmax(dist.probs, dim=-1)
-            else:
-                action = dist.sample()
-
-            query_idx = action.unsqueeze(1)
-            sampled_patch, sampled_patch_latent = generator.generate(
-                history_latents,
-                history_idx,
-                query_idx=query_idx,
-                condition=labels,
-            )
-
-            batch_indices = torch.arange(batch_size, device=device)
-            generated_patches[batch_indices, action] = sampled_patch.squeeze(1)
-            history_patches = torch.cat([history_patches, sampled_patch], dim=1)
-            history_latents = torch.cat([history_latents, sampled_patch_latent], dim=1)
-            history_idx = torch.cat([history_idx, query_idx], dim=1)
-            mask[batch_indices, action] = False
-
-            frame = generator.unpatchify(generated_patches, patch_size, image_size, image_size).clamp(0.0, 1.0)
-            frames.append(frame.detach().cpu())
+        images, _, steps, attention_records = combo.sample(
+            batch_size=batch_size,
+            condition=labels,
+            greedy=(sample_mode == "greedy"),
+            return_state=False,
+            record_steps=True,
+            log_attention=log_attention,
+            initial_state=prefill_state,
+        )
 
     if was_policy_train:
         policy.train()
     if was_generator_train:
         generator.train()
 
-    frame_stack = torch.stack(frames, dim=0)
-    final_images = frame_stack[-1]
-    return final_images, frame_stack
+    frame_stack: Optional[Tensor] = None
+    if steps:
+        if prefill_canvas is not None:
+            generated_patches = prefill_canvas.clone()
+        else:
+            generated_patches = torch.ones(
+                batch_size,
+                combo.num_patches,
+                combo.dim_patch,
+                device=device,
+                dtype=combo.dtype,
+            ) * 0.5
+        frames: List[Tensor] = []
+        batch_indices = torch.arange(batch_size, device=device)
+        for indices, patches, _ in steps:
+            flat_idx = indices.squeeze(-1)
+            generated_patches[batch_indices, flat_idx] = patches.squeeze(1)
+            frame = combo.generator.unpatchify(
+                generated_patches,
+                combo.patch_size,
+                combo.height,
+                combo.width,
+            )
+            vis_frame = _convert_for_display(frame)
+            frames.append(vis_frame.detach().cpu())
+        if frames:
+            frame_stack = torch.stack(frames, dim=0)
+
+    images = _convert_for_display(images).detach().cpu()
+    return images, frame_stack, attention_records
 
 
 def save_animation(frames: Tensor, path: Path, fps: float) -> None:
@@ -297,6 +582,25 @@ def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
         except (TypeError, ValueError):
             continue
     return normalized
+
+
+def setup_wandb(logging_cfg: Optional[DictConfig], resolved_cfg: Dict[str, Any]) -> Optional[WandbRun]:
+    if logging_cfg is None:
+        return None
+
+    init_kwargs: Dict[str, Any] = {}
+    for field in ("project", "entity", "mode", "group", "job_type", "name"):
+        value = getattr(logging_cfg, field, None)
+        if value:
+            init_kwargs[field] = value
+    tags = getattr(logging_cfg, "tags", None)
+    if tags:
+        init_kwargs["tags"] = list(tags)
+
+    run = wandb.init(**init_kwargs)
+    if run is not None:
+        run.config.update(resolved_cfg, allow_val_change=True)
+    return run
 
 
 class CheckpointManager:
@@ -440,6 +744,8 @@ def collect_episode(
     dones: List[Tensor] = []
     conditions: List[Tensor] = []
 
+    policy_cache = policy.init_kv_cache()
+
     for t in range(env.seq_len):
         history = state["history"].to(device)
         history_idx = state["history_idx"].to(device=device, dtype=torch.long)
@@ -452,10 +758,12 @@ def collect_episode(
         else:
             condition = None
 
-        dist, value = policy(history, history_idx, mask, condition)
+        dist, value = policy(history, history_idx, 1, mask, condition, cache=policy_cache)
+
         action = dist.sample()
         log_prob = dist.log_prob(action)
 
+        # measure env step runtime
         next_state, reward, done = env.step(state, action, t)
 
         if isinstance(reward, Tensor):
@@ -586,6 +894,7 @@ def ppo_update(
             dist_mb, value_mb = policy(
                 history_batch,
                 history_idx_batch,
+                1,
                 mask_batch,
                 condition_mb,
                 history_mask=history_mask_batch,
@@ -651,7 +960,7 @@ def main(cfg: DictConfig) -> None:
         freeze=bool(cfg.freeze_generator),
     )
     # overwrite diffusion_batch_mul 
-    generator.diffusion_batch_mul = int(cfg.get("diffusion_batch_mul", 15))
+    generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
 
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
@@ -662,14 +971,10 @@ def main(cfg: DictConfig) -> None:
     n_classes = int(generator_cfg["n_classes"])
     use_class_conditioning = bool(generator_cfg.get("use_class_conditioning", True))
 
-    meta = {
-        "num_patches": num_patches,
-        "dim_patch": dim_patch,
-        "patch_size": patch_size,
-        "image_size": image_size,
-        "n_classes": n_classes,
-        "use_class_conditioning": use_class_conditioning,
-    }
+    grid_side = int(math.isqrt(num_patches))
+    log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
+    latent_mode = bool(getattr(cfg.env, "latent", False))
+    online_encoding = bool(getattr(cfg.trainer, "online_encoding", False))
 
     dataloader = build_dataloader(
         cfg.data,
@@ -678,6 +983,67 @@ def main(cfg: DictConfig) -> None:
         batch_size=int(cfg.trainer.batch_size),
         num_workers=int(cfg.dataloader.num_workers),
     )
+    given_sudoku_numbers_cfg = getattr(cfg.data, "given_numbers", None)
+    given_sudoku_numbers = int(given_sudoku_numbers_cfg) if given_sudoku_numbers_cfg is not None else None
+    if given_sudoku_numbers is not None and given_sudoku_numbers <= 0:
+        given_sudoku_numbers = None
+    qual_data_iter: Optional[Iterator[Any]] = None
+    eval_metrics_cfg = getattr(cfg.trainer, "eval_metrics", None)
+    eval_metrics: Dict[str, Any] = {}
+    if eval_metrics_cfg is not None:
+        metrics_dict = OmegaConf.to_container(eval_metrics_cfg, resolve=True)
+        if isinstance(metrics_dict, dict):
+            eval_metrics = metrics_dict
+    eval_loader: Optional[DataLoader] = None
+    if eval_metrics.get("accuracy"):
+        try:
+            eval_loader = build_dataloader(
+                cfg.data,
+                image_size=image_size,
+                img_channels=img_chs,
+                batch_size=int(cfg.trainer.batch_size),
+                num_workers=int(cfg.dataloader.num_workers),
+                split="val",
+            )
+        except Exception as exc:  # pragma: no cover - fallback is informational
+            print(f"[Eval] Failed to build validation dataloader: {exc}")
+            eval_loader = None
+
+    def next_givens_batch(num_items: int) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
+        nonlocal qual_data_iter
+        if given_sudoku_numbers is None:
+            return None
+        if qual_data_iter is None:
+            qual_data_iter = iter(dataloader)
+        try:
+            batch = next(qual_data_iter)
+        except StopIteration:
+            qual_data_iter = iter(dataloader)
+            batch = next(qual_data_iter)
+        images, cond = batch
+        images = images[:num_items].clone()
+        if cond is not None and hasattr(cond, "clone"):
+            cond = cond[:num_items].clone()
+        return images, cond
+    vae_cfg = cfg.vae
+    vae = None
+    vae_scale_factor = 1.0
+    if vae_cfg.enabled:
+        vae_cfg_dict = OmegaConf.to_container(vae_cfg, resolve=True)
+        if not isinstance(vae_cfg_dict, dict):
+            raise TypeError("cfg.vae must resolve to a mapping when enabled.")
+        vae_cfg_dict = dict(vae_cfg_dict)
+        vae_cfg_dict.pop("enabled", None)
+        vae = instantiate(OmegaConf.create(vae_cfg_dict))
+        if not isinstance(vae, torch.nn.Module):
+            raise TypeError("Instantiated VAE is not a torch.nn.Module.")
+        vae.to(device)
+        vae.eval()
+        for param in vae.parameters():
+            param.requires_grad_(False)
+        vae_scale_factor = float(
+            getattr(vae, "scaling_factor", getattr(vae, "scale_factor", 1.0))
+        )
 
     # Pass the Hydra environment config directly to Environment. This keeps
     # the original config structure (with OmegaConf features) and avoids
@@ -687,11 +1053,12 @@ def main(cfg: DictConfig) -> None:
     env = Environment(
         generator=generator,
         dataloader=dataloader,
-        vae=None,
+        vae=vae,
         config=env_config,
         device=device,
         patch_size=patch_size,
         image_size=image_size,
+        online_encode=online_encoding,
         )
 
     policy = instantiate(
@@ -704,6 +1071,7 @@ def main(cfg: DictConfig) -> None:
 
     optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.ppo.lr))
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
+    wandb_run = setup_wandb(getattr(cfg, "logging", None), resolved_cfg)
     checkpoint_cfg = getattr(cfg.trainer, "checkpoint", None)
     ckpt_manager = CheckpointManager(checkpoint_cfg)
 
@@ -718,6 +1086,14 @@ def main(cfg: DictConfig) -> None:
     last_metrics: Dict[str, Any] = {}
     last_step = 0
     log_interval = max(1, int(cfg.ppo.log_interval))
+    eval_interval_cfg = int(getattr(cfg.trainer, "eval_interval", 0))
+    eval_interval = max(1, eval_interval_cfg) if eval_interval_cfg > 0 else 0
+    if not eval_metrics:
+        eval_interval = 0
+    eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
+    eval_batch_size = int(getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size))
+    eval_num_images = int(getattr(cfg.trainer, "num_fid_eval_images", eval_batch_size))
+    real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
 
     qual_cfg = getattr(cfg, "qualitative", None)
     qual_enabled = bool(qual_cfg and qual_cfg.get("enabled", True))
@@ -770,6 +1146,42 @@ def main(cfg: DictConfig) -> None:
             "collection_time": collection_time,
             "update_time": update_time,
         }
+        eval_results: Dict[str, float] = {}
+        if eval_interval > 0 and (update_idx % eval_interval == 0 or update_idx == 1):
+            eval_results = evaluate_policy_metrics(
+                policy,
+                generator,
+                eval_loader=eval_loader,
+                metrics_cfg=eval_metrics,
+                device=device,
+                num_eval_images=eval_num_images,
+                sample_batch_size=eval_batch_size,
+                vae=vae,
+                vae_scale_factor=vae_scale_factor,
+                sample_mode=eval_sample_mode,
+                real_dataset_path=real_dataset_path,
+                given_sudoku_numbers=given_sudoku_numbers,
+                online_encoding=online_encoding,
+                latent_mode=latent_mode,
+                image_size=image_size,
+                patch_size=patch_size,
+                num_classes=n_classes,
+            )
+            metrics.update(eval_results)
+        if wandb_run is not None:
+            wandb_metrics = {
+                "train/reward": episode_reward,
+                "train/policy_loss": stats["policy_loss"],
+                "train/value_loss": stats["value_loss"],
+                "train/entropy": stats["entropy"],
+                "train/approx_kl": stats["approx_kl"],
+                "train/clipfrac": stats["clipfrac"],
+                "timing/collection_time": collection_time,
+                "timing/update_time": update_time,
+            }
+            wandb_run.log(wandb_metrics, step=update_idx)
+            if eval_results:
+                wandb_run.log({f"eval/{key}": value for key, value in eval_results.items()}, step=update_idx)
         if ckpt_manager.enabled:
             ckpt_manager.save_step(update_idx, lambda step=update_idx: build_payload(step), metrics)
 
@@ -784,24 +1196,40 @@ def main(cfg: DictConfig) -> None:
                 f" update_time: {update_time:.3f}s"
             )
         if qual_enabled and (update_idx % qual_interval == 0 or update_idx == 1):
-            render_conditions = trajectory.get("conditions")
-            if render_conditions is None:
-                print(f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available.")
-            else:
-                render_labels = render_conditions[0][:qual_num].cpu()
-                try:
-                    images_render, frame_stack = render_policy_rollout(
+                render_conditions = trajectory.get("conditions")
+                if render_conditions is None:
+                    print(f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available.")
+                else:
+                    render_labels = render_conditions[0][:qual_num].cpu()
+                    givens_batch = next_givens_batch(qual_num)
+                    images_render, frame_stack, attention_records = render_policy_rollout(
                         policy,
                         generator,
                         render_labels,
-                        meta,
                         sample_mode=qual_mode,
+                        log_attention=log_attention_heatmaps,
+                        latent=latent_mode,
+                        vae=vae,
+                        vae_scale_factor=vae_scale_factor,
+                        online_encoding=online_encoding,
+                        given_sudoku_numbers=given_sudoku_numbers,
+                        givens_batch=givens_batch,
                     )
                     if frame_stack is not None and qual_dir is not None:
                         for sample_idx in range(min(qual_num, frame_stack.shape[1])):
                             frames = frame_stack[:, sample_idx]
                             gif_path = qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
-                            save_animation(frames, gif_path, fps=qual_fps)
+                            save_animation(frames, gif_path, qual_fps)
+                            if wandb_run is not None and sample_idx == 0:
+                                wandb_run.log(
+                                    {
+                                        "qualitative/animation": wandb.Video(
+                                            str(gif_path),
+                                            format="gif",
+                                        )
+                                    },
+                                    step=update_idx,
+                                )
                         png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
                         save_image(
                             images_render,
@@ -810,8 +1238,47 @@ def main(cfg: DictConfig) -> None:
                             normalize=True,
                             value_range=(0, 1),
                         )
-                except Exception as err:  # noqa: BLE001
-                    print(f"[Qualitative] Failed to render rollout at update {update_idx}: {err}")
+                        if wandb_run is not None:
+                            wandb_run.log(
+                                {"qualitative/grid": wandb.Image(str(png_path))},
+                                step=update_idx,
+                            )
+                        if log_attention_heatmaps and attention_records:
+                            attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
+                            attn_dir.mkdir(parents=True, exist_ok=True)
+                            for source, record in attention_records.items():
+                                heatmaps = record.get("heatmaps") or []
+                                query_indices = record.get("query_indices")
+                                valid_mask = record.get("valid_mask", None)
+                                title_prefix = record.get("title_prefix", source.title())
+                                max_samples = min(len(heatmaps), qual_num)
+                                for sample_idx in range(max_samples):
+                                    if valid_mask is not None and sample_idx < len(valid_mask):
+                                        if not bool(valid_mask[sample_idx].item()):
+                                            continue
+                                    heatmap = heatmaps[sample_idx]
+                                    query_idx_val = None
+                                    if query_indices is not None and sample_idx < len(query_indices):
+                                        query_idx_val = int(query_indices[sample_idx].item())
+                                    rowinfo = ""
+                                    if query_idx_val is not None:
+                                        row = query_idx_val // grid_side
+                                        col = query_idx_val % grid_side
+                                        rowinfo = f" | patch {query_idx_val} ({row}, {col})"
+                                    title = f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
+                                    heatmap_path = attn_dir / f"{source}_sample_{sample_idx:02d}.png"
+                                    save_attention_heatmap(
+                                        heatmap,
+                                        heatmap_path,
+                                        title,
+                                        grid_side=grid_side,
+                                        query_idx=query_idx_val,
+                                    )
+                                    if wandb_run is not None and sample_idx == 0:
+                                        wandb_run.log(
+                                            {f"attention/{source}": wandb.Image(str(heatmap_path), caption=title)},
+                                            step=update_idx,
+                                        )
         last_metrics = metrics
         last_step = update_idx
 
@@ -829,6 +1296,9 @@ def main(cfg: DictConfig) -> None:
             policy_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(payload, policy_path)
         print(f"[Checkpoint] Saved policy to {policy_path}")
+
+    if wandb_run is not None:
+        wandb_run.finish()
 
 
 if __name__ == "__main__":

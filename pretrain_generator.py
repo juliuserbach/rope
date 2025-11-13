@@ -20,12 +20,15 @@ import wandb
 from hydra.utils import instantiate, to_absolute_path
 from src import ema
 
+from x_transformers.attend import Intermediates
+
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.vae import AutoencoderKL
 from src.utils import decode, fill_sudoku_patches
 from src import fid_eval
 from src.policy import RandomPlanner
 from src import mnist_sudoku_evaluation
+from src.visualization import build_attention_heatmaps, save_attention_heatmap
 
 WandbRun = Any
 
@@ -203,6 +206,10 @@ def evaluate(
     vae: AutoencoderKL | None = None,
     real_dataset_path: Optional[Path] = None,
     metrics: Optional[dict[str, float]] = None,
+    img_height: int = 256,
+    img_width: int = 256,
+    online_encoding: bool = False,
+    given_sudoku_numbers: Optional[int] = None,
 ) -> dict[str, float]:
     model.eval()
     # evaluate different metrics if available 
@@ -213,41 +220,50 @@ def evaluate(
         if dist.get_rank() == 0:
             tic = torch.cuda.Event(enable_timing=True)
     if "fid" in metrics or "inception_score" in metrics:
-        _metrics = fid_eval.evaluate_fid_combined(
-            planner=RandomPlanner(),
-            generator=model,
-            vae=vae,
-            device=device,
-            num_images=num_images,
-            batch_size=16,
-            num_classes=model.n_classes,
-            tmp_dir="fid_eval_tmp",
-            real_dataset_path=real_dataset_path,
-        )
-        metrics_dict["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
-        metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
-        metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
+        if metrics["fid"] or metrics["inception_score"]:
+            _metrics = fid_eval.evaluate_fid_combined(
+                planner=RandomPlanner(),
+                generator=model,
+                vae=vae,
+                device=device,
+                num_images=num_images,
+                batch_size=16,
+                num_classes=model.n_classes,
+                tmp_dir="fid_eval_tmp",
+                real_dataset_path=real_dataset_path,
+            )
+            metrics_dict["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
+            metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
+            metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if "accuracy" in metrics:
         # compute sudoku accuracy
-        mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"])
+        mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"], device=device)
         # iterate over loader and compute accuracy
         valid_list = []
         for batch in loader:
             images, labels = batch
             images = images.to(device=device)
             batch_size = images.size(0)
+            if online_encoding and vae is not None:
+                with torch.no_grad():
+                    images = vae.encode(images).sample() * vae.scale_factor
             # generate samples
-            perm = sample_permutations(batch_size, model.num_patches, device)
+            perm = sample_permutations(batch_size, model.N_patches, device)
+            generated_patches, perm, num_prefill = fill_sudoku_patches(
+                patch_tokens=model.patchify(images.contiguous(), 1),
+                permuation=perm,
+                device=device,
+                given_patches=given_sudoku_numbers,
+                img_size=img_height,
+                patch_size=1,
+            )
             param_dtype = next(model.parameters()).dtype
             patch_dtype = param_dtype
-            generated_patches = torch.zeros(
-                batch_size, model.num_patches, model.dim_patch, device=device, dtype=patch_dtype
-            )
             context_factory = nullcontext
             kv_cache = model.init_kv_cache()
 
             with context_factory():
-                for seq_idx in range(model.num_patches):
+                for seq_idx in range(num_prefill, model.N_patches):
                     history = generated_patches[:, :seq_idx, :]
                     history_indices = perm[:, :seq_idx]
                     query_indices = perm[:, seq_idx: seq_idx + 1]
@@ -261,7 +277,7 @@ def evaluate(
                     generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
 
             canonical_patches = scatter_to_canonical(generated_patches, perm)
-            recon = model.unpatchify(canonical_patches, model.patch_size, model.height, model.width)
+            recon = model.unpatchify(canonical_patches, model.patch_size, img_height, img_width)
             # decode if vae is provided
             if vae is not None:
                 recon = decode(vae, recon, output_range="unit")
@@ -270,7 +286,7 @@ def evaluate(
             # compute accuracy
             valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
             # append to list
-            valid_list.append(v for v in valid)
+            valid_list.append(valid)
         accuracy = torch.cat(valid_list, dim=0).mean().item()
         metrics_dict["accuracy"] = accuracy
 
@@ -302,7 +318,11 @@ def log_eval_samples(
     amp_context: Callable[[], Any] | None = None,
     wandb_run: Optional[WandbRun] = None,
     latent_mode: bool = False,
+    online_encoding: bool = False,
+    vae_scale_factor: float = 1.0,
     given_sudoku_numbers: int | None = None,
+    log_attention_heatmaps: bool = False,
+    sudoku_evaluator: mnist_sudoku_evaluation.MNISTSudokuEvaluation | None = None,
 ) -> None:
     if save_dir is None:
         return
@@ -319,9 +339,11 @@ def log_eval_samples(
         labels = labels.to(device=device, dtype=torch.long)
     elif use_class_conditioning:
         raise ValueError("Class conditioning enabled but dataset did not provide labels.")
+    n_cond_tokens = 1 if (use_class_conditioning and labels is not None) else 0
 
     was_training = model.training
     model.eval()
+    grid_side = img_size // patch_size
 
     perm = sample_permutations(batch_size, num_patches, device)
     param_dtype = next(model.parameters()).dtype
@@ -330,41 +352,82 @@ def log_eval_samples(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
     )
     num_prefill = 0
-    if given_sudoku_numbers is not None:
+    given_cell_mask: torch.Tensor | None = None
+    request_cell_mask = (
+        sudoku_evaluator is not None
+        and given_sudoku_numbers is not None
+        and batch is not None
+    )
+    if given_sudoku_numbers is not None and batch is not None:
         images, label = batch
         batch_size = images.size(0)
         perm = sample_permutations(batch_size, num_patches, device)
+        patch_source = images.to(device=device, dtype=param_dtype)
         # fill in given numbers
-        generated_patches, perm, num_prefill = fill_sudoku_patches(
-            patch_tokens=model.patchify(images.contiguous(), patch_size),
+        fill_result = fill_sudoku_patches(
+            patch_tokens=model.patchify(patch_source.contiguous(), patch_size),
             permuation=perm,
             device=device,
             given_patches=given_sudoku_numbers,
             img_size=img_size,
             patch_size=patch_size,
+            return_cell_mask=request_cell_mask,
         )
+        if request_cell_mask:
+            generated_patches, perm, num_prefill, given_cell_mask = fill_result
+        else:
+            generated_patches, perm, num_prefill = fill_result
 
     context_factory = amp_context or nullcontext
     kv_cache = model.init_kv_cache()
-
+    attn_layers_for_log: list[Intermediates] | None = None
+    attn_history_indices: torch.Tensor | None = None
+    attn_query_indices: torch.Tensor | None = None
+    # time the generation
+    tic = torch.cuda.Event(enable_timing=True)
+    toc = torch.cuda.Event(enable_timing=True)
+    tic.record()
     with context_factory():
         for seq_idx in range(num_prefill, num_patches):
             history = generated_patches[:, :seq_idx, :]
             history_indices = perm[:, :seq_idx]
             query_indices = perm[:, seq_idx: seq_idx + 1]
-            sampled_patch, _ = model.generate(
-                history=history,
-                history_idx=history_indices,
-                query_idx=query_indices,
-                condition=labels,
-                cache=kv_cache,
-            )
+            if log_attention_heatmaps:
+                sampled_patch, _, attn_layers = model.generate(
+                    history=history,
+                    history_idx=history_indices,
+                    query_idx=query_indices,
+                    condition=labels,
+                    cache=kv_cache,
+                    return_attn=True,
+                )
+            else:
+                sampled_patch, _ = model.generate(
+                    history=history,
+                    history_idx=history_indices,
+                    query_idx=query_indices,
+                    condition=labels,
+                    cache=kv_cache,
+                )
+                attn_layers = None
             generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
+            if (
+                log_attention_heatmaps
+                and attn_layers is not None
+                and history_indices.size(1) > 0
+            ):
+                attn_layers_for_log = attn_layers
+                attn_history_indices = history_indices.detach().clone()
+                attn_query_indices = query_indices.detach().clone()
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
     recon = model.unpatchify(canonical_patches, patch_size, img_size, img_size)
-
+    
+    toc.record()
+    torch.cuda.synchronize()
+    generation_time = tic.elapsed_time(toc) / 1000.0  # seconds
+    print(f"[Eval] Generated {batch_size} samples in {generation_time:.2f} seconds.")
     if was_training:
         model.train()
 
@@ -376,20 +439,15 @@ def log_eval_samples(
     save_dir_step.mkdir(parents=True, exist_ok=True)
 
     uses_vae = latent_mode and vae is not None
+    dataset_in_latent_space = latent_mode and not online_encoding
+    originals: torch.Tensor | None = None
 
     if uses_vae:
         if batch is not None:
             images, _ = batch
             originals = images.to(device=device, dtype=param_dtype)
-            # sanity check patchify and unpatchify using canonical B,C,H,W images
-            # example_permutation = sample_permutations(images.size(0), num_patches, device)
-            # original_patches = model.patchify(images.contiguous(), patch_size)
-            # permute
-            # original_patches = gather_by_permutation(original_patches, example_permutation)
-            # unpermute
-            # original_patches = scatter_to_canonical(original_patches, example_permutation)
-            # originals = model.unpatchify(original_patches, patch_size, img_size, img_size).cpu().clone()
-            originals = decode(vae, originals, output_range="unit").cpu() # decoder expects 
+            originals = decode(vae, originals, output_range="unit").cpu()
+
         reconstructions = decode(vae, recon, output_range="unit").cpu().clone()
     else:
         # sanity check patchify and unpatchify
@@ -404,21 +462,95 @@ def log_eval_samples(
         reconstructions = recon.cpu().clone()
         reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
 
+    violation_visuals_cpu: torch.Tensor | None = None
+    if (
+        sudoku_evaluator is not None
+        and given_sudoku_numbers is not None
+        and given_cell_mask is not None
+    ):
+        recon_for_eval = reconstructions.to(device=device) * 2.0 - 1.0
+        originals_for_eval = originals.to(
+            device=device, dtype=recon_for_eval.dtype
+        ) * 2.0 - 1.0
+
+        mask = given_cell_mask.to(device=device)
+        pred_digits = sudoku_evaluator.classify_digits(recon_for_eval.to(device=device))
+        original_digits = sudoku_evaluator.classify_digits(originals_for_eval.to(device=device))
+        givens_grid = torch.zeros_like(original_digits)
+        givens_grid[mask] = original_digits[mask]
+        violation_visuals_cpu = sudoku_evaluator.visualize_predictions(
+            recon_for_eval,
+            pred_digits,
+            givens_grid,
+        ).cpu()
+
     logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
+    attention_logged_images: list[wandb.Image] | None = (
+        [] if (wandb_run is not None and log_attention_heatmaps) else None
+    )
     for idx in range(num_to_save):
-        if batch is None:
-            comparison = reconstructions[idx].unsqueeze(0)
+        panels: list[torch.Tensor] = []
+        if batch is not None and originals is not None:
+            # expand to 1 channel to 3 channels if needed
+            originals_ = originals[idx].expand(3, -1, -1)
+            panels.append(originals_)
+        if violation_visuals_cpu is not None:
+            panels.append(violation_visuals_cpu[idx])
         else:
-            comparison = torch.stack([originals[idx], reconstructions[idx]], dim=0)
+            panels.append(reconstructions[idx].expand(3, -1, -1))
+        comparison = torch.stack(panels, dim=0)
         sample_path = save_dir_step / f"sample_{idx:02d}.png"
-        save_image(comparison, sample_path, nrow=2)
+        save_image(comparison, sample_path, nrow=len(panels))
         if logged_images is not None:
             logged_images.append(wandb.Image(str(sample_path)))
 
     print(f"[Eval] Saved {num_to_save} sample pairs to {save_dir_step}")
 
+    heatmaps_saved = 0
+    if (
+        log_attention_heatmaps
+        and attn_layers_for_log is not None
+        and attn_history_indices is not None
+    ):
+        heatmaps = build_attention_heatmaps(
+            attn_layers_for_log,
+            attn_history_indices,
+            grid_side=grid_side,
+            n_cond_tokens=n_cond_tokens,
+        )
+        if heatmaps:
+            heatmap_dir = save_dir_step / "attention"
+            heatmap_dir.mkdir(parents=True, exist_ok=True)
+            available = min(num_to_save, len(heatmaps))
+            for idx in range(available):
+                heatmap = heatmaps[idx]
+                title_parts = ["Query attention"]
+                if attn_query_indices is not None and idx < attn_query_indices.size(0):
+                    query_idx_val = int(attn_query_indices[idx].item())
+                    row = query_idx_val // grid_side
+                    col = query_idx_val % grid_side
+                    title_parts.append(f"patch {query_idx_val} ({row}, {col})")
+                title = " | ".join(title_parts)
+                heatmap_path = heatmap_dir / f"sample_{idx:02d}_attention.png"
+                save_attention_heatmap(
+                    heatmap,
+                    heatmap_path,
+                    title,
+                    grid_side=grid_side,
+                    query_idx=query_idx_val,
+                )
+                heatmaps_saved += 1
+                if attention_logged_images is not None:
+                    attention_logged_images.append(
+                        wandb.Image(str(heatmap_path), caption=title)
+                    )
+        if heatmaps_saved:
+            print(f"[Eval] Saved {heatmaps_saved} attention maps to {heatmap_dir}")
+
     if wandb_run is not None and logged_images:
         wandb_run.log({"eval/samples": logged_images}, step=global_step)
+    if wandb_run is not None and attention_logged_images:
+        wandb_run.log({"eval/attention": attention_logged_images}, step=global_step)
 
 @hydra.main(config_path="config", config_name="default", version_base=None)
 def main(cfg: DictConfig) -> None:
@@ -504,6 +636,17 @@ def main(cfg: DictConfig) -> None:
     use_class_conditioning = bool(getattr(cfg.model, "use_class_conditioning", True))
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
+    sudoku_evaluator: mnist_sudoku_evaluation.MNISTSudokuEvaluation | None = None
+    eval_metrics_cfg = getattr(cfg.trainer, "eval_metrics", None)
+    classifier_path = None
+    if eval_metrics_cfg is not None:
+        classifier_path = getattr(eval_metrics_cfg, "accuracy", None)
+    if classifier_path:
+        resolved_classifier_path = to_absolute_path(str(classifier_path))
+        sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+            classifier_path=resolved_classifier_path,
+            device=device,
+        )
     num_eval_images = int(getattr(cfg.trainer, "num_eval_samples", 4))
     eval_interval_value = getattr(cfg.trainer, "eval_interval", 0)
     eval_interval = int(eval_interval_value)
@@ -517,6 +660,7 @@ def main(cfg: DictConfig) -> None:
         log_img_interval = int(log_img_interval_value)
         if log_img_interval <= 0:
             log_img_interval = None
+    log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
 
     decoder = ArbitraryOrderDecoder(
         dim_latent=dim_latent,
@@ -549,8 +693,12 @@ def main(cfg: DictConfig) -> None:
     if is_main_process:
         print(f"Model has {total_params / 1e6:.2f} million parameters.")
     latent_mode = bool(getattr(cfg, "latent", False))
+    online_encoding = bool(getattr(cfg.trainer, "online_encoding", False))
+    if online_encoding and not latent_mode:
+        raise ValueError("trainer.online_encoding=True requires cfg.latent=True.")
     vae_cfg = getattr(cfg, "vae", None)
     vae = None
+    vae_scale_factor = 1.0
     if vae_cfg is not None and bool(getattr(vae_cfg, "enabled", False)):
         vae_cfg_dict = OmegaConf.to_container(vae_cfg, resolve=True)
         if not isinstance(vae_cfg_dict, dict):
@@ -564,6 +712,9 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
+        vae_scale_factor = float(
+            getattr(vae, "scaling_factor", getattr(vae, "scale_factor", 1.0))
+        )
     if latent_mode and vae is None:
         raise ValueError("Latent mode enabled but no VAE configured.")
     # check how many parameters the models has and how many are trainable
@@ -810,6 +961,11 @@ def main(cfg: DictConfig) -> None:
         with amp_context():
             # images are B,C,H,W; pass directly
             canvas = images.contiguous()
+            # optionally encode to latents online instead of via the dataset
+            if latent_mode and online_encoding:
+                with torch.no_grad():
+                    # ugly hack to adapt to MNIST vae with unit input range
+                    canvas = vae.encode(images).sample() * vae_scale_factor
             patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
             perm = sample_permutations(images.size(0), num_patches, device)
@@ -843,11 +999,9 @@ def main(cfg: DictConfig) -> None:
             if wandb_run is not None:
                 wandb_run.log(train_metrics, step=global_step)
 
-        should_eval = eval_interval is not None and global_step % eval_interval == 0
+        should_eval = global_step % eval_interval == 0
         should_log_images = (
-            num_eval_images > 0
-            and log_img_interval is not None
-            and global_step % log_img_interval == 0
+            num_eval_images > 0 and global_step % log_img_interval == 0
         )
         logged_images_this_step = False
 
@@ -865,21 +1019,30 @@ def main(cfg: DictConfig) -> None:
                 vae=vae,
                 real_dataset_path=fid_reference_path,
                 metrics=cfg.trainer.get("eval_metrics", {}),
+                img_height=img_size,
+                img_width=img_size,
+                online_encoding=online_encoding,
+                given_sudoku_numbers=getattr(cfg.data, "given_numbers"),
             )
             fid = metrics.get("fid", None)
             inception_score_mean = metrics.get("inception_score_mean", None)
             inception_score_std = metrics.get("inception_score_std", None)
+            accuracy = metrics.get("accuracy", None)
             if is_main_process:
                 if fid is not None:
                     print(f"[Eval] Step {global_step}: FID = {fid:.6f}")
                 if inception_score_mean is not None:
                     print(f"[Eval] Step {global_step}: Inception Score = {inception_score_mean:.6f} ± {inception_score_std:.6f}")
+                if accuracy is not None:
+                    print(f"[Eval] Step {global_step}: Sudoku Accuracy = {accuracy:.6f}")
                 if wandb_run is not None:
                     if fid is not None:
                         wandb_run.log({"eval/FID": fid}, step=global_step)
                     if inception_score_mean is not None:
                         wandb_run.log({"eval/Inception_Score": inception_score_mean}, step=global_step)
                         wandb_run.log({"eval/Inception_Score_Std": inception_score_std}, step=global_step)
+                    if accuracy is not None:
+                        wandb_run.log({"eval/Sudoku_Accuracy": accuracy}, step=global_step)
                 if num_eval_images > 0:
                     # if sudoku, pass a batch with given numbers
                     given_sudoku_numbers = None
@@ -887,6 +1050,12 @@ def main(cfg: DictConfig) -> None:
                     given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
                     try:
                         batch = next(iter(val_loader))
+                        if online_encoding and latent_mode:
+                            images, labels = batch
+                            images = images.to(device=device, dtype=next(model.parameters()).dtype)
+                            with torch.no_grad():
+                                images = vae.encode(images).sample() * vae_scale_factor
+                            batch = (images, labels)
                     except Exception:
                         batch = None
                     log_eval_samples(
@@ -905,9 +1074,13 @@ def main(cfg: DictConfig) -> None:
                         num_classes=model.n_classes,
                         amp_context=amp_context,
                         wandb_run=wandb_run,
-                        latent_mode=latent_mode,
-                        given_sudoku_numbers=given_sudoku_numbers,
-                    )
+                    latent_mode=latent_mode,
+                    online_encoding=online_encoding,
+                    vae_scale_factor=vae_scale_factor,
+                    given_sudoku_numbers=given_sudoku_numbers,
+                    log_attention_heatmaps=log_attention_heatmaps,
+                    sudoku_evaluator=sudoku_evaluator,
+                )
 
                 # restore original (non-EMA) parameters so training continues
                 try:
@@ -954,6 +1127,12 @@ def main(cfg: DictConfig) -> None:
                 given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
                 try:
                     batch = next(iter(val_loader))
+                    if online_encoding and latent_mode:
+                        images, labels = batch
+                        images = images.to(device=device, dtype=next(model.parameters()).dtype)
+                        with torch.no_grad():
+                            images = vae.encode(images).sample() * vae_scale_factor
+                        batch = (images, labels)
                 except Exception:
                     batch = None
                 log_eval_samples(
@@ -973,7 +1152,11 @@ def main(cfg: DictConfig) -> None:
                     amp_context=amp_context,
                     wandb_run=wandb_run,
                     latent_mode=latent_mode,
+                    online_encoding=online_encoding,
+                    vae_scale_factor=vae_scale_factor,
                     given_sudoku_numbers=given_sudoku_numbers,
+                    log_attention_heatmaps=log_attention_heatmaps,
+                    sudoku_evaluator=sudoku_evaluator,
                 )
             try:
                 ema_model.restore(unwrap_model(model))
