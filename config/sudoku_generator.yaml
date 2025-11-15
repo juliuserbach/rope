@@ -22,7 +22,8 @@ trainer:
     accuracy: pretrained_models/classifiers/mnist_classifier.pth
     fid: false
     inception_score: false
-  max_steps: 250000
+  max_steps: 1000000
+  
 
 
 logging:

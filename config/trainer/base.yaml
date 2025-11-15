@@ -1,6 +1,6 @@
 _target_: src.trainer.Trainer
 batch_size: 128
-max_steps: 250000
+max_steps: 1000000
 grad_accum_steps: 1
 num_workers: 4
 precision: bf16

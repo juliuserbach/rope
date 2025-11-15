@@ -1,3 +1,9 @@
 [submodule "external/DiT"]
 	path = external/DiT
 	url = https://github.com/facebookresearch/DiT
+[submodule "rotary-embedding-torch"]
+	path = rotary-embedding-torch
+	url = git@github.com:lucidrains/rotary-embedding-torch.git
+[submodule "external/rotary_embedding_torch"]
+	path = external/rotary_embedding_torch
+	url = git@github.com:lucidrains/rotary-embedding-torch.git

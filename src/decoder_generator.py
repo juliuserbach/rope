@@ -9,7 +9,7 @@ from torch import Tensor, nn
 
 from x_transformers.attend import Intermediates
 from x_transformers.x_transformers import Attention, FeedForward, Encoder, ViTransformerWrapper
-
+from rotary_embedding_torch import RotaryEmbedding
 from src import diffusion_loss
 from src.vae import AutoencoderKL
 
@@ -159,6 +159,7 @@ class _DecoderBlock(nn.Module):
         record_attn: bool = False,
         cache: Intermediates | None = None,
         need_cache: bool = False,
+        rotary_pos_emb = None,
     ) -> Tuple[Tensor, Optional[Intermediates], Intermediates | None]:
         # Cross-attention
         attn_inputs = dict(
@@ -179,6 +180,7 @@ class _DecoderBlock(nn.Module):
         try:
             attn_result = self.attn(
                 self.norm_attn(queries),
+                rotary_pos_emb=rotary_pos_emb,
                 **attn_inputs,
             )
         finally:
@@ -200,7 +202,7 @@ class _DecoderBlock(nn.Module):
 
         
 class ArbitraryOrderGenerator(nn.Module):
-    SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
+    SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal", "rope"}
 
     def __init__(
         self,
@@ -216,6 +218,7 @@ class ArbitraryOrderGenerator(nn.Module):
         diffusion_width: int = 128,
         diffusion_batch_mul: int = 4,
         use_class_conditioning: bool = True,
+        n_buffer_tokens: int = 0,
     ):
         super().__init__()
         self.decoder = decoder
@@ -238,6 +241,10 @@ class ArbitraryOrderGenerator(nn.Module):
         if self.positional_embedding == "learned":
             self.position_embeddings = nn.Embedding(N_patches, dim_latent)
             self.register_buffer("sinusoidal_positions", None, persistent=False)
+        elif self.positional_embedding == "rope":
+            dim_head = decoder.layers[0].attn.dim_head
+            self.rotary_pos_emb = RotaryEmbedding(dim_head)
+            
         else:
             sinusoidal = self._build_sinusoidal_embeddings(N_patches, dim_latent)
             self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
@@ -250,6 +257,16 @@ class ArbitraryOrderGenerator(nn.Module):
             self.class_token = nn.Embedding(self.n_classes, dim_latent)
         else:
             self.register_parameter("class_token", None)
+
+        # buffer tokens or register tokens
+        if n_buffer_tokens > 0:
+            self.register_buffer(
+                "buffer_tokens",
+                torch.randn(n_buffer_tokens, dim_latent),
+                persistent=False,
+            )
+        else:
+            self.register_parameter("buffer_tokens", None)
 
         # diffusion loss module
         self.flow_head = diffusion_loss.FlowMatchLoss(target_channels=dim_patch, 
@@ -393,6 +410,13 @@ class ArbitraryOrderGenerator(nn.Module):
             n_cond = history.shape[1] - history_idx.shape[1]
         else:
             n_cond = 0
+
+        # add buffer tokens to query if enabled
+        if self.buffer_tokens is not None:
+            n_buffer = self.buffer_tokens.shape[0]
+            buffer_tokens = self.buffer_tokens.unsqueeze(0).expand(B, -1, -1)  # (B, n_buffer, dim_latent)
+            query_pos_embeddings = torch.cat([buffer_tokens, query_pos_embeddings], dim=1)  # (B, N_patches + n_buffer, dim_latent)
+            n_cond -= n_buffer  # adjust n_cond for buffer tokens
         # prepare query embeddings (x)
         query_embeddings = query_pos_embeddings  # (B, N_patches, dim_latent)
         # build permutation-causal mask to block self-attends
@@ -414,6 +438,10 @@ class ArbitraryOrderGenerator(nn.Module):
             return_attn=return_attn,
             cache=cache,
         )  # (B, N_patches, dim_latent)
+        # remove buffer tokens from output if present
+        if self.buffer_tokens is not None:
+            decoder_out = decoder_out[:, n_buffer:, :]  # (B, N_patches, dim_latent)
+
         return (decoder_out, attn_info) if return_attn else decoder_out
         
     def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False):

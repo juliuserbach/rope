@@ -232,7 +232,7 @@ def evaluate(
                 tmp_dir="fid_eval_tmp",
                 real_dataset_path=real_dataset_path,
             )
-            metrics_dict["fid"] = _metrics.get("'frechet_inception_distance", float("nan"))
+            metrics_dict["fid"] = _metrics.get("frechet_inception_distance", float("nan"))
             metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
             metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if "accuracy" in metrics:
@@ -333,7 +333,6 @@ def log_eval_samples(
     else:
         labels = None
 
-    batch_size = batch_size
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
     if labels is not None:
         labels = labels.to(device=device, dtype=torch.long)
@@ -380,9 +379,9 @@ def log_eval_samples(
 
     context_factory = amp_context or nullcontext
     kv_cache = model.init_kv_cache()
-    attn_layers_for_log: list[Intermediates] | None = None
-    attn_history_indices: torch.Tensor | None = None
-    attn_query_indices: torch.Tensor | None = None
+    attn_layers_for_log = []
+    attn_history_indices = []
+    attn_query_indices = []
     # time the generation
     tic = torch.cuda.Event(enable_timing=True)
     toc = torch.cuda.Event(enable_timing=True)
@@ -416,9 +415,9 @@ def log_eval_samples(
                 and attn_layers is not None
                 and history_indices.size(1) > 0
             ):
-                attn_layers_for_log = attn_layers
-                attn_history_indices = history_indices.detach().clone()
-                attn_query_indices = query_indices.detach().clone()
+                attn_layers_for_log.append(attn_layers)
+                attn_history_indices.append(history_indices.detach().clone())
+                attn_query_indices.append(query_indices.detach().clone())
 
     canonical_patches = scatter_to_canonical(generated_patches, perm)
 
@@ -513,8 +512,8 @@ def log_eval_samples(
         and attn_history_indices is not None
     ):
         heatmaps = build_attention_heatmaps(
-            attn_layers_for_log,
-            attn_history_indices,
+            attn_layers_for_log[0],
+            attn_history_indices[0],
             grid_side=grid_side,
             n_cond_tokens=n_cond_tokens,
         )
@@ -525,8 +524,8 @@ def log_eval_samples(
             for idx in range(available):
                 heatmap = heatmaps[idx]
                 title_parts = ["Query attention"]
-                if attn_query_indices is not None and idx < attn_query_indices.size(0):
-                    query_idx_val = int(attn_query_indices[idx].item())
+                if attn_query_indices is not None and idx < attn_query_indices[0].size(0):
+                    query_idx_val = int(attn_query_indices[0][idx].item())
                     row = query_idx_val // grid_side
                     col = query_idx_val % grid_side
                     title_parts.append(f"patch {query_idx_val} ({row}, {col})")
@@ -683,6 +682,7 @@ def main(cfg: DictConfig) -> None:
         diffusion_width=cfg.model.diffusion_width,
         diffusion_batch_mul=cfg.model.diffusion_batch_mul,
         use_class_conditioning=use_class_conditioning,
+        n_buffer_tokens=cfg.model.n_buffer_tokens,
     ).to(device)
 
     # create ema model
@@ -847,11 +847,18 @@ def main(cfg: DictConfig) -> None:
             optimizer_state = checkpoint_payload.get("optimizer")
             if optimizer_state is not None:
                 optimizer.load_state_dict(optimizer_state)
+            # set lr to cfg.optim.lr in case it differs from the checkpoint
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = cfg.optim.lr
 
             scheduler_state = checkpoint_payload.get("scheduler")
             if scheduler is not None and scheduler_state is not None:
                 scheduler.load_state_dict(scheduler_state)
-
+                scheduler.base_lrs = [group["lr"] for group in optimizer.param_groups]
+                if hasattr(scheduler, "_last_lr"):
+                    scheduler._last_lr = scheduler.base_lrs.copy()
+            scheduler.T_0 = cfg.trainer.max_steps
+            
             ema_state = checkpoint_payload.get("ema")
             if ema_state is not None and ema_model is not None:
                 ema_model.load_state_dict(ema_state)
