@@ -4,6 +4,12 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 
+def logit_sample(size, mean, std, device):
+    """ Sample from a standard Logit-Normal """
+    u = mean + torch.randn(size, device=device) * std
+    t = torch.sigmoid(u)
+    return t
+
 class FlowMatchLoss(nn.Module):
     """ Flow Matching Loss """
     def __init__(self, target_channels, z_channels, depth, width, num_sampling_steps, grad_checkpointing=False):
@@ -42,7 +48,8 @@ class FlowMatchLoss(nn.Module):
             target = target.repeat(self.num_sampling_steps, 1).view(-1, target.shape[1])
             z = z.repeat(self.num_sampling_steps, 1).view(-1, z.shape[1])
         else:
-            t = torch.rand(target.shape[0], 1, device=target.device)
+            t = logit_sample(target.shape[0], mean=0.0, std=1.0, device=target.device)
+            # t = torch.rand(target.shape[0], 1, device=target.device)
         loss = self.flow_step(target, t, z)
         if loss_weight is not None:
             loss = (loss * loss_weight).sum() / loss_weight.sum().clamp_min(1.0)
