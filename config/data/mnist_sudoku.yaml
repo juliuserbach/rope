@@ -2,7 +2,10 @@ name: mnist_sudoku
 dataset: data.sudoku_dataloader.SimpleMnistSudokuDataset
 data_root: ${oc.env:SUDOKU_ROOT,data/sudoku_data/datasets/mnist_sudoku}
 latent: true
-given_numbers: 45
+given_numbers: 
+  - 0
+  - 35
+  - 70
 
 train:
   dataset:

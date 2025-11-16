@@ -208,6 +208,7 @@ def evaluate(
     metrics: Optional[dict[str, float]] = None,
     img_height: int = 256,
     img_width: int = 256,
+    batch_size: int = 64,
     online_encoding: bool = False,
     given_sudoku_numbers: Optional[int] = None,
 ) -> dict[str, float]:
@@ -227,7 +228,7 @@ def evaluate(
                 vae=vae,
                 device=device,
                 num_images=num_images,
-                batch_size=16,
+                batch_size=batch_size,
                 num_classes=model.n_classes,
                 tmp_dir="fid_eval_tmp",
                 real_dataset_path=real_dataset_path,
@@ -236,59 +237,63 @@ def evaluate(
             metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
             metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if "accuracy" in metrics:
+        # evaluate accuracy over different number of given sudoku numbers
+        # n_given = [0, 45, 65, 75]
         # compute sudoku accuracy
         mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"], device=device)
         # iterate over loader and compute accuracy
-        valid_list = []
-        for batch in loader:
-            images, labels = batch
-            images = images.to(device=device)
-            batch_size = images.size(0)
-            if online_encoding and vae is not None:
-                with torch.no_grad():
-                    images = vae.encode(images).sample() * vae.scale_factor
-            # generate samples
-            perm = sample_permutations(batch_size, model.N_patches, device)
-            generated_patches, perm, num_prefill = fill_sudoku_patches(
-                patch_tokens=model.patchify(images.contiguous(), 1),
-                permuation=perm,
-                device=device,
-                given_patches=given_sudoku_numbers,
-                img_size=img_height,
-                patch_size=1,
-            )
-            param_dtype = next(model.parameters()).dtype
-            patch_dtype = param_dtype
-            context_factory = nullcontext
-            kv_cache = model.init_kv_cache()
+        metrics_dict["accuracy"] = {}
+        for given_numbers in given_sudoku_numbers:
+            valid_list = []
+            for batch in loader:
+                images, labels = batch
+                images = images.to(device=device)
+                batch_size = images.size(0)
+                if online_encoding and vae is not None:
+                    with torch.no_grad():
+                        images = vae.encode(images).sample() * vae.scale_factor
+                # generate samples
+                perm = sample_permutations(batch_size, model.N_patches, device)
+                generated_patches, perm, num_prefill = fill_sudoku_patches(
+                    patch_tokens=model.patchify(images.contiguous(), 1),
+                    permuation=perm,
+                    device=device,
+                    given_patches=given_numbers,
+                    img_size=img_height,
+                    patch_size=1,
+                )
+                param_dtype = next(model.parameters()).dtype
+                patch_dtype = param_dtype
+                context_factory = nullcontext
+                kv_cache = model.init_kv_cache()
 
-            with context_factory():
-                for seq_idx in range(num_prefill, model.N_patches):
-                    history = generated_patches[:, :seq_idx, :]
-                    history_indices = perm[:, :seq_idx]
-                    query_indices = perm[:, seq_idx: seq_idx + 1]
-                    sampled_patch, _ = model.generate(
-                        history=history,
-                        history_idx=history_indices,
-                        query_idx=query_indices,
-                        condition=labels.to(device=device) if labels is not None else None,
-                        cache=kv_cache,
-                    )
-                    generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
+                with context_factory():
+                    for seq_idx in range(num_prefill, model.N_patches):
+                        history = generated_patches[:, :seq_idx, :]
+                        history_indices = perm[:, :seq_idx]
+                        query_indices = perm[:, seq_idx: seq_idx + 1]
+                        sampled_patch, _ = model.generate(
+                            history=history,
+                            history_idx=history_indices,
+                            query_idx=query_indices,
+                            condition=labels.to(device=device) if labels is not None else None,
+                            cache=kv_cache,
+                        )
+                        generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
 
-            canonical_patches = scatter_to_canonical(generated_patches, perm)
-            recon = model.unpatchify(canonical_patches, model.patch_size, img_height, img_width)
-            # decode if vae is provided
-            if vae is not None:
-                recon = decode(vae, recon, output_range="unit")
-            # classify digits
-            pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
-            # compute accuracy
-            valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
-            # append to list
-            valid_list.append(valid)
-        accuracy = torch.cat(valid_list, dim=0).mean().item()
-        metrics_dict["accuracy"] = accuracy
+                canonical_patches = scatter_to_canonical(generated_patches, perm)
+                recon = model.unpatchify(canonical_patches, model.patch_size, img_height, img_width)
+                # decode if vae is provided
+                if vae is not None:
+                    recon = decode(vae, recon, output_range="unit")
+                # classify digits
+                pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
+                # compute accuracy
+                valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
+                # append to list
+                valid_list.append(valid)
+            accuracy = torch.cat(valid_list, dim=0).mean().item()
+            metrics_dict["accuracy"][ str(given_numbers) ] = accuracy
 
     if torch.distributed.is_initialized():
         if dist.get_rank() == 0:
@@ -848,16 +853,16 @@ def main(cfg: DictConfig) -> None:
             if optimizer_state is not None:
                 optimizer.load_state_dict(optimizer_state)
             # set lr to cfg.optim.lr in case it differs from the checkpoint
-            for param_group in optimizer.param_groups:
-                param_group["lr"] = cfg.optim.lr
+            # for param_group in optimizer.param_groups:
+            #     param_group["lr"] = cfg.optim.lr
 
             scheduler_state = checkpoint_payload.get("scheduler")
             if scheduler is not None and scheduler_state is not None:
                 scheduler.load_state_dict(scheduler_state)
-                scheduler.base_lrs = [group["lr"] for group in optimizer.param_groups]
-                if hasattr(scheduler, "_last_lr"):
-                    scheduler._last_lr = scheduler.base_lrs.copy()
-            scheduler.T_0 = cfg.trainer.max_steps
+            #     scheduler.base_lrs = [group["lr"] for group in optimizer.param_groups]
+            #     if hasattr(scheduler, "_last_lr"):
+            #         scheduler._last_lr = scheduler.base_lrs.copy()
+            # scheduler.T_0 = cfg.trainer.max_steps
             
             ema_state = checkpoint_payload.get("ema")
             if ema_state is not None and ema_model is not None:
@@ -1028,8 +1033,9 @@ def main(cfg: DictConfig) -> None:
                 metrics=cfg.trainer.get("eval_metrics", {}),
                 img_height=img_size,
                 img_width=img_size,
+                batch_size=cfg.trainer.get("eval_batch_size", 64),
                 online_encoding=online_encoding,
-                given_sudoku_numbers=getattr(cfg.data, "given_numbers"),
+                given_sudoku_numbers=OmegaConf.to_object(cfg.data.given_numbers),
             )
             fid = metrics.get("fid", None)
             inception_score_mean = metrics.get("inception_score_mean", None)
@@ -1041,7 +1047,8 @@ def main(cfg: DictConfig) -> None:
                 if inception_score_mean is not None:
                     print(f"[Eval] Step {global_step}: Inception Score = {inception_score_mean:.6f} ± {inception_score_std:.6f}")
                 if accuracy is not None:
-                    print(f"[Eval] Step {global_step}: Sudoku Accuracy = {accuracy:.6f}")
+                    for difficulty, acc_value in accuracy.items():
+                        print(f"[Eval] Step {global_step}: Sudoku Accuracy ({difficulty}) = {acc_value:.6f}")
                 if wandb_run is not None:
                     if fid is not None:
                         wandb_run.log({"eval/FID": fid}, step=global_step)
@@ -1049,12 +1056,10 @@ def main(cfg: DictConfig) -> None:
                         wandb_run.log({"eval/Inception_Score": inception_score_mean}, step=global_step)
                         wandb_run.log({"eval/Inception_Score_Std": inception_score_std}, step=global_step)
                     if accuracy is not None:
-                        wandb_run.log({"eval/Sudoku_Accuracy": accuracy}, step=global_step)
+                        # log accuracy for each difficulty level if available
+                        for difficulty, acc_value in accuracy.items():
+                            wandb_run.log({f"eval/Accuracy_{difficulty}": acc_value}, step=global_step)
                 if num_eval_images > 0:
-                    # if sudoku, pass a batch with given numbers
-                    given_sudoku_numbers = None
-                    # check if val dataset config has given_numbers field
-                    given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
                     try:
                         batch = next(iter(val_loader))
                         if online_encoding and latent_mode:
@@ -1084,7 +1089,7 @@ def main(cfg: DictConfig) -> None:
                     latent_mode=latent_mode,
                     online_encoding=online_encoding,
                     vae_scale_factor=vae_scale_factor,
-                    given_sudoku_numbers=given_sudoku_numbers,
+                    given_sudoku_numbers=65,
                     log_attention_heatmaps=log_attention_heatmaps,
                     sudoku_evaluator=sudoku_evaluator,
                 )
@@ -1131,7 +1136,6 @@ def main(cfg: DictConfig) -> None:
             ema_model.store(unwrap_model(model))
             ema_model.copy_to(unwrap_model(model))
             if is_main_process:
-                given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
                 try:
                     batch = next(iter(val_loader))
                     if online_encoding and latent_mode:
@@ -1161,7 +1165,7 @@ def main(cfg: DictConfig) -> None:
                     latent_mode=latent_mode,
                     online_encoding=online_encoding,
                     vae_scale_factor=vae_scale_factor,
-                    given_sudoku_numbers=given_sudoku_numbers,
+                    given_sudoku_numbers=65,
                     log_attention_heatmaps=log_attention_heatmaps,
                     sudoku_evaluator=sudoku_evaluator,
                 )
