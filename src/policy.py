@@ -25,28 +25,49 @@ class PointerPolicy(nn.Module):
         super().__init__()
         # Features per candidate patch j will be concatenated later:
         # [coord_emb_j, global_ctx, per-candidate signals (uncertainty, edges, etc.)]
-        # projection to N_patches
+        # projection to scalar per candidate
 
-        self.logit_head = nn.Linear(d, N_patches)   # per-candidate score
+        self.logit_head = nn.Linear(d, 1)   # per-candidate score
         self.value_head = nn.Linear(d, 1)   # state-value 
 
-    def forward(self, cand_feats, mask):
+    def forward(self, cand_feats, candidate_indices, mask):
         """
-        cand_feats: (B, n_next_patches, d) features for all candidate positions
-        mask:       (B, N_patches) bool, True = unobserved / valid candidate
+        cand_feats:         (B, n_queries, d) features for candidate positions (padded)
+        candidate_indices:  (B, n_queries) long, indices of candidates, padded with -1
+        mask:               (B, N_patches) bool, True = unobserved / valid candidate
         returns:    (dist, value)
         """
-        mask_bool = mask.to(torch.bool)
+        mask_bool = mask.to(torch.bool)  # (B, N_patches)
         if not torch.all(mask_bool.any(dim=1)):
             raise RuntimeError("PointerPolicy received a state with no available actions.")
 
-        logits = self.logit_head(cand_feats).squeeze(-1)  # (B, n_next_patches, N_patches)
-        logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
-        assert logits.shape[1] == 1, "PointerPolicy currently only supports single-query inputs."
-        logits = logits.squeeze(1)  # (B, N_patches)
-        dist = Categorical(logits=logits)
-        # compute state-value
-        value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
+        query_mask = candidate_indices >= 0  # (B, n_queries)
+        if not torch.all((query_mask.sum(dim=1) == mask_bool.sum(dim=1))):
+            raise RuntimeError("Mismatch between candidate indices and mask in PointerPolicy.")
+
+        # score each query independently, then scatter back to full patch logits
+        per_query_logits = self.logit_head(cand_feats).squeeze(-1)  # (B, n_queries)
+        mask_fill = torch.finfo(cand_feats.dtype).min
+        per_query_logits = per_query_logits.masked_fill(~query_mask, mask_fill)
+
+        B, N_patches = mask_bool.shape
+        full_logits = torch.full(
+            (B, N_patches), mask_fill, device=cand_feats.device, dtype=cand_feats.dtype
+        )
+        # write only valid query positions to avoid padded queries clobbering real indices
+        batch_idx = torch.arange(B, device=cand_feats.device).unsqueeze(1).expand_as(candidate_indices)
+        valid_positions = query_mask
+        full_logits[batch_idx[valid_positions], candidate_indices[valid_positions]] = per_query_logits[valid_positions]
+        full_logits = full_logits.masked_fill(~mask_bool, mask_fill)
+
+        if not torch.all(torch.isfinite(full_logits).any(dim=1)):
+            raise RuntimeError("PointerPolicy constructed invalid logits (no finite values per batch).")
+
+        dist = Categorical(logits=full_logits)
+        # compute state-value from valid query embeddings only
+        valid_feats = torch.where(query_mask.unsqueeze(-1), cand_feats, torch.zeros_like(cand_feats))
+        denom = query_mask.sum(dim=1).clamp(min=1).unsqueeze(-1)
+        value = self.value_head(valid_feats.sum(dim=1) / denom).squeeze(-1)  # (B,)
         return dist, value
 
 
@@ -134,7 +155,6 @@ class PointerPlanner(nn.Module):
         self,
         history: torch.Tensor,
         history_idx: torch.Tensor,
-        n_queries: int,
         candidate_mask: torch.Tensor,
         condition: Optional[torch.Tensor],
         *,
@@ -148,7 +168,6 @@ class PointerPlanner(nn.Module):
             history: (B, L, dim_patch) padded history patches.
                      or  (B, L, dim_latent).
             history_idx: (B, L) padded indices for history entries (unused positions set to -1).
-            n_queries: (B, ) int/long tensors with number of candidate patches per batch item (should be the same over batch for now)
             candidate_mask: (B, N) bool tensor, True where the patch is still available.
             condition: optional class labels.
         history_mask: optional (B, L) bool mask indicating valid history slots.
@@ -189,8 +208,26 @@ class PointerPlanner(nn.Module):
             class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
             context_mask = torch.cat([class_mask, context_mask], dim=1)
 
+        # identify candidate indices and pad to batch max
+        candidate_mask = candidate_mask.to(torch.bool)
+        if not torch.all(candidate_mask.any(dim=1)):
+            raise RuntimeError("PointerPlanner received a state with no available actions.")
+
+        candidate_indices = candidate_mask.nonzero(as_tuple=False)
+        n_candidates = candidate_mask.sum(dim=1)  # (B,)
+        max_candidates = int(n_candidates.max().item())
+        padded_indices = history_idx.new_full((B, max_candidates), -1)
+        for b in range(B):
+            count = int(n_candidates[b].item())
+            if count > 0:
+                padded_indices[b, :count] = candidate_indices[candidate_indices[:, 0] == b, 1]
+        query_mask = padded_indices >= 0  # (B, max_candidates)
+
         # build queries
-        queries = self.mask_token.repeat(B, n_queries, 1)  # (B, N_queries, pointer_d)
+        safe_query_idx = padded_indices.clamp(min=0)
+        query_pos = self._positional_lookup(safe_query_idx)
+        queries = self.mask_token + query_pos  # broadcast add, (B, max_candidates, pointer_d)
+        queries = torch.where(query_mask.unsqueeze(-1), queries, torch.zeros_like(queries))
         encoded, attn_layers = self.encoder(
             x=queries,
             context=history_context,
@@ -200,7 +237,7 @@ class PointerPlanner(nn.Module):
         )
 
 
-        dist, value = self.pointer_policy(encoded, candidate_mask)
+        dist, value = self.pointer_policy(encoded, padded_indices, candidate_mask)
         
         if return_attn:
             snapshot = PointerAttentionSnapshot(

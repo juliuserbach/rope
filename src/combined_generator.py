@@ -191,7 +191,6 @@ class CombinedGenerator(torch.nn.Module):
             history=history,
             history_idx=history_idx,
             candidate_mask=candidate_mask,
-            n_queries=1,
             condition=condition,
             history_mask=None,
             cache=kv_cache_planner,

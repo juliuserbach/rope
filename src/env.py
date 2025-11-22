@@ -36,8 +36,10 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.diffusion_reward = config["reward"].get("diffusion_reward", False)
         self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
+        self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
     
     def reset(self, given_ratio: float = 0.0):
+        self.given_ratio = given_ratio
         try:
             sample = next(self.data_iter)
         except StopIteration:
@@ -141,14 +143,15 @@ class Environment():
             flat_query_idx = flat_query_idx.unsqueeze(0)
         mask[batch_indices, flat_query_idx] = 0
 
-        # per-step patch reward (negative MSE of the generated tile)
+        # per-step reward kept per sample (B,)
+        batch_size = mask.shape[0]
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
         predicted_patch = sampled_patch.squeeze(1)
-        patch_mse = torch.nn.functional.mse_loss(predicted_patch, target_patch)
-        reward = -patch_mse * self.config["reward"]["mse_weight"]
+        reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
+        diffusion_loss = None
 
-        if self.diffusion_reward:
+        if self.diffusion_reward or self.generator_trainable:
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
                 history_latent,
@@ -158,7 +161,8 @@ class Environment():
                 target=target_patch.unsqueeze(1),
                 deterministic_loss=False,
             )
-            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            if self.diffusion_reward:
+                reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
         if self.config["reward"].get("accuracy", 0.0) > 0.0 or (self.config["reward"].get("positive_accuracy_reward", 0.0) > 0.0 and t == self.seq_len - 1):
             # measure time to compute accuracy reward
             generated_patches = torch.ones(
@@ -219,7 +223,11 @@ class Environment():
                 pred_digits-1,
                 (1-mask_grid).to(torch.bool)
             )  # B,9,9
-            reward += - (1-valid.float().mean()) * self.config["reward"]["accuracy"] 
+            valid_per_sample = valid.float() # (B,)
+            # compute weight depending on given ratio
+            intermediate_reward_weight = self.config.reward.accuracy / ((1-self.given_ratio) * self.seq_len)
+            # intermediate_reward_weight = self.config.reward.accuracy
+            reward = reward + valid_per_sample * intermediate_reward_weight
         # update history
         if self.config.teacher_forcing:
             history = torch.cat([history, target_patch.unsqueeze(1)], dim=1)
@@ -242,15 +250,10 @@ class Environment():
                 self.image_size,
                 self.image_size,
             )
-            # compute reward (MSE, LPIPS, etc.) between generated image and gt
-            generated_bchw = canvas  # already B,C,H,W
-            mse = torch.nn.functional.mse_loss(generated_bchw, state['gt_image'])
-            reward += - self.config.reward.mse_weight * mse # negative MSE as reward
-            if self.config.reward.lpips_weight > 0.0:
-                lpips_score = self.lpips_fn(generated_bchw, state['gt_image']).mean()
-                reward += -lpips_score * self.config.reward.lpips_weight # negative LPIPS as reward
+            # terminal reward: only accuracy bonus when enabled
             if self.config.reward.positive_accuracy_reward:
-                reward += valid.float().mean() * self.config.reward.positive_accuracy_reward
+                valid_per_sample = valid.float()
+                reward = reward + valid_per_sample * self.config.reward.positive_accuracy_reward
 
         next_state = {
             'history': history,
@@ -265,7 +268,7 @@ class Environment():
         }
 
         self.mask = mask
-        return next_state, reward, done
+        return next_state, reward, done, diffusion_loss
     
     def rand_action(self):
         """

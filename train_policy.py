@@ -28,6 +28,7 @@ from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.env import Environment
 from src.policy import PointerPlanner
 from src.visualization import save_attention_heatmap
+from src.logging_utils import log_gradients_to_wandb
 from src.utils import decode, fill_sudoku_patches
 from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
@@ -200,6 +201,14 @@ def compute_gae(
     return advantages, returns
 
 
+def explained_variance(y_true: Tensor, y_pred: Tensor) -> Tensor:
+    """1 - var(y - y_pred) / var(y); returns 0 if var(y) == 0."""
+    var_y = torch.var(y_true)
+    if torch.isnan(var_y) or var_y < 1e-8:
+        return torch.tensor(0.0, device=y_true.device, dtype=y_true.dtype)
+    return 1.0 - torch.var(y_true - y_pred) / var_y
+
+
 def sample_permutations(batch_size: int, num_patches: int, device: torch.device) -> torch.Tensor:
     """Return a batch of random patch permutations (B, N)."""
     return torch.argsort(torch.rand(batch_size, num_patches, device=device), dim=-1)
@@ -267,7 +276,6 @@ def evaluate_policy_metrics(
     if accuracy_ckpt and eval_loader is not None:
         results["accuracy"] = {}
         for given_numbers in given_sudoku_numbers:
-            valid_list = []
             evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
                 classifier_path=str(accuracy_ckpt),
                 device=device,
@@ -292,6 +300,12 @@ def evaluate_policy_metrics(
                 labels_tensor = None
                 if labels is not None and hasattr(labels, "to"):
                     labels_tensor = labels.to(device=device, dtype=torch.long)
+                if not isinstance(given_numbers, int):
+                    given_numbers_value = int(
+                        torch.randint(given_numbers[0], given_numbers[1] + 1, (1,), device=device).item()
+                    )
+                else:
+                    given_numbers_value = given_numbers
 
                 patch_source = images
                 if online_encoding and vae is not None:
@@ -304,31 +318,36 @@ def evaluate_policy_metrics(
                 num_patches = patch_tokens.size(1)
                 perm = sample_permutations(batch_size, num_patches, device=device)
 
-                if given_numbers is not None and given_numbers > 0:
-                    prefilled, perm, num_prefill = fill_sudoku_patches(
+                prefilled: torch.Tensor | None = None
+                prefill_counts = torch.zeros(batch_size, device=device, dtype=torch.long)
+                if given_numbers is not None:
+                    prefilled, perm, prefill_counts = fill_sudoku_patches(
                         patch_tokens=patch_tokens,
                         permuation=perm,
                         device=device,
-                        given_patches=given_numbers,
+                        given_patches=given_numbers_value,
                         img_size=image_size,
                         patch_size=patch_size,
                     )
-                    history = prefilled[:, :num_prefill, :]
-                    history_idx = perm[:, :num_prefill]
-                else:
-                    num_prefill = 0
-                    history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
-                    history_idx = perm[:, :0]
 
-                if history.shape[1] > 0:
+                if not torch.all(prefill_counts == prefill_counts[0]):
+                    raise ValueError("Prefill counts must be uniform across the batch.")
+                count_int = int(prefill_counts[0].item())
+
+                if count_int > 0:
+                    if prefilled is None:
+                        raise RuntimeError("Prefilled patches missing despite nonzero givens.")
+                    history = prefilled[:, :count_int, :]
+                    history_idx = perm[:, :count_int]
                     history_latent = combo.generator.to_latent(history)
-                else:
-                    history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
-
-                mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
-                if num_prefill > 0:
+                    mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
                     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
                     mask[batch_indices, history_idx] = False
+                else:
+                    history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
+                    history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
+                    history_idx = perm[:, :0]
+                    mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
 
                 initial_state = (history, history_latent, history_idx, mask, labels_tensor)
                 generated, _, _, _ = combo.sample(
@@ -338,7 +357,8 @@ def evaluate_policy_metrics(
                 )
 
                 if latent_mode and vae is not None:
-                    recon = decode(vae, generated, output_range="unit") * 2.0 - 1.0
+                    # keep decoder output in [0, 1] for the MNIST classifier
+                    recon = decode(vae, generated, output_range="unit")
                 else:
                     recon = generated.clamp(-1.0, 1.0)
                     recon = (recon + 1.0) * 0.5
@@ -347,6 +367,8 @@ def evaluate_policy_metrics(
                 valid = evaluator.is_valid_sudoku(pred_digits).float()
                 valid_scores.append(valid)
                 processed += batch_size
+                if processed >= num_eval_images:
+                    break
 
             if valid_scores:
                 accuracy = torch.cat(valid_scores, dim=0)[: num_eval_images].mean().item()
@@ -362,41 +384,55 @@ def evaluate_policy_metrics(
     return results
 
 
-def _prepare_history_batch(
+def _stack_padded_histories(
     histories: List[Tensor],
     history_indices: List[Tensor],
-    selection: torch.Tensor,
+    *,
     dim_patch: int,
     device: torch.device,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    if selection.numel() == 0:
-        return (
-            torch.zeros(0, 0, dim_patch, device=device),
-            torch.zeros(0, 0, dtype=torch.long, device=device),
-            torch.zeros(0, 0, dtype=torch.bool, device=device),
-        )
+    if not histories:
+        empty_hist = torch.zeros(0, 0, 0, dim_patch, device=device)
+        empty_idx = torch.zeros(0, 0, 0, dtype=torch.long, device=device)
+        empty_mask = torch.zeros(0, 0, 0, dtype=torch.bool, device=device)
+        return empty_hist, empty_idx, empty_mask
 
-    selected_histories = [histories[i] for i in selection.tolist()]
-    selected_indices = [history_indices[i] for i in selection.tolist()]
-    max_len = max((hist.shape[0] for hist in selected_histories), default=0)
-    batch_size = len(selected_histories)
+    T = len(histories)
+    batch_size = histories[0].shape[0]
+    max_len = max((hist.shape[1] for hist in histories), default=0)
+    hist_dtype = histories[0].dtype
 
-    if max_len == 0:
-        history_batch = torch.zeros(batch_size, 0, dim_patch, device=device)
-        index_batch = torch.zeros(batch_size, 0, dtype=torch.long, device=device)
-        mask_batch = torch.zeros(batch_size, 0, dtype=torch.bool, device=device)
-        return history_batch, index_batch, mask_batch
+    history_tensor = torch.zeros(
+        T,
+        batch_size,
+        max_len,
+        dim_patch,
+        device=device,
+        dtype=hist_dtype,
+    )
+    history_idx_tensor = torch.full(
+        (T, batch_size, max_len),
+        -1,
+        device=device,
+        dtype=torch.long,
+    )
+    history_mask = torch.zeros(
+        T,
+        batch_size,
+        max_len,
+        device=device,
+        dtype=torch.bool,
+    )
 
-    history_batch = torch.zeros(batch_size, max_len, dim_patch, device=device)
-    index_batch = torch.full((batch_size, max_len), -1, dtype=torch.long, device=device)
-    mask_batch = torch.zeros(batch_size, max_len, dtype=torch.bool, device=device)
-    for row, (hist_row, idx_row) in enumerate(zip(selected_histories, selected_indices)):
-        length = hist_row.shape[0]
-        if length > 0:
-            history_batch[row, :length] = hist_row.to(device)
-            index_batch[row, :length] = idx_row.to(device)
-            mask_batch[row, :length] = True
-    return history_batch, index_batch, mask_batch
+    for t, (hist_t, idx_t) in enumerate(zip(histories, history_indices)):
+        length = hist_t.shape[1]
+        if length == 0:
+            continue
+        history_tensor[t, :, :length] = hist_t.to(device)
+        history_idx_tensor[t, :, :length] = idx_t.to(device=device, dtype=torch.long)
+        history_mask[t, :, :length] = True
+
+    return history_tensor, history_idx_tensor, history_mask
 
 
 
@@ -468,11 +504,7 @@ def render_policy_rollout(
             patch_source.contiguous(),
             combo.patch_size,
         )
-        permutation = torch.arange(
-            combo.num_patches,
-            device=device,
-            dtype=torch.long,
-        ).unsqueeze(0).expand(batch_size, -1).clone()
+        permutation = sample_permutations(batch_size, combo.num_patches, device=device)
         prefilled, permutation, num_prefill = fill_sudoku_patches(
             patch_tokens=patch_tokens,
             permuation=permutation,
@@ -481,6 +513,12 @@ def render_policy_rollout(
             img_size=combo.height,
             patch_size=combo.patch_size,
         )
+        if isinstance(num_prefill, torch.Tensor):
+            max_prefill = int(num_prefill.max().item())
+            min_prefill = int(num_prefill.min().item())
+            if max_prefill != min_prefill:
+                raise ValueError("Non-uniform givens per batch are not supported in prefill state.")
+            num_prefill = max_prefill
         if num_prefill <= 0:
             return None, None
 
@@ -729,9 +767,10 @@ def collect_episode(
     env: Environment,
     policy: PointerPlanner,
     device: torch.device,
+    given_ratio: float = 0.0,
 ) -> Dict[str, Any]:
     
-    state = env.reset()
+    state = env.reset(given_ratio=given_ratio)
     batch_size = state["mask"].shape[0]
     initial_condition = state.get("condition")
     has_condition = initial_condition is not None
@@ -745,10 +784,11 @@ def collect_episode(
     rewards: List[Tensor] = []
     dones: List[Tensor] = []
     conditions: List[Tensor] = []
+    diffusion_losses: List[Tensor] = []
 
     policy_cache = policy.init_kv_cache()
-
-    for t in range(env.seq_len):
+    start_t = int(given_ratio * env.seq_len)
+    for t in range(start_t, env.seq_len):
         history = state["history"].to(device)
         history_idx = state["history_idx"].to(device=device, dtype=torch.long)
         mask = (state["mask"] > 0).to(device)
@@ -760,13 +800,15 @@ def collect_episode(
         else:
             condition = None
 
-        dist, value = policy(history, history_idx, 1, mask, condition, cache=policy_cache)
+        # Collect rollouts without tracking autograd to avoid storing large policy activations.
+        with torch.no_grad():
+            dist, value = policy(history, history_idx, mask, condition, cache=policy_cache)
 
         action = dist.sample()
         log_prob = dist.log_prob(action)
 
         # measure env step runtime
-        next_state, reward, done = env.step(state, action, t)
+        next_state, reward, done, diffusion_loss = env.step(state, action, t)
 
         if isinstance(reward, Tensor):
             reward_tensor = reward.to(device, dtype=torch.float32)
@@ -790,6 +832,8 @@ def collect_episode(
         dones.append(torch.full((batch_size,), bool(done), device=device))
         if has_condition and isinstance(condition, torch.Tensor):
             conditions.append(condition.detach())
+        if diffusion_loss is not None:
+            diffusion_losses.append(diffusion_loss)
 
         state = next_state
         if done:
@@ -805,6 +849,7 @@ def collect_episode(
         "rewards": torch.stack(rewards),      # (T, B)
         "dones": torch.stack(dones),          # (T, B)
         "conditions": torch.stack(conditions) if has_condition else None,
+        "diffusion_losses": diffusion_losses if diffusion_losses else None,
     }
     return trajectory
 
@@ -841,23 +886,18 @@ def ppo_update(
         else None
     )
 
-    mask_entries: List[Tensor] = []
-    history_entries: List[Tensor] = []
-    history_idx_entries: List[Tensor] = []
-    for t in range(T):
-        hist_t = histories[t]
-        idx_t = history_indices[t]
-        mask_t = masks[t]
-        for b in range(batch_size):
-            history_entries.append(hist_t[b])
-            history_idx_entries.append(idx_t[b])
-            mask_entries.append(mask_t[b])
-
-    mask_flat = torch.stack(mask_entries, dim=0) > 0
+    mask_tensor = torch.stack(masks, dim=0).to(actions_flat.device)
+    mask_flat = (mask_tensor > 0).reshape(total_steps, mask_tensor.shape[-1])
+    history_tensor, history_idx_tensor, history_mask_tensor = _stack_padded_histories(
+        histories,
+        history_indices,
+        dim_patch=dim_patch,
+        device=actions_flat.device,
+    )
 
     mb_size = int(ppo_cfg.minibatch_size)
     clip_coef = float(ppo_cfg.clip_coef)
-    vf_clip_coef = float(getattr(ppo_cfg, "vf_clip_coef", clip_coef))
+    vf_clip_coef = getattr(ppo_cfg, "vf_clip_coef", clip_coef)
     ent_coef = float(ppo_cfg.entropy_coef)
     vf_coef = float(ppo_cfg.value_coef)
     max_grad_norm = float(ppo_cfg.max_grad_norm)
@@ -878,13 +918,12 @@ def ppo_update(
             if mb_idx.numel() == 0:
                 continue
 
-            history_batch, history_idx_batch, history_mask_batch = _prepare_history_batch(
-                history_entries,
-                history_idx_entries,
-                mb_idx,
-                dim_patch=dim_patch,
-                device=actions_flat.device,
-            )
+            t_indices = mb_idx // batch_size
+            b_indices = mb_idx % batch_size
+
+            history_batch = history_tensor[t_indices, b_indices]
+            history_idx_batch = history_idx_tensor[t_indices, b_indices]
+            history_mask_batch = history_mask_tensor[t_indices, b_indices]
             mask_batch = mask_flat[mb_idx].to(actions_flat.device)
             action_mb = actions_flat[mb_idx]
             old_log_mb = old_log_flat[mb_idx]
@@ -896,7 +935,6 @@ def ppo_update(
             dist_mb, value_mb = policy(
                 history_batch,
                 history_idx_batch,
-                1,
                 mask_batch,
                 condition_mb,
                 history_mask=history_mask_batch,
@@ -920,7 +958,7 @@ def ppo_update(
 
             optimiser.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
+            # nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
             optimiser.step()
 
             with torch.no_grad():
@@ -963,6 +1001,8 @@ def main(cfg: DictConfig) -> None:
     )
     # overwrite diffusion_batch_mul 
     generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
+    if not cfg.freeze_generator:
+        generator.train()
 
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
@@ -1041,10 +1081,7 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        vae_scale_factor = float(
-            getattr(vae, "scaling_factor", getattr(vae, "scale_factor", 1.0))
-        )
-
+        vae_scale_factor = vae.scale_factor
     # Pass the Hydra environment config directly to Environment. This keeps
     # the original config structure (with OmegaConf features) and avoids
     # constructing an ad-hoc SimpleNamespace which caused confusion.
@@ -1069,19 +1106,38 @@ def main(cfg: DictConfig) -> None:
         use_class_conditioning=use_class_conditioning,
     ).to(device)
 
+    if bool(getattr(cfg.trainer, "compile_policy", False)):
+        if hasattr(torch, "compile"):
+            policy = torch.compile(policy)
+        else:
+            print("[Warning] torch.compile is unavailable; skipping policy compilation.")
+
     optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.ppo.lr))
+    if not cfg.freeze_generator:
+        optimiser_generator = torch.optim.AdamW(
+            generator.parameters(),
+            lr=float(cfg.optim.lr),
+            weight_decay=float(cfg.optim.weight_decay),
+            betas=cfg.optim.betas,
+        )
+    else:
+        optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
     wandb_run = setup_wandb(getattr(cfg, "logging", None), resolved_cfg)
     checkpoint_cfg = getattr(cfg.trainer, "checkpoint", None)
     ckpt_manager = CheckpointManager(checkpoint_cfg)
 
     def build_payload(step: int) -> Dict[str, Any]:
-        return {
+        payload = {
             "step": step,
             "policy_state": policy.state_dict(),
             "optim_state": optimiser.state_dict(),
             "config": resolved_cfg,
         }
+        if optimiser_generator is not None:
+            payload["generator_state"] = generator.state_dict()
+            payload["optim_state_generator"] = optimiser_generator.state_dict()
+        return payload
 
     last_metrics: Dict[str, Any] = {}
     last_step = 0
@@ -1111,16 +1167,53 @@ def main(cfg: DictConfig) -> None:
         qual_fps = 4.0
         qual_dir = None
 
+    grad_logging_cfg = getattr(cfg.trainer, "gradient_logging", None)
+    default_grad_interval = max(1, int(getattr(cfg.ppo, "log_interval", 1)))
+    log_gradients_enabled = False
+    grad_log_prefix = "gradients/policy"
+    grad_log_histograms = True
+    grad_max_histograms = 4
+    grad_log_interval = default_grad_interval
+    grad_log_per_parameter = False
+    grad_log_per_layer = True
+    grad_layer_keywords: Optional[List[str]] = None
+    if grad_logging_cfg is not None:
+        log_gradients_enabled = bool(grad_logging_cfg.get("enabled", False))
+        grad_log_prefix = str(grad_logging_cfg.get("prefix", grad_log_prefix))
+        grad_log_histograms = bool(grad_logging_cfg.get("log_histograms", grad_log_histograms))
+        grad_max_histograms = int(grad_logging_cfg.get("max_histograms", grad_max_histograms))
+        grad_log_interval = max(1, int(grad_logging_cfg.get("interval", grad_log_interval)))
+        grad_log_per_parameter = bool(grad_logging_cfg.get("per_parameter", grad_log_per_parameter))
+        grad_log_per_layer = bool(grad_logging_cfg.get("per_layer", grad_log_per_layer))
+        keywords_value = grad_logging_cfg.get("layer_keywords", None)
+        if keywords_value is not None:
+            if isinstance(keywords_value, (list, tuple)):
+                grad_layer_keywords = [str(item) for item in keywords_value]
+            else:
+                grad_layer_keywords = [str(keywords_value)]
+
+    running_return_mean: Optional[float] = None
+    running_return_momentum = 0.1
+
     for update_idx in range(1, int(cfg.ppo.total_updates) + 1):
-        start_time = time.perf_counter()
-        with torch.no_grad():
-            trajectory = collect_episode(env, policy, device)
-        collection_time = time.perf_counter() - start_time
+        tic = torch.cuda.Event(enable_timing=True)
+        toc = torch.cuda.Event(enable_timing=True)
+        tic.record()
+        given_ratio = min((cfg.ppo.total_updates - update_idx) / cfg.ppo.total_updates, 0.6)
+        if cfg.freeze_generator:
+            with torch.no_grad():
+                trajectory = collect_episode(env, policy, device, given_ratio)
+        else:
+            trajectory = collect_episode(env, policy, device, given_ratio)
+        toc.record()
+        torch.cuda.synchronize()
+        collection_time = tic.elapsed_time(toc) / 1000.0  # convert
+        print(f"[Timing] Episode collection took {collection_time:.3f}s")
 
         rewards = trajectory["rewards"]
         values = trajectory["values"]
         dones = trajectory["dones"]
-
+        tic.record()
         advantages, returns = compute_gae(
             rewards=rewards,
             values=values,
@@ -1128,12 +1221,57 @@ def main(cfg: DictConfig) -> None:
             gamma=float(cfg.ppo.gamma),
             gae_lambda=float(cfg.ppo.gae_lambda),
         )
-
-        advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+        toc.record()
+        torch.cuda.synchronize()
+        gae_time = tic.elapsed_time(toc) / 1000.0
+        print(f"[Timing] GAE computation took {gae_time:.3f}s")
+        adv_mean_raw = advantages.mean()
+        adv_std_raw = advantages.std(unbiased=False)
+        advantages = (advantages - adv_mean_raw) / (adv_std_raw + 1e-8)
+        adv_mean_norm = advantages.mean()
+        adv_std_norm = advantages.std(unbiased=False)
+        value_explained_var = explained_variance(returns.detach(), values.detach())
+        per_step_reward_var = rewards.var(dim=1).mean()
+        per_step_reward_var_max = rewards.var(dim=1).max()
+        # Track EMA of episode return (sum over time) rather than mean over all steps.
+        episode_return = rewards.sum(dim=0).mean().item()
+        if running_return_mean is None:
+            running_return_mean = episode_return
+        else:
+            running_return_mean = (
+                running_return_mean * (1.0 - running_return_momentum)
+                + episode_return * running_return_momentum
+            )
         # measure ppo update time
-        start_time = time.perf_counter()
+        tic.record()
         stats = ppo_update(policy, optimiser, trajectory, advantages, returns, cfg.ppo, dim_patch)
-        update_time = time.perf_counter() - start_time
+        toc.record()
+        torch.cuda.synchronize()
+        update_time = tic.elapsed_time(toc) / 1000.0
+        print(f"[Timing] PPO update took {update_time:.3f}s")
+
+        generator_loss_value: Optional[float] = None
+        if optimiser_generator is not None:
+            diffusion_losses = trajectory.get("diffusion_losses")
+            if diffusion_losses:
+                generator_loss = torch.stack(diffusion_losses).mean()
+                optimiser_generator.zero_grad()
+                generator_loss.backward()
+                optimiser_generator.step()
+                generator_loss_value = generator_loss.detach().item()
+
+        if log_gradients_enabled and (update_idx % grad_log_interval == 0):
+            log_gradients_to_wandb(
+                policy,
+                wandb_run,
+                step=update_idx,
+                prefix=grad_log_prefix,
+                log_histograms=grad_log_histograms,
+                max_histograms=grad_max_histograms,
+                per_parameter=grad_log_per_parameter,
+                per_layer=grad_log_per_layer,
+                layer_keywords=grad_layer_keywords,
+            )
 
         episode_reward = rewards.sum(dim=0).mean().item()
         metrics = {
@@ -1145,9 +1283,19 @@ def main(cfg: DictConfig) -> None:
             "clipfrac": stats["clipfrac"],
             "collection_time": collection_time,
             "update_time": update_time,
+            "adv_mean_raw": float(adv_mean_raw.detach().item()),
+            "adv_std_raw": float(adv_std_raw.detach().item()),
+            "adv_mean_norm": float(adv_mean_norm.detach().item()),
+            "adv_std_norm": float(adv_std_norm.detach().item()),
+            "explained_variance": float(value_explained_var.detach().item()),
+            "reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
+            "reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
+            "running_return_mean": float(running_return_mean),
         }
+        if generator_loss_value is not None:
+            metrics["generator_loss"] = generator_loss_value
         eval_results: Dict[str, float] = {}
-        if eval_interval > 0 and (update_idx % eval_interval == 0 or update_idx == 1):
+        if eval_interval > 0 and (update_idx % eval_interval == 0):
             eval_results = evaluate_policy_metrics(
                 policy,
                 generator,
@@ -1178,7 +1326,17 @@ def main(cfg: DictConfig) -> None:
                 "train/clipfrac": stats["clipfrac"],
                 "timing/collection_time": collection_time,
                 "timing/update_time": update_time,
+                "diagnostics/adv_mean_raw": float(adv_mean_raw.detach().item()),
+                "diagnostics/adv_std_raw": float(adv_std_raw.detach().item()),
+                "diagnostics/adv_mean_norm": float(adv_mean_norm.detach().item()),
+                "diagnostics/adv_std_norm": float(adv_std_norm.detach().item()),
+                "diagnostics/explained_variance": float(value_explained_var.detach().item()),
+                "diagnostics/reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
+                "diagnostics/reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
+                "diagnostics/running_return_mean": float(running_return_mean),
             }
+            if generator_loss_value is not None:
+                wandb_metrics["train/generator_loss"] = generator_loss_value
             wandb_run.log(wandb_metrics, step=update_idx)
             if eval_results:
                 wandb_run.log({f"eval/{key}": value for key, value in eval_results.items()}, step=update_idx)
@@ -1186,6 +1344,7 @@ def main(cfg: DictConfig) -> None:
             ckpt_manager.save_step(update_idx, lambda step=update_idx: build_payload(step), metrics)
 
         if update_idx % log_interval == 0 or update_idx == 1:
+            gen_loss_str = f" generator_loss: {generator_loss_value:.4f}" if generator_loss_value is not None else ""
             print(
                 f"[Update {update_idx:05d}] "
                 f"reward: {episode_reward:.4f} "
@@ -1194,8 +1353,9 @@ def main(cfg: DictConfig) -> None:
                 f"entropy: {stats['entropy']:.4f} "
                 f"collection_time: {collection_time:.3f}s"
                 f" update_time: {update_time:.3f}s"
+                f"{gen_loss_str}"
             )
-        if qual_enabled and (update_idx % qual_interval == 0 or update_idx == 1):
+        if qual_enabled and (update_idx % qual_interval == 0):
                 render_conditions = trajectory.get("conditions")
                 if render_conditions is None:
                     print(f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available.")

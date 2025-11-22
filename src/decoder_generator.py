@@ -90,6 +90,10 @@ class ArbitraryOrderDecoder(nn.Module):
             raise ValueError("Cached context length exceeds provided context.")
 
         new_context = context[:, cached_len:, :]
+        new_context_mask = None
+        if context_mask is not None:
+            # keep context padding mask aligned with the uncached slice
+            new_context_mask = context_mask[..., cached_len:]
 
         for idx, layer in enumerate(self.layers):
             layer_cache = cache.layer_states[idx] if use_cache else None
@@ -98,7 +102,7 @@ class ArbitraryOrderDecoder(nn.Module):
                 new_context,
                 attn_mask=attn_mask,
                 mask=mask,
-                context_mask=context_mask,
+                context_mask=new_context_mask,
                 record_attn=return_attn,
                 cache=layer_cache,
                 need_cache=use_cache,
