@@ -4,6 +4,7 @@ defaults:
 batch_size: 256
 max_steps: 0
 log_interval: 10
+compile_policy: false
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints

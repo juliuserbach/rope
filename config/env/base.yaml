@@ -8,5 +8,5 @@ reward:
   lpips_weight: 0.0
   diffusion_reward: false
   diffusion_reward_scale: 0.0
-  accuracy: 0.0
-  positive_accuracy_reward: 0.81
+  accuracy: 1
+  positive_accuracy_reward: 0.125
