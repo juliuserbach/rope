@@ -4,6 +4,7 @@ Uses Hydra to compose hierarchical configuration files under the config/ tree.
 """
 import math
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -16,17 +17,20 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torchvision.utils import save_image
+from tqdm import tqdm
 import wandb
 from hydra.utils import instantiate, to_absolute_path
-from src import ema
 
 from x_transformers.attend import Intermediates
+from ema_pytorch import EMA
 
 from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.vae import AutoencoderKL
 from src.utils import decode, fill_sudoku_patches
 from src import fid_eval
 from src.policy import RandomPlanner
+from src.greedy_sudoku_policy import GreedySudokuPlanner
+from src.combined_generator import CombinedGenerator
 from src import mnist_sudoku_evaluation
 from src.visualization import build_attention_heatmaps, save_attention_heatmap
 
@@ -195,6 +199,49 @@ def scatter_to_canonical(permuted: torch.Tensor, permutation: torch.Tensor) -> t
     return canonical
 
 
+def select_model_for_eval(
+    training_model: torch.nn.Module, ema_wrapper: EMA | None
+) -> torch.nn.Module:
+    """
+    Return the EMA model if available and initialised, otherwise unwrap the training model.
+    """
+    base_model = unwrap_model(training_model)
+    if ema_wrapper is None:
+        return base_model
+
+    try:
+        if hasattr(ema_wrapper, "initted") and not bool(ema_wrapper.initted.item()):
+            return base_model
+    except Exception:
+        # Fall back to EMA weights if the status check fails.
+        pass
+
+    return ema_wrapper.ema_model
+
+
+def load_ema_state(ema_wrapper: EMA | None, state: Any) -> None:
+    """
+    Load EMA weights from either the new ema_pytorch format or the legacy custom wrapper.
+    """
+    if ema_wrapper is None or state is None:
+        return
+
+    try:
+        ema_wrapper.load_state_dict(state, strict=False)
+        ema_wrapper.initted.data.fill_(True)
+        return
+    except Exception:
+        pass
+
+    if isinstance(state, dict) and "model" in state:
+        ema_wrapper.ema_model.load_state_dict(state["model"], strict=False)
+        ema_wrapper.beta = float(state.get("decay", getattr(ema_wrapper, "beta", 0.0)))
+        num_updates = state.get("num_updates")
+        if num_updates is not None:
+            ema_wrapper.step.data.copy_(torch.tensor(int(num_updates), device=ema_wrapper.step.device))
+        ema_wrapper.initted.data.fill_(True)
+
+
 
 @torch.no_grad()
 def evaluate(
@@ -213,6 +260,7 @@ def evaluate(
     given_sudoku_numbers: Optional[int] = None,
 ) -> dict[str, float]:
     model.eval()
+    combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
     # print time needed for evaluation on rank 0
@@ -245,53 +293,66 @@ def evaluate(
         metrics_dict["accuracy"] = {}
         for given_numbers in given_sudoku_numbers:
             valid_list = []
+            print(f"Evaluating Sudoku accuracy with {given_numbers} given numbers...")
+            progress_bar = tqdm(total=len(loader), desc=f"Evaluating Sudoku accuracy with {given_numbers} given numbers")
             for batch in loader:
                 images, labels = batch
                 images = images.to(device=device)
                 batch_size = images.size(0)
+                labels = labels.to(device=device) if labels is not None else None
+                if not isinstance(given_numbers, int):
+                    # sample a single count from the range and use it for the whole batch
+                    given_numbers_value = int(
+                        torch.randint(given_numbers[0], given_numbers[1] + 1, (1,), device=device).item()
+                    )
+                else:
+                    given_numbers_value = given_numbers
                 if online_encoding and vae is not None:
                     with torch.no_grad():
                         images = vae.encode(images).sample() * vae.scale_factor
-                # generate samples
                 perm = sample_permutations(batch_size, model.N_patches, device)
-                generated_patches, perm, num_prefill = fill_sudoku_patches(
+                prefilled, perm, num_prefill = fill_sudoku_patches(
                     patch_tokens=model.patchify(images.contiguous(), 1),
                     permuation=perm,
                     device=device,
-                    given_patches=given_numbers,
+                    given_patches=given_numbers_value,
                     img_size=img_height,
                     patch_size=1,
                 )
-                param_dtype = next(model.parameters()).dtype
-                patch_dtype = param_dtype
-                context_factory = nullcontext
-                kv_cache = model.init_kv_cache()
 
-                with context_factory():
-                    for seq_idx in range(num_prefill, model.N_patches):
-                        history = generated_patches[:, :seq_idx, :]
-                        history_indices = perm[:, :seq_idx]
-                        query_indices = perm[:, seq_idx: seq_idx + 1]
-                        sampled_patch, _ = model.generate(
-                            history=history,
-                            history_idx=history_indices,
-                            query_idx=query_indices,
-                            condition=labels.to(device=device) if labels is not None else None,
-                            cache=kv_cache,
-                        )
-                        generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
+                if not torch.all(num_prefill == num_prefill[0]):
+                    raise ValueError("num_prefill must be uniform across the batch.")
+                count_int = int(num_prefill[0].item())
+                if count_int > 0:
+                    history = prefilled[:, :count_int, :]
+                    history_idx = perm[:, :count_int]
+                    history_latent = model.to_latent(history)
+                    mask = torch.ones(batch_size, model.N_patches, dtype=torch.bool, device=device)
+                    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+                    mask[batch_indices, history_idx] = False
+                else:
+                    history = prefilled.new_zeros(batch_size, 0, model.dim_patch)
+                    history_latent = prefilled.new_zeros(batch_size, 0, model.dim_latent)
+                    history_idx = perm[:, :0]
+                    mask = torch.ones(batch_size, model.N_patches, dtype=torch.bool, device=device)
 
-                canonical_patches = scatter_to_canonical(generated_patches, perm)
-                recon = model.unpatchify(canonical_patches, model.patch_size, img_height, img_width)
-                # decode if vae is provided
+                initial_state = (history, history_latent, history_idx, mask, labels)
+                generated, _, _, _ = combo.sample(
+                    batch_size=batch_size,
+                    greedy=False,
+                    initial_state=initial_state,
+                )
+
                 if vae is not None:
-                    recon = decode(vae, recon, output_range="unit")
-                # classify digits
+                    recon = decode(vae, generated, output_range="unit")
+                else:
+                    recon = generated.clamp(-1.0, 1.0)
+                    recon = (recon + 1.0) * 0.5
+
                 pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
-                # compute accuracy
                 valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
-                # append to list
                 valid_list.append(valid)
+                progress_bar.update(1)
             accuracy = torch.cat(valid_list, dim=0).mean().item()
             metrics_dict["accuracy"][ str(given_numbers) ] = accuracy
 
@@ -347,27 +408,27 @@ def log_eval_samples(
 
     was_training = model.training
     model.eval()
+    combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     grid_side = img_size // patch_size
 
-    perm = sample_permutations(batch_size, num_patches, device)
     param_dtype = next(model.parameters()).dtype
-    patch_dtype = param_dtype
-    generated_patches = torch.zeros(
-        batch_size, num_patches, dim_patch, device=device, dtype=patch_dtype
-    )
-    num_prefill = 0
+    generated_images: torch.Tensor | None = None
+    attention_records: dict | None = None
     given_cell_mask: torch.Tensor | None = None
     request_cell_mask = (
         sudoku_evaluator is not None
         and given_sudoku_numbers is not None
         and batch is not None
     )
+    num_prefill = torch.zeros(batch_size, device=device, dtype=torch.long)
+    prefilled: torch.Tensor | None = None
+    perm: torch.Tensor | None = None
+
     if given_sudoku_numbers is not None and batch is not None:
         images, label = batch
         batch_size = images.size(0)
         perm = sample_permutations(batch_size, num_patches, device)
         patch_source = images.to(device=device, dtype=param_dtype)
-        # fill in given numbers
         fill_result = fill_sudoku_patches(
             patch_tokens=model.patchify(patch_source.contiguous(), patch_size),
             permuation=perm,
@@ -378,55 +439,67 @@ def log_eval_samples(
             return_cell_mask=request_cell_mask,
         )
         if request_cell_mask:
-            generated_patches, perm, num_prefill, given_cell_mask = fill_result
+            prefilled, perm, num_prefill, given_cell_mask = fill_result
         else:
-            generated_patches, perm, num_prefill = fill_result
+            prefilled, perm, num_prefill = fill_result
 
     context_factory = amp_context or nullcontext
-    kv_cache = model.init_kv_cache()
-    attn_layers_for_log = []
-    attn_history_indices = []
-    attn_query_indices = []
-    # time the generation
     tic = torch.cuda.Event(enable_timing=True)
     toc = torch.cuda.Event(enable_timing=True)
     tic.record()
     with context_factory():
-        for seq_idx in range(num_prefill, num_patches):
-            history = generated_patches[:, :seq_idx, :]
-            history_indices = perm[:, :seq_idx]
-            query_indices = perm[:, seq_idx: seq_idx + 1]
-            if log_attention_heatmaps:
-                sampled_patch, _, attn_layers = model.generate(
-                    history=history,
-                    history_idx=history_indices,
-                    query_idx=query_indices,
-                    condition=labels,
-                    cache=kv_cache,
-                    return_attn=True,
-                )
-            else:
-                sampled_patch, _ = model.generate(
-                    history=history,
-                    history_idx=history_indices,
-                    query_idx=query_indices,
-                    condition=labels,
-                    cache=kv_cache,
-                )
-                attn_layers = None
-            generated_patches[:, seq_idx, :] = sampled_patch.squeeze(1)
-            if (
-                log_attention_heatmaps
-                and attn_layers is not None
-                and history_indices.size(1) > 0
-            ):
-                attn_layers_for_log.append(attn_layers)
-                attn_history_indices.append(history_indices.detach().clone())
-                attn_query_indices.append(query_indices.detach().clone())
+        if prefilled is not None and perm is not None:
+            generated_images = torch.zeros(
+                batch_size,
+                combo.num_channels,
+                img_size,
+                img_size,
+                device=device,
+                dtype=param_dtype,
+            )
+            unique_prefill = torch.unique(num_prefill)
+            for count in unique_prefill:
+                count_int = int(count.item())
+                subset = num_prefill == count
+                if not subset.any().item():
+                    continue
+                sub_batch = int(subset.sum().item())
+                sub_perm = perm[subset]
+                sub_labels = labels[subset] if labels is not None else None
 
-    canonical_patches = scatter_to_canonical(generated_patches, perm)
+                if count_int > 0:
+                    sub_prefilled = prefilled[subset]
+                    history = sub_prefilled[:, :count_int, :]
+                    history_idx = sub_perm[:, :count_int]
+                    history_latent = model.to_latent(history)
+                    mask = torch.ones(sub_batch, num_patches, dtype=torch.bool, device=device)
+                    batch_indices = torch.arange(sub_batch, device=device).unsqueeze(1)
+                    mask[batch_indices, history_idx] = False
+                else:
+                    history = torch.zeros(sub_batch, 0, dim_patch, device=device, dtype=param_dtype)
+                    history_latent = torch.zeros(sub_batch, 0, model.dim_latent, device=device, dtype=param_dtype)
+                    history_idx = sub_perm[:, :0]
+                    mask = torch.ones(sub_batch, num_patches, dtype=torch.bool, device=device)
 
-    recon = model.unpatchify(canonical_patches, patch_size, img_size, img_size)
+                initial_state = (history, history_latent, history_idx, mask, sub_labels)
+                sub_images, _, _, attn = combo.sample(
+                    batch_size=sub_batch,
+                    greedy=False,
+                    initial_state=initial_state,
+                    log_attention=log_attention_heatmaps,
+                )
+                generated_images[subset] = sub_images
+                if attention_records is None and attn is not None:
+                    attention_records = attn
+        else:
+            generated_images, _, _, attention_records = combo.sample(
+                batch_size=batch_size,
+                condition=labels,
+                greedy=False,
+                log_attention=log_attention_heatmaps,
+            )
+
+    recon = generated_images
     
     toc.record()
     torch.cuda.synchronize()
@@ -464,7 +537,7 @@ def log_eval_samples(
             originals = originals.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
         
         reconstructions = recon.cpu().clone()
-        reconstructions = reconstructions.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
+        reconstructions = reconstructions.clamp_(0.0, 1.0)
 
     violation_visuals_cpu: torch.Tensor | None = None
     if (
@@ -472,10 +545,10 @@ def log_eval_samples(
         and given_sudoku_numbers is not None
         and given_cell_mask is not None
     ):
-        recon_for_eval = reconstructions.to(device=device) * 2.0 - 1.0
+        recon_for_eval = reconstructions.to(device=device) 
         originals_for_eval = originals.to(
             device=device, dtype=recon_for_eval.dtype
-        ) * 2.0 - 1.0
+        ) 
 
         mask = given_cell_mask.to(device=device)
         pred_digits = sudoku_evaluator.classify_digits(recon_for_eval.to(device=device))
@@ -511,31 +584,27 @@ def log_eval_samples(
     print(f"[Eval] Saved {num_to_save} sample pairs to {save_dir_step}")
 
     heatmaps_saved = 0
-    if (
-        log_attention_heatmaps
-        and attn_layers_for_log is not None
-        and attn_history_indices is not None
-    ):
-        heatmaps = build_attention_heatmaps(
-            attn_layers_for_log[0],
-            attn_history_indices[0],
-            grid_side=grid_side,
-            n_cond_tokens=n_cond_tokens,
-        )
-        if heatmaps:
-            heatmap_dir = save_dir_step / "attention"
+    if log_attention_heatmaps and attention_records is not None:
+        heatmap_dir = save_dir_step / "attention"
+        for source, record in attention_records.items():
+            heatmaps = record.get("heatmaps", None)
+            if not heatmaps:
+                continue
+            query_indices = record.get("query_indices", None)
+            title_prefix = record.get("title_prefix", f"{source.title()} attention")
             heatmap_dir.mkdir(parents=True, exist_ok=True)
             available = min(num_to_save, len(heatmaps))
             for idx in range(available):
                 heatmap = heatmaps[idx]
-                title_parts = ["Query attention"]
-                if attn_query_indices is not None and idx < attn_query_indices[0].size(0):
-                    query_idx_val = int(attn_query_indices[0][idx].item())
+                query_idx_val = None
+                if query_indices is not None and idx < len(query_indices):
+                    query_idx_val = int(query_indices[idx].item())
                     row = query_idx_val // grid_side
                     col = query_idx_val % grid_side
-                    title_parts.append(f"patch {query_idx_val} ({row}, {col})")
-                title = " | ".join(title_parts)
-                heatmap_path = heatmap_dir / f"sample_{idx:02d}_attention.png"
+                    title = f"{title_prefix} | patch {query_idx_val} ({row}, {col})"
+                else:
+                    title = title_prefix
+                heatmap_path = heatmap_dir / f"sample_{idx:02d}_{source}_attention.png"
                 save_attention_heatmap(
                     heatmap,
                     heatmap_path,
@@ -690,8 +759,13 @@ def main(cfg: DictConfig) -> None:
         n_buffer_tokens=cfg.model.n_buffer_tokens,
     ).to(device)
 
-    # create ema model
-    ema_model = ema.EMA(model, decay=getattr(cfg.trainer, "ema_decay", 0.9999), device=device)
+    ema_model = EMA(
+        model,
+        beta=getattr(cfg.trainer, "ema_decay", 0.9999),
+        update_after_step=100,
+        update_every=10,
+        include_online_model=False,
+    )
 
     # print the number of parameters
     total_params = sum(p.numel() for p in model.parameters())
@@ -717,9 +791,7 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        vae_scale_factor = float(
-            getattr(vae, "scaling_factor", getattr(vae, "scale_factor", 1.0))
-        )
+        vae_scale_factor = vae.scale_factor
     if latent_mode and vae is None:
         raise ValueError("Latent mode enabled but no VAE configured.")
     # check how many parameters the models has and how many are trainable
@@ -865,8 +937,8 @@ def main(cfg: DictConfig) -> None:
             # scheduler.T_0 = cfg.trainer.max_steps
             
             ema_state = checkpoint_payload.get("ema")
-            if ema_state is not None and ema_model is not None:
-                ema_model.load_state_dict(ema_state)
+            if ema_model is not None:
+                load_ema_state(ema_model, ema_state)
 
             start_step = int(checkpoint_payload.get("step", 0))
             if is_main_process:
@@ -950,8 +1022,18 @@ def main(cfg: DictConfig) -> None:
         )
 
     last_step = start_step
-    for global_step in range(start_step + 1, cfg.trainer.max_steps + 1):
+    step_iter = range(start_step + 1, cfg.trainer.max_steps + 1)
+    progress = tqdm(
+        step_iter,
+        desc="Train",
+        initial=start_step,
+        total=cfg.trainer.max_steps,
+        disable=not is_main_process,
+        dynamic_ncols=True,
+    )
+    for global_step in progress:
         last_step = global_step
+        step_start = time.perf_counter()
         try:
             batch = next(train_iter)
         except StopIteration:
@@ -982,7 +1064,6 @@ def main(cfg: DictConfig) -> None:
 
             perm = sample_permutations(images.size(0), num_patches, device)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
-
             loss = module_ref.train_step(
                 history=ordered_tokens,
                 history_idx=perm,
@@ -995,8 +1076,9 @@ def main(cfg: DictConfig) -> None:
         loss = loss.float()
         loss.backward()
         optimizer.step()
-        ema_model.update(unwrap_model(model))
+        ema_model.update()
         step_scheduler_on_step(scheduler, scheduler_interval)
+        
 
         reduced_loss = reduce_tensor(loss.detach(), world_size) if distributed else loss.detach()
         scalar_loss = reduced_loss.item()
@@ -1011,6 +1093,8 @@ def main(cfg: DictConfig) -> None:
             if wandb_run is not None:
                 wandb_run.log(train_metrics, step=global_step)
 
+        
+
         should_eval = global_step % eval_interval == 0
         should_log_images = (
             num_eval_images > 0 and global_step % log_img_interval == 0
@@ -1020,11 +1104,9 @@ def main(cfg: DictConfig) -> None:
         if should_eval:
             logged_images_this_step = True
             local_val_loss: Optional[float] = None
-            # switch to ema model for evaluation
-            ema_model.store(unwrap_model(model))
-            ema_model.copy_to(unwrap_model(model))
+            ema_eval_model = select_model_for_eval(model, ema_model)
             metrics = evaluate(
-                unwrap_model(model),
+                ema_eval_model,
                 val_loader,
                 device,
                 num_images=cfg.trainer.get("num_fid_eval_images", 50000),
@@ -1072,7 +1154,7 @@ def main(cfg: DictConfig) -> None:
                         batch = None
                     log_eval_samples(
                         global_step=global_step,
-                        model=unwrap_model(model),
+                        model=ema_eval_model,
                         vae=vae,
                         device=device,
                         num_patches=num_patches,
@@ -1086,20 +1168,13 @@ def main(cfg: DictConfig) -> None:
                         num_classes=model.n_classes,
                         amp_context=amp_context,
                         wandb_run=wandb_run,
-                    latent_mode=latent_mode,
-                    online_encoding=online_encoding,
-                    vae_scale_factor=vae_scale_factor,
-                    given_sudoku_numbers=65,
-                    log_attention_heatmaps=log_attention_heatmaps,
-                    sudoku_evaluator=sudoku_evaluator,
-                )
-
-                # restore original (non-EMA) parameters so training continues
-                try:
-                    ema_model.restore(unwrap_model(model))
-                except Exception:
-                    # Best-effort: if restore fails, warn but continue
-                    print("Warning: failed to restore model parameters after EMA evaluation")
+                        latent_mode=latent_mode,
+                        online_encoding=online_encoding,
+                        vae_scale_factor=vae_scale_factor,
+                        given_sudoku_numbers=65,
+                        log_attention_heatmaps=log_attention_heatmaps,
+                        sudoku_evaluator=sudoku_evaluator,
+                    )
 
             if distributed:
                 loss_tensor = torch.full((1,), float("nan"), device=device, dtype=torch.float32)
@@ -1133,8 +1208,7 @@ def main(cfg: DictConfig) -> None:
                 dist.barrier()
 
         if should_log_images and not logged_images_this_step:
-            ema_model.store(unwrap_model(model))
-            ema_model.copy_to(unwrap_model(model))
+            ema_eval_model = select_model_for_eval(model, ema_model)
             if is_main_process:
                 try:
                     batch = next(iter(val_loader))
@@ -1148,7 +1222,7 @@ def main(cfg: DictConfig) -> None:
                     batch = None
                 log_eval_samples(
                     global_step=global_step,
-                    model=unwrap_model(model),
+                    model=ema_eval_model,
                     vae=vae,
                     device=device,
                     num_patches=num_patches,
@@ -1169,13 +1243,10 @@ def main(cfg: DictConfig) -> None:
                     log_attention_heatmaps=log_attention_heatmaps,
                     sudoku_evaluator=sudoku_evaluator,
                 )
-            try:
-                ema_model.restore(unwrap_model(model))
-            except Exception:
-                if is_main_process:
-                    print("Warning: failed to restore model parameters after EMA evaluation")
         maybe_save_checkpoint(global_step)
 
+        if is_main_process:
+            progress.set_postfix(loss=f"{scalar_loss:.4f}")
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
         maybe_save_checkpoint(last_step, is_final=True)
 

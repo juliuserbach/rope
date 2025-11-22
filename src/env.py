@@ -5,7 +5,7 @@ from src.vae import AutoencoderKL
 import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
-
+from src.utils import decode
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
@@ -37,7 +37,7 @@ class Environment():
         self.diffusion_reward = config["reward"].get("diffusion_reward", False)
         self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
     
-    def reset(self):
+    def reset(self, given_ratio: float = 0.0):
         try:
             sample = next(self.data_iter)
         except StopIteration:
@@ -64,11 +64,26 @@ class Environment():
             self.generator.patch_size,
         )  # B, N_patches, dim_patch
 
-        # mask to indicate which patches have been generated already (0 = generated, 1 = not generated)
-        mask = torch.ones(batch_size, self.seq_len, device=device)
-        history = torch.empty(batch_size, 0, self.generator.dim_patch, device=device)
-        history_latent = torch.empty(batch_size, 0, self.generator.dim_latent, device=device)
-        history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
+        if given_ratio > 0.0:
+            # randomly select patches which are given (not to be generated)
+            num_given = int(self.seq_len * given_ratio)
+            permutations = torch.argsort(torch.rand(batch_size, self.seq_len, device=device), dim=-1)
+            history_idx = permutations[:, :num_given]  # B, num_given
+            history = torch.gather(
+                gt_patches,
+                1,
+                history_idx.unsqueeze(-1).expand(-1, -1, gt_patches.shape[-1]),
+            )  # B, num_given, dim_patch
+            # encode given patches to latent space
+            history_latent = self.generator.to_latent(history)
+            mask = torch.ones(batch_size, self.seq_len, device=device)
+            batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+            mask[batch_indices, history_idx] = 0  # mark given patches as generated
+        else:
+            history = torch.empty(batch_size, 0, self.generator.dim_patch, device=device)
+            history_latent = torch.empty(batch_size, 0, self.generator.dim_latent, device=device)
+            history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
+            mask = torch.ones(batch_size, self.seq_len, device=device)
 
         # init kv-cache 
         kv_cache = self.generator.init_kv_cache()
@@ -141,11 +156,70 @@ class Environment():
                 query_idx,
                 condition=condition,
                 target=target_patch.unsqueeze(1),
-                deterministic_loss=True,
+                deterministic_loss=False,
             )
-            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"] * t
-        
-        
+            reward -= diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+        if self.config["reward"].get("accuracy", 0.0) > 0.0 or (self.config["reward"].get("positive_accuracy_reward", 0.0) > 0.0 and t == self.seq_len - 1):
+            # measure time to compute accuracy reward
+            generated_patches = torch.ones(
+                history.shape[0],
+                self.seq_len,
+                self.generator.dim_patch,
+                device=mask.device,
+                dtype=history.dtype,
+            ) * 0.5
+            # fill in generated patches in generation order
+            num_history = history.shape[1]
+            if num_history > 0:
+                generated_patches[:, :num_history, :] = history
+            generated_patches[:, num_history, :] = predicted_patch
+            # build permutation covering all patch positions
+            all_indices = torch.arange(self.seq_len, device=mask.device).unsqueeze(0).expand(history.shape[0], -1)
+            permutation = all_indices.clone()
+            if num_history > 0:
+                permutation[:, :num_history] = history_idx
+            permutation[:, num_history] = flat_query_idx
+            remaining_mask = torch.ones_like(permutation, dtype=torch.bool)
+            if num_history > 0:
+                remaining_mask.scatter_(1, history_idx, False)
+            remaining_mask.scatter_(1, flat_query_idx.unsqueeze(1), False)
+            remaining_count = self.seq_len - (num_history + 1)
+            if remaining_count > 0:
+                remaining_indices = all_indices[remaining_mask].view(history.shape[0], remaining_count)
+                permutation[:, num_history + 1:] = remaining_indices
+            # decode all patches to images
+            generated_images = self.generator.scatter_to_canonical(
+                generated_patches,
+                permutation,
+            )
+            generated_images = self.generator.unpatchify(
+                generated_images,
+                self.generator.patch_size,
+                self.image_size,
+                self.image_size,
+            )
+            # decode if vae is used
+            if self.vae is not None:
+                with torch.no_grad():
+                    generated_images = decode(self.vae, generated_images, output_range="unit")
+            # predict numbers on generated images
+            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation, get_classifier
+            if not hasattr(self, "sudoku_evaluator"):
+                classifier_path = "pretrained_models/classifiers/mnist_classifier.pth"
+                self.sudoku_evaluator = MNISTSudokuEvaluation(
+                    classifier_path,
+                    device=self.device,
+                )
+            pred_digits = self.sudoku_evaluator.classify_digits(
+                generated_images
+            )  # B,9,9
+            # mask to 9x9
+            mask_grid = mask.view(mask.shape[0], 9, 9) # B,9,9
+            valid, _, dist = self.sudoku_evaluator._sudoku_distance_and_mask(
+                pred_digits-1,
+                (1-mask_grid).to(torch.bool)
+            )  # B,9,9
+            reward += - (1-valid.float().mean()) * self.config["reward"]["accuracy"] 
         # update history
         if self.config.teacher_forcing:
             history = torch.cat([history, target_patch.unsqueeze(1)], dim=1)
@@ -175,6 +249,8 @@ class Environment():
             if self.config.reward.lpips_weight > 0.0:
                 lpips_score = self.lpips_fn(generated_bchw, state['gt_image']).mean()
                 reward += -lpips_score * self.config.reward.lpips_weight # negative LPIPS as reward
+            if self.config.reward.positive_accuracy_reward:
+                reward += valid.float().mean() * self.config.reward.positive_accuracy_reward
 
         next_state = {
             'history': history,

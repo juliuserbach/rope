@@ -6,8 +6,8 @@ img_chs: 32
 dim_latent: 768
 n_classes: 0
 use_class_conditioning: false
-decoder_depth: 6
-decoder_num_heads: 8
+decoder_depth: 12
+decoder_num_heads: 12
 mlp_ratio: 4.0
 dropout: 0.0
 flash_attention: true
@@ -18,3 +18,4 @@ diffusion_depth: 3
 diffusion_batch_mul: 4
 grad_checkpointing: false
 positional_embedding: sinusoidal
+n_buffer_tokens: 0

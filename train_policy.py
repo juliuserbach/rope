@@ -265,89 +265,92 @@ def evaluate_policy_metrics(
             results["inception_score_std"] = fid_metrics.get("inception_score_std", float("nan"))
 
     if accuracy_ckpt and eval_loader is not None:
-        evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
-            classifier_path=str(accuracy_ckpt),
-            device=device,
-        )
-        combo = CombinedGenerator(planner=policy, generator=generator)
-        was_policy_train = policy.training
-        was_generator_train = generator.training
-        policy.eval()
-        generator.eval()
-
-        processed = 0
-        valid_scores: list[torch.Tensor] = []
-        max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
-        for batch_idx, batch in enumerate(eval_loader):
-            if batch_idx >= max_batches or processed >= num_eval_images:
-                break
-            images, labels = batch
-            images = images.to(device=device, dtype=combo.dtype)
-            batch_size = images.size(0)
-            if batch_size == 0:
-                continue
-            labels_tensor = None
-            if labels is not None and hasattr(labels, "to"):
-                labels_tensor = labels.to(device=device, dtype=torch.long)
-
-            patch_source = images
-            if online_encoding and vae is not None:
-                vae_device = next(vae.parameters()).device
-                vae_dtype = next(vae.parameters()).dtype
-                encoded = vae.encode(images.to(device=vae_device, dtype=vae_dtype)).sample()
-                patch_source = (encoded * vae_scale_factor).to(device=combo.device, dtype=combo.dtype)
-
-            patch_tokens = combo.generator.patchify(patch_source.contiguous(), patch_size)
-            num_patches = patch_tokens.size(1)
-            perm = sample_permutations(batch_size, num_patches, device=device)
-
-            if given_sudoku_numbers is not None and given_sudoku_numbers > 0:
-                prefilled, perm, num_prefill = fill_sudoku_patches(
-                    patch_tokens=patch_tokens,
-                    permuation=perm,
-                    device=device,
-                    given_patches=given_sudoku_numbers,
-                    img_size=image_size,
-                    patch_size=patch_size,
-                )
-                history = prefilled[:, :num_prefill, :]
-                history_idx = perm[:, :num_prefill]
-            else:
-                num_prefill = 0
-                history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
-                history_idx = perm[:, :0]
-
-            if history.shape[1] > 0:
-                history_latent = combo.generator.to_latent(history)
-            else:
-                history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
-
-            mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
-            if num_prefill > 0:
-                batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-                mask[batch_indices, history_idx] = False
-
-            initial_state = (history, history_latent, history_idx, mask, labels_tensor)
-            generated, _, _, _ = combo.sample(
-                batch_size=batch_size,
-                greedy=greedy_sampling,
-                initial_state=initial_state,
+        results["accuracy"] = {}
+        for given_numbers in given_sudoku_numbers:
+            valid_list = []
+            evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+                classifier_path=str(accuracy_ckpt),
+                device=device,
             )
+            combo = CombinedGenerator(planner=policy, generator=generator)
+            was_policy_train = policy.training
+            was_generator_train = generator.training
+            policy.eval()
+            generator.eval()
 
-            if latent_mode and vae is not None:
-                recon = decode(vae, generated) * 2.0 - 1.0
-            else:
-                recon = generated.clamp(-1.0, 1.0)
-                recon = (recon + 1.0) * 0.5
+            processed = 0
+            valid_scores: list[torch.Tensor] = []
+            max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
+            for batch_idx, batch in enumerate(eval_loader):
+                if batch_idx >= max_batches or processed >= num_eval_images:
+                    break
+                images, labels = batch
+                images = images.to(device=device, dtype=combo.dtype)
+                batch_size = images.size(0)
+                if batch_size == 0:
+                    continue
+                labels_tensor = None
+                if labels is not None and hasattr(labels, "to"):
+                    labels_tensor = labels.to(device=device, dtype=torch.long)
 
-            pred_digits = evaluator.classify_digits(recon)
-            valid = evaluator.is_valid_sudoku(pred_digits).float()
-            valid_scores.append(valid)
-            processed += batch_size
+                patch_source = images
+                if online_encoding and vae is not None:
+                    vae_device = next(vae.parameters()).device
+                    vae_dtype = next(vae.parameters()).dtype
+                    encoded = vae.encode(images.to(device=vae_device, dtype=vae_dtype)).sample()
+                    patch_source = (encoded * vae_scale_factor).to(device=combo.device, dtype=combo.dtype)
 
-        if valid_scores:
-            accuracy = torch.cat(valid_scores, dim=0)[: num_eval_images].mean().item()
-            results["accuracy"] = accuracy
+                patch_tokens = combo.generator.patchify(patch_source.contiguous(), patch_size)
+                num_patches = patch_tokens.size(1)
+                perm = sample_permutations(batch_size, num_patches, device=device)
+
+                if given_numbers is not None and given_numbers > 0:
+                    prefilled, perm, num_prefill = fill_sudoku_patches(
+                        patch_tokens=patch_tokens,
+                        permuation=perm,
+                        device=device,
+                        given_patches=given_numbers,
+                        img_size=image_size,
+                        patch_size=patch_size,
+                    )
+                    history = prefilled[:, :num_prefill, :]
+                    history_idx = perm[:, :num_prefill]
+                else:
+                    num_prefill = 0
+                    history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
+                    history_idx = perm[:, :0]
+
+                if history.shape[1] > 0:
+                    history_latent = combo.generator.to_latent(history)
+                else:
+                    history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
+
+                mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
+                if num_prefill > 0:
+                    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+                    mask[batch_indices, history_idx] = False
+
+                initial_state = (history, history_latent, history_idx, mask, labels_tensor)
+                generated, _, _, _ = combo.sample(
+                    batch_size=batch_size,
+                    greedy=greedy_sampling,
+                    initial_state=initial_state,
+                )
+
+                if latent_mode and vae is not None:
+                    recon = decode(vae, generated, output_range="unit") * 2.0 - 1.0
+                else:
+                    recon = generated.clamp(-1.0, 1.0)
+                    recon = (recon + 1.0) * 0.5
+
+                pred_digits = evaluator.classify_digits(recon)
+                valid = evaluator.is_valid_sudoku(pred_digits).float()
+                valid_scores.append(valid)
+                processed += batch_size
+
+            if valid_scores:
+                accuracy = torch.cat(valid_scores, dim=0)[: num_eval_images].mean().item()
+                results["accuracy"][str(given_numbers)] = accuracy
 
         if was_policy_train:
             policy.train()
@@ -428,7 +431,7 @@ def render_policy_rollout(
     def _convert_for_display(image_tensor: Tensor) -> Tensor:
         if latent:
             assert vae is not None
-            return decode(vae, image_tensor)
+            return decode(vae, image_tensor, output_range="unit").clamp(0.0, 1.0)
         return image_tensor.clamp(0.0, 1.0)
 
     def _prepare_prefill_state() -> Tuple[
@@ -437,7 +440,6 @@ def render_policy_rollout(
     ]:
         if (
             given_sudoku_numbers is None
-            or given_sudoku_numbers <= 0
             or givens_batch is None
         ):
             return None, None
@@ -457,8 +459,8 @@ def render_policy_rollout(
             vae_device = next(vae.parameters()).device
             vae_dtype = next(vae.parameters()).dtype
             with torch.no_grad():
-                encoded = vae.encode(images_src.to(device=vae_device, dtype=vae_dtype)).sample()
-            patch_source = (encoded * vae_scale_factor).to(device=device, dtype=combo.dtype)
+                encoded = vae.encode(images_src.to(device=vae_device, dtype=vae_dtype)).sample() * vae_scale_factor
+            patch_source = encoded.to(device=device, dtype=combo.dtype)
         else:
             patch_source = images_src.to(device=device, dtype=combo.dtype)
 
@@ -983,10 +985,8 @@ def main(cfg: DictConfig) -> None:
         batch_size=int(cfg.trainer.batch_size),
         num_workers=int(cfg.dataloader.num_workers),
     )
-    given_sudoku_numbers_cfg = getattr(cfg.data, "given_numbers", None)
-    given_sudoku_numbers = int(given_sudoku_numbers_cfg) if given_sudoku_numbers_cfg is not None else None
-    if given_sudoku_numbers is not None and given_sudoku_numbers <= 0:
-        given_sudoku_numbers = None
+    given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
+    given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers)
     qual_data_iter: Optional[Iterator[Any]] = None
     eval_metrics_cfg = getattr(cfg.trainer, "eval_metrics", None)
     eval_metrics: Dict[str, Any] = {}
@@ -1212,7 +1212,7 @@ def main(cfg: DictConfig) -> None:
                         vae=vae,
                         vae_scale_factor=vae_scale_factor,
                         online_encoding=online_encoding,
-                        given_sudoku_numbers=given_sudoku_numbers,
+                        given_sudoku_numbers=35,
                         givens_batch=givens_batch,
                     )
                     if frame_stack is not None and qual_dir is not None:

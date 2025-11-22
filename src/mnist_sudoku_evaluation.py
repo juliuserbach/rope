@@ -85,16 +85,16 @@ class MNISTSudokuEvaluation:
         self,
         pred: Integer[Tensor, "batch grid_size grid_size"]
     ) -> torch.BoolTensor:
-        valid, _ = self._sudoku_distance_and_mask(pred - 1)
+        valid, _, _ = self._sudoku_distance_and_mask(pred - 1)
         return valid
 
     @torch.no_grad()
     def is_valid_sudoku_with_mask(
         self,
         pred: Integer[Tensor, "batch grid_size grid_size"],
-    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid_size grid_size"]]:
-        valid, invalid_mask = self._sudoku_distance_and_mask(pred - 1)
-        return valid, invalid_mask
+    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid_size grid_size"], torch.Tensor]:
+        valid, invalid_mask, dist = self._sudoku_distance_and_mask(pred - 1)
+        return valid, invalid_mask, dist
 
     def visualize_predictions(
         self,
@@ -123,10 +123,6 @@ class MNISTSudokuEvaluation:
             raise ValueError("Predictions and givens must share the same shape.")
 
         base = samples.float()
-        if base.min() < -1.0 or base.max() > 1.0:
-            base = base.clamp(0.0, 1.0)
-        else:
-            base = (base + 1.0) * 0.5
 
         if base.size(1) == 1:
             base = base.repeat(1, 3, 1, 1)
@@ -139,7 +135,7 @@ class MNISTSudokuEvaluation:
 
         invalid_mask: Bool[Tensor, "batch grid grid"] | None = None
         if include_invalid_conflicts:
-            _, invalid_mask = self.is_valid_sudoku_with_mask(predictions)
+            _, invalid_mask, _ = self.is_valid_sudoku_with_mask(predictions)
 
         highlight_mask = wrong_given_mask
         if invalid_mask is not None:
@@ -156,13 +152,15 @@ class MNISTSudokuEvaluation:
     def _sudoku_distance_and_mask(
         self,
         pred_zero_indexed: Integer[Tensor, "batch grid grid"],
-    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid grid"]]:
+        pred_mask: Bool[Tensor, "batch grid grid"] | None = None,
+    ) -> tuple[torch.BoolTensor, Bool[Tensor, "batch grid grid"], torch.Tensor]:
         batch_size, grid_size, _ = pred_zero_indexed.shape
         device = pred_zero_indexed.device
         sub_grid = round(grid_size ** 0.5)
         digits = pred_zero_indexed.clamp(min=0, max=grid_size - 1).long()
+        mask = torch.ones_like(digits, dtype=torch.bool) if pred_mask is None else pred_mask.to(torch.bool)
 
-        ones = torch.ones_like(digits, dtype=torch.long)
+        ones = mask.to(torch.long)
         row_counts = torch.zeros(
             (batch_size, grid_size, grid_size),
             device=device,
@@ -173,18 +171,21 @@ class MNISTSudokuEvaluation:
         row_invalid = row_counts.gather(dim=2, index=digits) > 1
 
         digits_t = digits.transpose(1, 2)
+        mask_t = mask.transpose(1, 2)
         col_counts = torch.zeros_like(row_counts)
-        col_counts.scatter_add_(dim=2, index=digits_t, src=ones.transpose(1, 2))
+        col_counts.scatter_add_(dim=2, index=digits_t, src=mask_t.to(torch.long))
         col_dup = (col_counts - 1).clamp_min(0)
         col_invalid = col_counts.gather(dim=2, index=digits_t).transpose(1, 2) > 1
 
         grids = digits.view(batch_size, sub_grid, sub_grid, sub_grid, sub_grid)
         grids = grids.permute(0, 1, 3, 2, 4).reshape(batch_size, grid_size, sub_grid * sub_grid)
+        grid_mask = mask.view(batch_size, sub_grid, sub_grid, sub_grid, sub_grid)
+        grid_mask = grid_mask.permute(0, 1, 3, 2, 4).reshape(batch_size, grid_size, sub_grid * sub_grid)
         grid_counts = torch.zeros_like(row_counts)
         grid_counts.scatter_add_(
             dim=2,
             index=grids,
-            src=torch.ones_like(grids, dtype=torch.long),
+            src=grid_mask.to(torch.long),
         )
         grid_dup = (grid_counts - 1).clamp_min(0)
         grid_invalid = grid_counts.gather(
@@ -194,9 +195,9 @@ class MNISTSudokuEvaluation:
         ).permute(0, 1, 3, 2, 4).reshape(batch_size, grid_size, grid_size) > 1
 
         dist = row_dup.sum(dim=(1, 2)) + col_dup.sum(dim=(1, 2)) + grid_dup.sum(dim=(1, 2))
-        invalid_mask = row_invalid | col_invalid | grid_invalid
+        invalid_mask = mask & (row_invalid | col_invalid | grid_invalid)
         valid = dist == 0
-        return valid, invalid_mask
+        return valid, invalid_mask, dist
 
     @staticmethod
     def _draw_red_borders(

@@ -3,7 +3,7 @@ batch_size: 128
 max_steps: 1000000
 grad_accum_steps: 1
 num_workers: 4
-precision: bf16
+precision: float32
 online_encoding: false
 log_interval: 50
 eval_interval: 10000
@@ -13,7 +13,7 @@ num_fid_eval_images: 20000
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
-  interval: 1000
+  interval: 5000
   keep_last: 5
   save_on_exit: true
   load_path: null
@@ -23,3 +23,6 @@ ema_decay: 0.99
 eval_metrics:
   fid: true
   inception_score: true
+gradient_logging:
+  per_layer: true
+  enabled: true

@@ -69,99 +69,70 @@ def fill_sudoku_patches(
     patch_tokens: torch.Tensor,
     permuation: torch.Tensor,
     device: torch.device,
-    given_patches,
+    given_patches: torch.Tensor | int,
     img_size: int,
     patch_size: int,
     *,
     return_cell_mask: bool = False,
 ):
-    target_device = permuation.device
-    if device != target_device:
-        device = target_device
-
-    tokens_batch, num_patches, dim_patch = patch_tokens.size()
-    perm_batch = permuation.size(0)
-
-    if perm_batch > tokens_batch:
-        raise ValueError(
-            f"Permutation batch size ({perm_batch}) cannot exceed patch token batch size ({tokens_batch})."
-        )
-    if perm_batch < tokens_batch:
-        # Align patch tokens with the number of permutations we will process.
-        patch_tokens = patch_tokens[:perm_batch]
-        tokens_batch = perm_batch
-
+    # Align devices and shapes
+    device = permuation.device
     if patch_tokens.device != device:
         patch_tokens = patch_tokens.to(device)
 
-    batch_size = tokens_batch
-    if permuation.size(1) != num_patches:
-        raise ValueError(
-            f"Permutation length ({permuation.size(1)}) does not match number of patches ({num_patches})."
+    batch_size, num_patches, dim_patch = patch_tokens.size()
+    if permuation.size(0) != batch_size or permuation.size(1) != num_patches:
+        raise ValueError("Permutation must match patch_tokens shape.")
+
+    grid_side = img_size // patch_size
+    if grid_side * grid_side != num_patches:
+        raise ValueError("Number of patches must form a square grid.")
+    if grid_side != 9:
+        raise ValueError("Expected exactly one patch per Sudoku cell (grid size 9x9).")
+
+    # given_patches directly equals given_cells (one patch per cell)
+    if isinstance(given_patches, int):
+        given_cells = torch.full(
+            (batch_size,),
+            max(0, min(given_patches, num_patches)),
+            device=device,
+            dtype=torch.long,
         )
+    else:
+        given_tensor = torch.as_tensor(given_patches, device=device)
+        if given_tensor.ndim == 0:
+            given_tensor = given_tensor.expand(batch_size)
+        elif given_tensor.shape[0] != batch_size:
+            raise ValueError(
+                f"given_patches batch dimension ({given_tensor.shape[0]}) must match batch size ({batch_size})."
+            )
+        given_cells = torch.clamp(given_tensor.to(dtype=torch.long), 0, num_patches)
+
+    num_prefill = given_cells
+    max_prefill = int(num_prefill.max().item())
+
     generated_patches = torch.zeros(
         batch_size, num_patches, dim_patch, device=device, dtype=patch_tokens.dtype
     )
+    given_cell_mask = (
+        torch.zeros(batch_size, num_patches, dtype=torch.bool, device=device)
+        if return_cell_mask
+        else None
+    )
 
-    grid_side = img_size // patch_size
-    expected_patches = grid_side * grid_side
-    if num_patches != expected_patches:
-        raise ValueError(
-            f"Number of patches ({num_patches}) does not form a square grid of side {grid_side}."
+    if max_prefill > 0:
+        # take the first k entries of each permutation as givens
+        prefill_indices = permuation[:, :max_prefill]  # (B, K)
+        gathered = torch.gather(
+            patch_tokens,
+            dim=1,
+            index=prefill_indices.unsqueeze(-1).expand(-1, -1, dim_patch),
         )
-    sudoku_side = 9
-    if grid_side % sudoku_side != 0:
-        raise ValueError("Patch grid resolution must be divisible by the Sudoku grid.")
-    patches_per_cell_side = grid_side // sudoku_side
-    patches_per_cell = patches_per_cell_side * patches_per_cell_side
-    given_cells = max(0, min(int(given_patches), sudoku_side * sudoku_side))
-    num_prefill = min(given_cells * patches_per_cell, num_patches)
+        valid_mask = torch.arange(max_prefill, device=device).unsqueeze(0) < num_prefill.unsqueeze(1)
+        generated_patches[:, :max_prefill] = gathered * valid_mask.unsqueeze(-1)
+        if given_cell_mask is not None:
+            given_cell_mask.scatter_(1, prefill_indices, valid_mask)
 
-    given_cell_mask = None
     if return_cell_mask:
-        given_cell_mask = torch.zeros(
-            batch_size, sudoku_side * sudoku_side, dtype=torch.bool, device=device
-        )
-
-    if num_prefill > 0:
-        cell_patch_indices = torch.empty(
-            sudoku_side * sudoku_side,
-            patches_per_cell,
-            dtype=torch.long,
-            device=device,
-        )
-        idx = 0
-        for row in range(sudoku_side):
-            row_start = row * patches_per_cell_side
-            for col in range(sudoku_side):
-                col_start = col * patches_per_cell_side
-                patch_rows = torch.arange(
-                    row_start, row_start + patches_per_cell_side, device=device
-                ).unsqueeze(1)
-                patch_cols = torch.arange(
-                    col_start, col_start + patches_per_cell_side, device=device
-                ).unsqueeze(0)
-                cell_patch_indices[idx] = (patch_rows * grid_side + patch_cols).reshape(-1)
-                idx += 1
-
-        for b in range(batch_size):
-            base_perm = permuation[b].clone()
-            chosen_cells = torch.randperm(cell_patch_indices.size(0), device=device)[:given_cells]
-            if return_cell_mask and chosen_cells.numel() > 0:
-                given_cell_mask[b, chosen_cells] = True
-            prefill_indices = cell_patch_indices[chosen_cells].reshape(-1)
-            shuffle_order = torch.randperm(prefill_indices.numel(), device=device)
-            prefill_indices = prefill_indices[shuffle_order]
-            keep_mask = torch.ones(num_patches, dtype=torch.bool, device=device)
-            keep_mask[prefill_indices] = False
-            remaining = base_perm[keep_mask[base_perm]]
-            permuation[b, :num_prefill] = prefill_indices
-            permuation[b, num_prefill:] = remaining
-
-        batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
-        prefill_idx = permuation[:, :num_prefill]
-        generated_patches[:, :num_prefill, :] = patch_tokens[batch_idx, prefill_idx, :]
-    if return_cell_mask:
-        mask = given_cell_mask.view(batch_size, sudoku_side, sudoku_side) if given_cell_mask is not None else None
-        return generated_patches, permuation, num_prefill, mask
+        return generated_patches, permuation, num_prefill, given_cell_mask.view(batch_size, 9, 9)
     return generated_patches, permuation, num_prefill

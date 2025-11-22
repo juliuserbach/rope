@@ -48,8 +48,8 @@ class FlowMatchLoss(nn.Module):
             target = target.repeat(self.num_sampling_steps, 1).view(-1, target.shape[1])
             z = z.repeat(self.num_sampling_steps, 1).view(-1, z.shape[1])
         else:
-            t = logit_sample(target.shape[0], mean=0.0, std=1.0, device=target.device)
-            # t = torch.rand(target.shape[0], 1, device=target.device)
+            # t = logit_sample(target.shape[0], mean=0.0, std=1.0, device=target.device).unsqueeze(-1)
+            t = torch.rand(target.shape[0], 1, device=target.device)
         loss = self.flow_step(target, t, z)
         if loss_weight is not None:
             loss = (loss * loss_weight).sum() / loss_weight.sum().clamp_min(1.0)

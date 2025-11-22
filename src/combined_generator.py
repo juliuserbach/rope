@@ -26,11 +26,11 @@ from src.visualization import build_attention_heatmaps
 class CombinedGenerator(torch.nn.Module):
     """Wraps a planner and generator to provide high-level sampling helpers."""
 
-    def __init__(self, planner: PointerPlanner, generator: ArbitraryOrderGenerator):
+    def __init__(self, planner: PointerPlanner, generator: ArbitraryOrderGenerator, vae: Optional[torch.nn.Module] = None):
         super().__init__()
         self.planner = planner
         self.generator = generator
-
+        self.vae = vae
         self.num_patches = int(generator.N_patches)
         self.dim_patch = int(generator.dim_patch)
         self.dim_latent = int(generator.dim_latent)
