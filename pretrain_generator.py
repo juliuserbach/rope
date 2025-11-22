@@ -260,7 +260,8 @@ def evaluate(
     given_sudoku_numbers: Optional[int] = None,
 ) -> dict[str, float]:
     model.eval()
-    combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
+    # combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
+    combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
     # print time needed for evaluation on rank 0
