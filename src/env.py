@@ -36,6 +36,7 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.diffusion_reward = config["reward"].get("diffusion_reward", False)
         self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
+        self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
     
     def reset(self, given_ratio: float = 0.0):
@@ -89,7 +90,8 @@ class Environment():
 
         # init kv-cache 
         kv_cache = self.generator.init_kv_cache()
-
+        valid = torch.ones(batch_size, device=device)
+        done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
 
         self.mask = mask
         state = {
@@ -102,6 +104,8 @@ class Environment():
             'history_latent': history_latent,
             'history_idx': history_idx,
             'kv_cache': kv_cache,
+            'valid': valid,
+            'done_mask': done_mask,
         }
         return state
 
@@ -121,30 +125,42 @@ class Environment():
         history_idx = state['history_idx']
         condition = state['condition']
         kv_cache = state.get('kv_cache', None)
+        prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
+        done_mask = state.get('done_mask')
+        if done_mask is None:
+            done_mask = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.bool)
+        active_mask = ~done_mask
 
         if action.dim() == 1:
             query_idx = action.unsqueeze(1)
         else:
             query_idx = action
         query_idx = query_idx.long()
+        safe_query_idx = torch.where(
+            active_mask.unsqueeze(1),
+            query_idx,
+            torch.zeros_like(query_idx),
+        )
 
         # predict the next patch conditioning
         sampled_patch, sampled_patch_latent = self.generator.generate(
             history_latent,
             history_idx,
-            query_idx=query_idx,
+            query_idx=safe_query_idx,
             condition=condition,
             cache=kv_cache,
         )
-        # update mask: set the generated patch to 0
-        batch_indices = torch.arange(mask.shape[0], device=mask.device)
-        flat_query_idx = query_idx.squeeze(-1)
+        # update mask: set the generated patch to 0 (only for active samples)
+        batch_size = mask.shape[0]
+        batch_indices = torch.arange(batch_size, device=mask.device)
+        flat_query_idx = safe_query_idx.squeeze(-1)
         if flat_query_idx.ndim == 0:
             flat_query_idx = flat_query_idx.unsqueeze(0)
-        mask[batch_indices, flat_query_idx] = 0
+        active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+        if active_indices.numel() > 0:
+            mask[active_indices, flat_query_idx[active_indices]] = 0
 
         # per-step reward kept per sample (B,)
-        batch_size = mask.shape[0]
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
         predicted_patch = sampled_patch.squeeze(1)
@@ -156,15 +172,29 @@ class Environment():
             diffusion_loss = self.generator.train_step(
                 history_latent,
                 history_idx,
-                query_idx,
+                safe_query_idx,
                 condition=condition,
                 target=target_patch.unsqueeze(1),
                 deterministic_loss=False,
             )
             if self.diffusion_reward:
                 reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
-        if self.config["reward"].get("accuracy", 0.0) > 0.0 or (self.config["reward"].get("positive_accuracy_reward", 0.0) > 0.0 and t == self.seq_len - 1):
-            # measure time to compute accuracy reward
+
+        # Evaluate Sudoku validity when requested (needed for early termination and accuracy rewards)
+        accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
+        should_eval_sudoku = (
+            self.terminate_on_invalid
+            or accuracy_reward_weight > 0.0
+            or (
+                (self.config["reward"].get("positive_accuracy_reward", 0.0) > 0.0
+                 or self.config["reward"].get("negative_accuracy_penalty", 0.0) != 0.0)
+                and t == self.seq_len - 1
+            )
+        )
+        valid_bool = prev_valid
+        valid_per_sample = valid_bool.float()
+
+        if should_eval_sudoku:
             generated_patches = torch.ones(
                 history.shape[0],
                 self.seq_len,
@@ -189,7 +219,16 @@ class Environment():
             remaining_mask.scatter_(1, flat_query_idx.unsqueeze(1), False)
             remaining_count = self.seq_len - (num_history + 1)
             if remaining_count > 0:
-                remaining_indices = all_indices[remaining_mask].view(history.shape[0], remaining_count)
+                # gather remaining indices per sample; duplicates in history_idx can otherwise break view()
+                remaining_indices_per_batch = []
+                for b in range(history.shape[0]):
+                    avail = all_indices[b][remaining_mask[b]]
+                    if avail.numel() < remaining_count:
+                        # pad by repeating last available index (should rarely happen)
+                        pad = avail[-1:].expand(remaining_count - avail.numel())
+                        avail = torch.cat([avail, pad], dim=0)
+                    remaining_indices_per_batch.append(avail[:remaining_count])
+                remaining_indices = torch.stack(remaining_indices_per_batch, dim=0)
                 permutation[:, num_history + 1:] = remaining_indices
             # decode all patches to images
             generated_images = self.generator.scatter_to_canonical(
@@ -223,23 +262,47 @@ class Environment():
                 pred_digits-1,
                 (1-mask_grid).to(torch.bool)
             )  # B,9,9
-            valid_per_sample = valid.float() # (B,)
+            valid_bool = torch.logical_and(prev_valid, valid)
+            valid_per_sample = valid_bool.float() # (B,)
             # compute weight depending on given ratio
-            intermediate_reward_weight = self.config.reward.accuracy / ((1-self.given_ratio) * self.seq_len)
-            # intermediate_reward_weight = self.config.reward.accuracy
-            reward = reward + valid_per_sample * intermediate_reward_weight
+            if accuracy_reward_weight > 0.0:
+                intermediate_reward_weight = accuracy_reward_weight / ((1-self.given_ratio) * self.seq_len)
+                reward = reward + valid_per_sample * intermediate_reward_weight
+
+        # Early termination when Sudoku becomes invalid
+        if self.terminate_on_invalid:
+            done_by_invalid = torch.logical_not(valid_bool)
+            if self.config.reward.get("negative_accuracy_penalty", 0.0):
+                reward = reward + done_by_invalid.float() * self.config.reward.negative_accuracy_penalty
+        else:
+            done_by_invalid = torch.zeros_like(done_mask)
+
         # update history
         if self.config.teacher_forcing:
-            history = torch.cat([history, target_patch.unsqueeze(1)], dim=1)
+            new_patch = target_patch.unsqueeze(1)
             # encode target patch to latent space
-            target_latent_patch = self.generator.to_latent(target_patch.unsqueeze(1))
-            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
-        else: 
-            history = torch.cat([history, sampled_patch], dim=1)
-            history_latent = torch.cat([history_latent, sampled_patch_latent], dim=1)
-        history_idx = torch.cat([history_idx, query_idx], dim=1)
+            target_latent_patch = self.generator.to_latent(new_patch)
+        else:
+            new_patch = sampled_patch
+            target_latent_patch = sampled_patch_latent
+        # avoid updating samples that were already done before this step
+        active_patch_mask = active_mask.view(batch_size, 1, 1)
+        new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
+        target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
+        history = torch.cat([history, new_patch], dim=1)
+        history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+        history_idx = torch.cat([history_idx, safe_query_idx], dim=1)
 
-        done = (t == self.seq_len - 1)
+        # once invalid, remain invalid
+        valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)
+        done_mask = torch.logical_or(done_mask, done_by_invalid)
+        done_by_horizon = torch.full_like(done_mask, t == self.seq_len - 1)
+        done_mask = torch.logical_or(done_mask, done_by_horizon)
+
+        # zero out rewards for samples that were already finished before this step
+        reward = torch.where(active_mask, reward, torch.zeros_like(reward))
+
+        done = bool(done_mask.all() or t == self.seq_len - 1)
         if done:
             # scatter history back to spatial order and unpatchify. The generator
             # now returns images in canonical B,C,H,W order.
@@ -252,8 +315,10 @@ class Environment():
             )
             # terminal reward: only accuracy bonus when enabled
             if self.config.reward.positive_accuracy_reward:
-                valid_per_sample = valid.float()
                 reward = reward + valid_per_sample * self.config.reward.positive_accuracy_reward
+            if self.config.reward.get("negative_accuracy_penalty", 0.0):
+                remaining_invalid = torch.logical_and(torch.logical_not(valid_bool), torch.logical_not(done_by_invalid))
+                reward = reward + remaining_invalid.float() * self.config.reward.negative_accuracy_penalty
 
         next_state = {
             'history': history,
@@ -265,6 +330,8 @@ class Environment():
             'gt_patches': state['gt_patches'],
             'condition': condition,
             'kv_cache': kv_cache,
+            'valid': valid_bool,
+            'done_mask': done_mask,
         }
 
         self.mask = mask

@@ -14,3 +14,5 @@ checkpoint:
   best_metric: reward
   best_mode: max
   save_final: true
+  load_path: null
+  load_strict: true

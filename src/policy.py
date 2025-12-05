@@ -121,7 +121,7 @@ class PointerPlanner(nn.Module):
             raise ValueError(
                 f"Unsupported positional embedding '{positional_embedding}'. "
                 f"Choose from {sorted(self.SUPPORTED_POSITIONAL_EMBEDDINGS)}."
-            )
+        )
         self.positional_embedding = pos_embed_type
         if self.positional_embedding == "learned":
             self.position_embeddings = nn.Embedding(N_patches, pointer_d)
@@ -285,4 +285,162 @@ class RandomPlanner(nn.Module):
             torch.full_like(candidate_mask, float("-inf"), dtype=torch.float32),
         ))
         value = torch.zeros(B, device=device, dtype=torch.float32)
+        return dist, value
+
+
+class LegacyPointerPolicy(nn.Module):
+    """Pointer policy that assumes a single learned query (original behavior)."""
+
+    def __init__(self, d=256, N_patches=None):
+        super().__init__()
+        self.logit_head = nn.Linear(d, N_patches)   # per-candidate score
+        self.value_head = nn.Linear(d, 1)   # state-value
+
+    def forward(self, cand_feats, mask):
+        """
+        cand_feats: (B, 1, d) features for the single candidate query
+        mask:       (B, N_patches) bool, True = unobserved / valid candidate
+        """
+        mask_bool = mask.to(torch.bool)
+        if not torch.all(mask_bool.any(dim=1)):
+            raise RuntimeError("LegacyPointerPolicy received a state with no available actions.")
+
+        logits = self.logit_head(cand_feats).squeeze(-1)  # (B, 1, N_patches)
+        logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
+        if logits.shape[1] != 1:
+            raise RuntimeError("LegacyPointerPolicy expects a single query.")
+        logits = logits.squeeze(1)  # (B, N_patches)
+        dist = Categorical(logits=logits)
+        value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
+        return dist, value
+
+
+class LegacyPointerPlanner(nn.Module):
+    """
+    Planner matching the original single-query behavior (no per-candidate queries).
+    """
+    SUPPORTED_POSITIONAL_EMBEDDINGS = PointerPlanner.SUPPORTED_POSITIONAL_EMBEDDINGS
+
+    def __init__(
+        self,
+        N_patches,
+        dim_patch,
+        n_classes=10,
+        pointer_d=256,
+        pointer_depth=6,
+        pointer_n_heads=8,
+        pointer_ff_mult=4.0,
+        pointer_dropout=0.1,
+        pointer_flash=True,
+        positional_embedding="learned",
+        use_class_conditioning: bool = True,
+    ):
+        super().__init__()
+        self.to_latent = nn.Linear(dim_patch, pointer_d)
+        self.encoder = ArbitraryOrderDecoder(
+            dim_latent=pointer_d,
+            depth=pointer_depth,
+            heads=pointer_n_heads,
+            ff_mult=pointer_ff_mult,
+            dropout=pointer_dropout,
+            flash=pointer_flash,
+        )
+        self.pointer_policy = LegacyPointerPolicy(d=pointer_d, N_patches=N_patches)
+
+        self.mask_token = nn.Parameter(
+            torch.randn(1, 1, pointer_d) * (pointer_d ** -0.5)
+        )
+        self.use_class_conditioning = bool(use_class_conditioning)
+        if self.use_class_conditioning:
+            self.class_token = nn.Embedding(n_classes, pointer_d)
+        else:
+            self.register_parameter("class_token", None)
+
+        pos_embed_type = positional_embedding.lower()
+        if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
+            raise ValueError(
+                f"Unsupported positional embedding '{positional_embedding}'. "
+                f"Choose from {sorted(self.SUPPORTED_POSITIONAL_EMBEDDINGS)}."
+            )
+        self.positional_embedding = pos_embed_type
+        if self.positional_embedding == "learned":
+            self.position_embeddings = nn.Embedding(N_patches, pointer_d)
+            self.register_buffer("sinusoidal_positions", None, persistent=False)
+        else:
+            sinusoidal = PointerPlanner._build_sinusoidal_embeddings(N_patches, pointer_d)
+            self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
+            self.position_embeddings = None
+
+    def init_kv_cache(self) -> DecoderKVCache:
+        return self.encoder.init_cache()
+
+    def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "learned":
+            return self.position_embeddings(indices)
+        assert self.sinusoidal_positions is not None
+        return self.sinusoidal_positions[indices]
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
+        **_: Any,
+    ):
+        device = history.device
+        B = history.shape[0]
+        pointer_d = self.mask_token.size(-1)
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        if history.shape[1] == 0:
+            history_context = history.new_zeros(B, 0, pointer_d)
+            context_mask = history_mask
+        else:
+            history_proj = self.to_latent(history)
+            safe_idx = history_idx.clamp(min=0)
+            history_pos = self._positional_lookup(safe_idx)
+            history_context = history_proj + history_pos
+            history_context = torch.where(
+                history_mask.unsqueeze(-1),
+                history_context,
+                torch.zeros_like(history_context),
+            )
+            context_mask = history_mask
+
+        if condition is not None and self.use_class_conditioning:
+            class_emb = self.class_token(condition).unsqueeze(1)
+            history_context = torch.cat([class_emb, history_context], dim=1)
+            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
+            context_mask = torch.cat([class_mask, context_mask], dim=1)
+
+        candidate_mask = candidate_mask.to(torch.bool)
+        if not torch.all(candidate_mask.any(dim=1)):
+            raise RuntimeError("LegacyPointerPlanner received a state with no available actions.")
+
+        # single learned query (original behavior)
+        queries = self.mask_token.repeat(B, 1, 1)
+        encoded, attn_layers = self.encoder(
+            x=queries,
+            context=history_context,
+            context_mask=context_mask,
+            cache=cache,
+            return_attn=return_attn,
+        )
+
+        dist, value = self.pointer_policy(encoded, candidate_mask)
+
+        if return_attn:
+            snapshot = PointerAttentionSnapshot(
+                attn_layers=attn_layers or [],
+                history_indices=history_idx.detach().clone(),
+            )
+            return dist, value, snapshot
         return dist, value

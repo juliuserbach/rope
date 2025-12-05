@@ -40,8 +40,8 @@ ppo:
   ppo_epochs: 4
   minibatch_size: 512
   lr: 1e-4
-  clip_coef: 0.5
-  vf_clip_coef: null
+  clip_coef: 0.2
+  # vf_clip_coef: 0.2
   gamma: 1.
   gae_lambda: 0.95
   entropy_coef: 0.01
@@ -73,3 +73,6 @@ device: ${run.device}
 latent: ${env.latent}
 use_lpips: ${env.use_lpips}
 pointer_d: ${policy.pointer_d}
+
+env:
+  terminate_on_invalid: true
