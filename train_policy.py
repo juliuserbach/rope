@@ -10,12 +10,14 @@ from __future__ import annotations
 import time
 import os
 import math
+import random
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 
 import hydra
 from hydra.utils import get_class, instantiate, to_absolute_path
 from omegaconf import DictConfig, OmegaConf
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
@@ -39,6 +41,8 @@ WandbRun = Any
 
 
 def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -991,12 +995,20 @@ def grpo_update(
     adv_flat = advantages.reshape(-1).detach()
 
     log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
-    logprob = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
-    entropy_flat = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
+    logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
+    entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
 
-    ratio = torch.exp(logprob - old_log_flat)
+    active_mask_flat = active_mask.reshape(-1)
+    if not active_mask_flat.any():
+        return stats
+    logprob = logprob_all[active_mask_flat]
+    old_log = old_log_flat[active_mask_flat]
+    adv = adv_flat[active_mask_flat]
+    entropy_flat = entropy_all[active_mask_flat]
+
+    ratio = torch.exp(logprob - old_log)
     clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-    policy_loss = -torch.min(ratio * adv_flat, clipped_ratio * adv_flat).mean()
+    policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
     entropy = entropy_flat.mean()
 
     loss = policy_loss - ent_coef * entropy
@@ -1007,7 +1019,7 @@ def grpo_update(
     optimiser.step()
 
     with torch.no_grad():
-        approx_kl = (old_log_flat - logprob).mean().clamp_min(0.0)
+        approx_kl = (old_log - logprob).mean().clamp_min(0.0)
         clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
 
     stats["policy_loss"] = policy_loss.item()
@@ -1305,7 +1317,7 @@ def main(cfg: DictConfig) -> None:
         else:
             tic = time.time()
         # sample given ratios according to a schedule from 0.8 to 0.25
-        given_ratio = 0.75 - float(update_idx) / float(total_updates) * (0.8-0.25)
+        given_ratio = 0.6 #0.75 - float(update_idx) / float(total_updates) * (0.75-0.25)
         if cfg.freeze_generator:
             with torch.no_grad():
                 trajectory = collect_episode(env, policy, device, given_ratio, group_size=grpo_group_size)
@@ -1380,8 +1392,21 @@ def main(cfg: DictConfig) -> None:
             valid_prefix_fraction_mean = float(
                 (first_invalid_step.float() / float(env.seq_len)).mean().item()
             )
-        per_step_reward_var = rewards.var(dim=1).mean()
-        per_step_reward_var_max = rewards.var(dim=1).max()
+        # Reward variance diagnostics.
+        # - within-group: var across samples inside each GRPO group (per step)
+        # - between-groups: var across group means (per step)
+        grouped_rewards = rewards.view(rewards.shape[0], -1, grpo_group_size)  # (T, G, group_size)
+        per_step_within_group_reward_var = grouped_rewards.var(dim=2, unbiased=False)  # (T, G)
+        per_step_reward_var = per_step_within_group_reward_var.mean()
+
+        per_step_group_reward_mean = grouped_rewards.mean(dim=2)  # (T, G)
+        per_step_between_group_reward_var = per_step_group_reward_mean.var(dim=1, unbiased=False)  # (T,)
+        within_var_mean = per_step_within_group_reward_var.mean(dim=1)  # (T,)
+        per_step_between_group_reward_var_corrected = (
+            per_step_between_group_reward_var - (within_var_mean / float(grpo_group_size))
+        )
+        per_step_between_group_reward_var_corrected = per_step_between_group_reward_var_corrected.clamp_min(0.0)
+        per_step_between_group_reward_var_mean = per_step_between_group_reward_var_corrected.mean()
         # Track EMA of episode return (sum over time) rather than mean over all steps.
         episode_return = rewards.sum(dim=0).mean().item()
         if running_return_mean is None:
@@ -1444,8 +1469,10 @@ def main(cfg: DictConfig) -> None:
             "adv_std": float(adv_std.detach().item()),
             "success_rate": success_rate,
             "groups_with_signal": groups_with_signal,
+            # Back-compat alias: these used to be batch-wide; now they are within-group.
             "reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
-            "reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
+            "reward_var_per_step_within_mean": float(per_step_reward_var.detach().item()),
+            "reward_var_per_step_between_mean": float(per_step_between_group_reward_var_mean.detach().item()),
             "running_return_mean": float(running_return_mean),
         }
         if valid_prefix_len_mean is not None:
@@ -1456,6 +1483,12 @@ def main(cfg: DictConfig) -> None:
             metrics["generator_loss"] = generator_loss_value
         eval_results: Dict[str, float] = {}
         if eval_interval > 0 and (update_idx % eval_interval == 0) and is_rank0(rank):
+            min_eval_givens = given_ratio * env.seq_len
+            eval_givens = [
+                n
+                for n in given_sudoku_numbers
+                if (n[1] if isinstance(n, (list, tuple)) else n) > min_eval_givens
+            ]
             eval_results = evaluate_policy_metrics(
                 policy.module if hasattr(policy, "module") else policy,
                 generator.module if hasattr(generator, "module") else generator,
@@ -1468,7 +1501,7 @@ def main(cfg: DictConfig) -> None:
                 vae_scale_factor=vae_scale_factor,
                 sample_mode=eval_sample_mode,
                 real_dataset_path=real_dataset_path,
-                given_sudoku_numbers=list(given_sudoku_numbers),
+                given_sudoku_numbers=eval_givens,
                 online_encoding=online_encoding,
                 latent_mode=latent_mode,
                 num_classes=n_classes,
@@ -1490,7 +1523,10 @@ def main(cfg: DictConfig) -> None:
                 "diagnostics/success_rate": success_rate,
                 "diagnostics/groups_with_signal": groups_with_signal,
                 "diagnostics/reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
-                "diagnostics/reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
+                "diagnostics/reward_var_per_step_within_mean": float(per_step_reward_var.detach().item()),
+                "diagnostics/reward_var_per_step_between_mean": float(
+                    per_step_between_group_reward_var_mean.detach().item()
+                ),
                 "diagnostics/running_return_mean": float(running_return_mean),
             }
             if valid_prefix_len_mean is not None:
