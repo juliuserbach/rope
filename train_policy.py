@@ -66,11 +66,15 @@ def load_pretrained_generator(
 ) -> Tuple[ArbitraryOrderGenerator, Dict[str, Any]]:
     payload = torch.load(checkpoint_path, map_location=device)
     if not isinstance(payload, dict) or "model" not in payload:
-        raise ValueError("Checkpoint must contain a 'model' state_dict and configuration.")
+        raise ValueError(
+            "Checkpoint must contain a 'model' state_dict and configuration."
+        )
 
     config = payload.get("config")
     if config is None or "model" not in config:
-        raise ValueError("Checkpoint config is missing the 'model' section required for reconstruction.")
+        raise ValueError(
+            "Checkpoint config is missing the 'model' section required for reconstruction."
+        )
 
     model_cfg = config["model"]
     img_size = int(model_cfg["img_size"])
@@ -102,7 +106,7 @@ def load_pretrained_generator(
         diffusion_depth=int(model_cfg.get("diffusion_depth", 4)),
         diffusion_width=int(model_cfg.get("diffusion_width", 128)),
         use_class_conditioning=use_class_conditioning,
-    ).to(device)    
+    ).to(device)
 
     generator.load_state_dict(payload["model"])
 
@@ -132,7 +136,11 @@ def build_dataloader(
     if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
         dataset = instantiate(split_cfg.dataset)
         loader_cfg = getattr(split_cfg, "loader", None)
-        loader_kwargs = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
+        loader_kwargs = (
+            OmegaConf.to_container(loader_cfg, resolve=True)
+            if loader_cfg is not None
+            else {}
+        )
         if not isinstance(loader_kwargs, dict):
             raise TypeError(f"cfg.data.{split}.loader must resolve to a mapping.")
 
@@ -181,7 +189,9 @@ def build_dataloader(
     root_attr = "root" if hasattr(data_cfg, "root") else "data_root"
     root_value = getattr(data_cfg, root_attr, None)
     if root_value is None:
-        raise ValueError("Legacy data configs must expose either 'root' or 'data_root'.")
+        raise ValueError(
+            "Legacy data configs must expose either 'root' or 'data_root'."
+        )
     root_path = to_absolute_path(str(root_value))
     dataset_kwargs = {
         "train": True,
@@ -241,7 +251,9 @@ def compute_group_advantages(
     return advantages
 
 
-def sample_permutations(batch_size: int, num_patches: int, device: torch.device) -> torch.Tensor:
+def sample_permutations(
+    batch_size: int, num_patches: int, device: torch.device
+) -> torch.Tensor:
     """Return a batch of random patch permutations (B, N)."""
     return torch.argsort(torch.rand(batch_size, num_patches, device=device), dim=-1)
 
@@ -287,7 +299,9 @@ def build_prefill_state(
         if len(given_numbers) != 2:
             raise ValueError("given_numbers range must have exactly two bounds.")
         low, high = int(given_numbers[0]), int(given_numbers[1])
-        given_value = int(torch.randint(low, high + 1, (1,), device=combo.device).item())
+        given_value = int(
+            torch.randint(low, high + 1, (1,), device=combo.device).item()
+        )
     else:
         given_value = int(given_numbers)
 
@@ -325,7 +339,9 @@ def build_prefill_state(
         valid_mask = history_idx >= 0
         if valid_mask.any():
             batch_idx, step_idx = valid_mask.nonzero(as_tuple=True)
-            canvas[batch_idx, history_idx[batch_idx, step_idx]] = history[batch_idx, step_idx]
+            canvas[batch_idx, history_idx[batch_idx, step_idx]] = history[
+                batch_idx, step_idx
+            ]
     return prefill_state, canvas
 
 
@@ -377,14 +393,20 @@ def evaluate_policy_metrics(
             batch_size=sample_batch_size,
             num_classes=num_classes if num_classes and num_classes > 0 else None,
             tmp_dir="fid_eval_tmp",
-            sample_mode=sample_mode if sample_mode in {"sample", "greedy"} else "sample",
+            sample_mode=(
+                sample_mode if sample_mode in {"sample", "greedy"} else "sample"
+            ),
             real_dataset_path=real_dataset,
         )
         if want_fid:
             results["fid"] = fid_metrics.get("frechet_inception_distance", float("nan"))
         if want_is:
-            results["inception_score_mean"] = fid_metrics.get("inception_score_mean", float("nan"))
-            results["inception_score_std"] = fid_metrics.get("inception_score_std", float("nan"))
+            results["inception_score_mean"] = fid_metrics.get(
+                "inception_score_mean", float("nan")
+            )
+            results["inception_score_std"] = fid_metrics.get(
+                "inception_score_std", float("nan")
+            )
 
     if accuracy_ckpt and eval_loader is not None and given_sudoku_numbers:
         results["accuracy"] = {}
@@ -444,7 +466,9 @@ def evaluate_policy_metrics(
                     break
 
             if valid_scores:
-                accuracy = torch.cat(valid_scores, dim=0)[: num_eval_images].mean().item()
+                accuracy = (
+                    torch.cat(valid_scores, dim=0)[:num_eval_images].mean().item()
+                )
                 results["accuracy"][str(given_numbers)] = accuracy
 
         if was_policy_train:
@@ -452,7 +476,9 @@ def evaluate_policy_metrics(
         if was_generator_train:
             generator.train()
     elif accuracy_ckpt and eval_loader is None:
-        print("[Eval] Accuracy metric requested but no evaluation dataloader is available; skipping.")
+        print(
+            "[Eval] Accuracy metric requested but no evaluation dataloader is available; skipping."
+        )
 
     return results
 
@@ -597,13 +623,16 @@ def render_policy_rollout(
         if prefill_canvas is not None:
             generated_patches = prefill_canvas.clone()
         else:
-            generated_patches = torch.ones(
-                batch_size,
-                combo.num_patches,
-                combo.dim_patch,
-                device=device,
-                dtype=combo.dtype,
-            ) * 0.5
+            generated_patches = (
+                torch.ones(
+                    batch_size,
+                    combo.num_patches,
+                    combo.dim_patch,
+                    device=device,
+                    dtype=combo.dtype,
+                )
+                * 0.5
+            )
         frames: List[Tensor] = []
         batch_indices = torch.arange(batch_size, device=device)
         for indices, patches, _ in steps:
@@ -657,7 +686,9 @@ def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
     return normalized
 
 
-def setup_wandb(logging_cfg: Optional[DictConfig], resolved_cfg: Dict[str, Any]) -> Optional[WandbRun]:
+def setup_wandb(
+    logging_cfg: Optional[DictConfig], resolved_cfg: Dict[str, Any]
+) -> Optional[WandbRun]:
     if logging_cfg is None:
         return None
 
@@ -803,7 +834,7 @@ def collect_episode(
     given_ratio: float = 0.0,
     group_size: int = 1,
 ) -> Dict[str, Any]:
-    
+
     # Reset environment
     state = env.reset(given_ratio=given_ratio, group_size=group_size)
 
@@ -820,18 +851,19 @@ def collect_episode(
     dones: List[Tensor] = []
     valids: List[Tensor] = []
 
-
     start_t = int(given_ratio * env.seq_len)
 
     for t in range(start_t, env.seq_len):
-        history = state["history"]          # (B, t, dim_patch)
+        history = state["history"]  # (B, t, dim_patch)
         history_idx = state["history_idx"]  # (B, t)
-        mask = state["mask"]                # (B, N)
+        mask = state["mask"]  # (B, N)
         condition = state.get("condition")  # (B,) or None
         history_mask = state.get("history_mask")
         done_mask = state.get("done_mask")
         if done_mask is None:
-            done_mask = torch.zeros(history.shape[0], device=history.device, dtype=torch.bool)
+            done_mask = torch.zeros(
+                history.shape[0], device=history.device, dtype=torch.bool
+            )
         active_mask = ~done_mask
 
         # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
@@ -873,11 +905,11 @@ def collect_episode(
         "history_masks": history_masks,
         "masks": masks,
         "active": torch.stack(active_masks),  # (T, B) active before each action
-        "actions": torch.stack(actions),      # (T, B)
+        "actions": torch.stack(actions),  # (T, B)
         "log_probs": torch.stack(log_probs),  # (T, B)
-        "rewards": torch.stack(rewards),      # (T, B)
-        "dones": torch.stack(dones),          # (T, B) per-sample termination mask
-        "valids": torch.stack(valids),        # (T, B) validity after each action
+        "rewards": torch.stack(rewards),  # (T, B)
+        "dones": torch.stack(dones),  # (T, B) per-sample termination mask
+        "valids": torch.stack(valids),  # (T, B) validity after each action
     }
     if conditions:
         trajectory["conditions"] = torch.stack(conditions)
@@ -900,7 +932,6 @@ def collect_episode(
     return trajectory
 
 
-
 def grpo_update(
     policy: PointerPlanner,
     optimiser: torch.optim.Optimizer,
@@ -909,7 +940,7 @@ def grpo_update(
     grpo_cfg: DictConfig,
     dim_patch: int,
 ) -> Dict[str, float]:
-    actions: Tensor = trajectory["actions"]         # (T, B)
+    actions: Tensor = trajectory["actions"]  # (T, B)
     old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
     masks: List[Tensor] = trajectory["masks"]
 
@@ -920,7 +951,9 @@ def grpo_update(
     history_full = trajectory.get("history_full")
     history_idx_full = trajectory.get("history_idx_full")
     if history_full is None or history_idx_full is None:
-        raise ValueError("Trajectory is missing final history for sequence GRPO update.")
+        raise ValueError(
+            "Trajectory is missing final history for sequence GRPO update."
+        )
     history_full = history_full.to(device=device)
     history_idx_full = history_idx_full.to(device=device)
     history_mask_full = trajectory.get("history_mask_full")
@@ -958,12 +991,13 @@ def grpo_update(
     if total_active == 0:
         return stats
 
-    if not hasattr(policy, "sequence_logits"):
+    base_policy = policy.module if hasattr(policy, "module") else policy
+    if not hasattr(base_policy, "sequence_logits"):
         raise TypeError(
             "Sequence GRPO update requires a causal policy with sequence_logits()."
         )
 
-    logits = policy.sequence_logits(
+    logits = base_policy.sequence_logits(
         history_full,
         history_idx_full,
         condition,
@@ -1044,7 +1078,7 @@ def main(cfg: DictConfig) -> None:
         device=device,
         freeze=bool(cfg.freeze_generator),
     )
-    # overwrite diffusion_batch_mul 
+    # overwrite diffusion_batch_mul
     generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
     if not cfg.freeze_generator:
         generator.train()
@@ -1113,6 +1147,7 @@ def main(cfg: DictConfig) -> None:
         if cond is not None and hasattr(cond, "clone"):
             cond = cond[:num_items].clone()
         return images, cond
+
     vae_cfg = cfg.vae
     vae = None
     vae_scale_factor = 1.0
@@ -1144,7 +1179,7 @@ def main(cfg: DictConfig) -> None:
         patch_size=patch_size,
         image_size=image_size,
         online_encode=online_encoding,
-        )
+    )
 
     policy = instantiate(
         cfg.policy,
@@ -1158,7 +1193,9 @@ def main(cfg: DictConfig) -> None:
         if hasattr(torch, "compile"):
             policy = torch.compile(policy)
         else:
-            print("[Warning] torch.compile is unavailable; skipping policy compilation.")
+            print(
+                "[Warning] torch.compile is unavailable; skipping policy compilation."
+            )
 
     if distributed:
         policy = torch.nn.parallel.DistributedDataParallel(
@@ -1187,12 +1224,16 @@ def main(cfg: DictConfig) -> None:
     def build_payload(step: int) -> Dict[str, Any]:
         payload = {
             "step": step,
-            "policy_state": (policy.module if hasattr(policy, "module") else policy).state_dict(),
+            "policy_state": (
+                policy.module if hasattr(policy, "module") else policy
+            ).state_dict(),
             "optim_state": optimiser.state_dict(),
             "config": resolved_cfg,
         }
         if optimiser_generator is not None:
-            payload["generator_state"] = (generator.module if hasattr(generator, "module") else generator).state_dict()
+            payload["generator_state"] = (
+                generator.module if hasattr(generator, "module") else generator
+            ).state_dict()
             payload["optim_state_generator"] = optimiser_generator.state_dict()
         return payload
 
@@ -1200,13 +1241,17 @@ def main(cfg: DictConfig) -> None:
     last_step = 0
     resume_step = 0
     load_path_cfg = checkpoint_cfg.get("load_path") if checkpoint_cfg else None
-    load_strict = bool(checkpoint_cfg.get("load_strict", True)) if checkpoint_cfg else True
+    load_strict = (
+        bool(checkpoint_cfg.get("load_strict", True)) if checkpoint_cfg else True
+    )
     if load_path_cfg:
         load_path = Path(to_absolute_path(str(load_path_cfg))).expanduser()
         if load_path.is_file():
             payload = torch.load(load_path, map_location=device)
             if "policy_state" not in payload:
-                raise ValueError(f"Checkpoint at {load_path} is missing 'policy_state'.")
+                raise ValueError(
+                    f"Checkpoint at {load_path} is missing 'policy_state'."
+                )
             target_policy = policy.module if hasattr(policy, "module") else policy
             target_policy.load_state_dict(payload["policy_state"], strict=load_strict)
 
@@ -1219,25 +1264,40 @@ def main(cfg: DictConfig) -> None:
 
             if not cfg.freeze_generator:
                 if "generator_state" in payload:
-                    target_generator = generator.module if hasattr(generator, "module") else generator
-                    target_generator.load_state_dict(payload["generator_state"], strict=load_strict)
-                if optimiser_generator is not None and "optim_state_generator" in payload:
+                    target_generator = (
+                        generator.module if hasattr(generator, "module") else generator
+                    )
+                    target_generator.load_state_dict(
+                        payload["generator_state"], strict=load_strict
+                    )
+                if (
+                    optimiser_generator is not None
+                    and "optim_state_generator" in payload
+                ):
                     try:
-                        optimiser_generator.load_state_dict(payload["optim_state_generator"])
+                        optimiser_generator.load_state_dict(
+                            payload["optim_state_generator"]
+                        )
                     except Exception as exc:  # pragma: no cover - warn only
-                        print(f"[Checkpoint] Failed to load generator optimiser state: {exc}")
+                        print(
+                            f"[Checkpoint] Failed to load generator optimiser state: {exc}"
+                        )
 
             resume_step = int(payload.get("step", 0))
             last_metrics = payload.get("metrics", {}) or {}
             last_step = resume_step
-            print(f"[Checkpoint] Resumed training from {load_path} at step {resume_step}.")
+            print(
+                f"[Checkpoint] Resumed training from {load_path} at step {resume_step}."
+            )
         else:
             print(f"[Checkpoint] Specified load_path does not exist: {load_path}")
 
     total_updates = int(cfg.grpo.total_updates)
     start_update = resume_step + 1
     if start_update > total_updates:
-        print(f"[Checkpoint] Resume step {resume_step} exceeds total_updates {total_updates}; nothing to do.")
+        print(
+            f"[Checkpoint] Resume step {resume_step} exceeds total_updates {total_updates}; nothing to do."
+        )
         return
 
     log_interval = max(1, int(cfg.grpo.log_interval))
@@ -1246,7 +1306,9 @@ def main(cfg: DictConfig) -> None:
     if not eval_metrics:
         eval_interval = 0
     eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
-    eval_batch_size = int(getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size))
+    eval_batch_size = int(
+        getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size)
+    )
     eval_num_images = int(cfg.trainer.num_fid_eval_images)
     real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
 
@@ -1257,7 +1319,11 @@ def main(cfg: DictConfig) -> None:
         qual_num = max(1, int(qual_cfg.get("num_samples", 1)))
         qual_mode = str(qual_cfg.get("sample_mode", "greedy"))
         qual_fps = float(qual_cfg.get("fps", 4.0))
-        qual_dir = Path(to_absolute_path(str(qual_cfg.get("dir", Path(cfg.run.output_dir) / "qualitative"))))
+        qual_dir = Path(
+            to_absolute_path(
+                str(qual_cfg.get("dir", Path(cfg.run.output_dir) / "qualitative"))
+            )
+        )
         qual_dir.mkdir(parents=True, exist_ok=True)
     else:
         qual_interval = 0
@@ -1279,10 +1345,18 @@ def main(cfg: DictConfig) -> None:
     if grad_logging_cfg is not None:
         log_gradients_enabled = bool(grad_logging_cfg.get("enabled", False))
         grad_log_prefix = str(grad_logging_cfg.get("prefix", grad_log_prefix))
-        grad_log_histograms = bool(grad_logging_cfg.get("log_histograms", grad_log_histograms))
-        grad_max_histograms = int(grad_logging_cfg.get("max_histograms", grad_max_histograms))
-        grad_log_interval = max(1, int(grad_logging_cfg.get("interval", grad_log_interval)))
-        grad_log_per_parameter = bool(grad_logging_cfg.get("per_parameter", grad_log_per_parameter))
+        grad_log_histograms = bool(
+            grad_logging_cfg.get("log_histograms", grad_log_histograms)
+        )
+        grad_max_histograms = int(
+            grad_logging_cfg.get("max_histograms", grad_max_histograms)
+        )
+        grad_log_interval = max(
+            1, int(grad_logging_cfg.get("interval", grad_log_interval))
+        )
+        grad_log_per_parameter = bool(
+            grad_logging_cfg.get("per_parameter", grad_log_per_parameter)
+        )
         grad_log_per_layer = bool(grad_logging_cfg.get("per_layer", grad_log_per_layer))
         keywords_value = grad_logging_cfg.get("layer_keywords", None)
         if keywords_value is not None:
@@ -1305,12 +1379,18 @@ def main(cfg: DictConfig) -> None:
         else:
             tic = time.time()
         # sample given ratios according to a schedule from 0.8 to 0.25
-        given_ratio = 0.75 - float(update_idx) / float(total_updates) * (0.8-0.25)
+        given_ratio = (
+            0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
+        )
         if cfg.freeze_generator:
             with torch.no_grad():
-                trajectory = collect_episode(env, policy, device, given_ratio, group_size=grpo_group_size)
+                trajectory = collect_episode(
+                    env, policy, device, given_ratio, group_size=grpo_group_size
+                )
         else:
-            trajectory = collect_episode(env, policy, device, given_ratio, group_size=grpo_group_size)
+            trajectory = collect_episode(
+                env, policy, device, given_ratio, group_size=grpo_group_size
+            )
         batch_given = trajectory.get("given_ratio", given_ratio)
         if torch.is_tensor(batch_given):
             batch_given = batch_given.detach()
@@ -1326,12 +1406,16 @@ def main(cfg: DictConfig) -> None:
         # compute normalized rewards based on sequence length for logging
         normalized_rewards = rewards / (given_ratio * env.seq_len + 1)
         gamma = float(cfg.grpo.gamma)
-        steps = torch.arange(rewards.shape[0], device=rewards.device, dtype=rewards.dtype).view(-1, 1)
+        steps = torch.arange(
+            rewards.shape[0], device=rewards.device, dtype=rewards.dtype
+        ).view(-1, 1)
         if gamma == 1.0:
             discounted_rewards = rewards
             discount_factors = None
         else:
-            discount_factors = torch.pow(torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype), steps)
+            discount_factors = torch.pow(
+                torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype), steps
+            )
             discounted_rewards = rewards * discount_factors
         returns = discounted_rewards.sum(dim=0)
 
@@ -1361,7 +1445,9 @@ def main(cfg: DictConfig) -> None:
             success_rate = final_valid.float().mean().item()
         else:
             success_rate = (returns > 0.0).float().mean().item()
-        groups_with_signal = (return_std_per_group > float(cfg.grpo.adv_norm_eps)).float().mean().item()
+        groups_with_signal = (
+            (return_std_per_group > float(cfg.grpo.adv_norm_eps)).float().mean().item()
+        )
         valid_prefix_len_mean = None
         valid_prefix_fraction_mean = None
         first_invalid_step = None
@@ -1372,7 +1458,9 @@ def main(cfg: DictConfig) -> None:
             has_invalid = invalid_mask.any(dim=0)
             first_invalid_step = invalid_mask.float().argmax(dim=0)
             default_step = torch.full_like(first_invalid_step, valid_mask.shape[0])
-            first_invalid_step = torch.where(has_invalid, first_invalid_step, default_step)
+            first_invalid_step = torch.where(
+                has_invalid, first_invalid_step, default_step
+            )
             start_t = int(trajectory.get("start_t", 0))
             first_invalid_step_global = first_invalid_step + start_t
             first_invalid_step = first_invalid_step_global
@@ -1396,7 +1484,9 @@ def main(cfg: DictConfig) -> None:
             tic.record()
         else:
             tic = time.time()
-        stats = grpo_update(policy, optimiser, trajectory, advantages, cfg.grpo, dim_patch)
+        stats = grpo_update(
+            policy, optimiser, trajectory, advantages, cfg.grpo, dim_patch
+        )
         if device.type == "cuda":
             toc.record()
             torch.cuda.synchronize()
@@ -1489,14 +1579,22 @@ def main(cfg: DictConfig) -> None:
                 "diagnostics/adv_std": float(adv_std.detach().item()),
                 "diagnostics/success_rate": success_rate,
                 "diagnostics/groups_with_signal": groups_with_signal,
-                "diagnostics/reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
-                "diagnostics/reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
+                "diagnostics/reward_var_per_step_mean": float(
+                    per_step_reward_var.detach().item()
+                ),
+                "diagnostics/reward_var_per_step_max": float(
+                    per_step_reward_var_max.detach().item()
+                ),
                 "diagnostics/running_return_mean": float(running_return_mean),
             }
             if valid_prefix_len_mean is not None:
-                wandb_metrics["diagnostics/valid_prefix_len_mean"] = valid_prefix_len_mean
+                wandb_metrics["diagnostics/valid_prefix_len_mean"] = (
+                    valid_prefix_len_mean
+                )
             if valid_prefix_fraction_mean is not None:
-                wandb_metrics["diagnostics/valid_prefix_fraction"] = valid_prefix_fraction_mean
+                wandb_metrics["diagnostics/valid_prefix_fraction"] = (
+                    valid_prefix_fraction_mean
+                )
             if generator_loss_value is not None:
                 wandb_metrics["train/generator_loss"] = generator_loss_value
             if return_std_per_group.numel() > 0:
@@ -1509,12 +1607,21 @@ def main(cfg: DictConfig) -> None:
                 )
             wandb_run.log(wandb_metrics, step=update_idx)
             if eval_results:
-                wandb_run.log({f"eval/{key}": value for key, value in eval_results.items()}, step=update_idx)
+                wandb_run.log(
+                    {f"eval/{key}": value for key, value in eval_results.items()},
+                    step=update_idx,
+                )
         if ckpt_manager.enabled and is_rank0(rank):
-            ckpt_manager.save_step(update_idx, lambda step=update_idx: build_payload(step), metrics)
+            ckpt_manager.save_step(
+                update_idx, lambda step=update_idx: build_payload(step), metrics
+            )
 
         if update_idx % log_interval == 0 or update_idx == 1:
-            gen_loss_str = f" generator_loss: {generator_loss_value:.4f}" if generator_loss_value is not None else ""
+            gen_loss_str = (
+                f" generator_loss: {generator_loss_value:.4f}"
+                if generator_loss_value is not None
+                else ""
+            )
             if is_rank0(rank):
                 print(
                     f"[Update {update_idx:05d}] "
@@ -1526,100 +1633,125 @@ def main(cfg: DictConfig) -> None:
                     f"{gen_loss_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
-                render_conditions = trajectory.get("conditions")
-                if render_conditions is None:
-                    print(f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available.")
-                else:
-                    render_labels = render_conditions[0][:qual_num].cpu()
-                    givens_batch = next_givens_batch(qual_num)
-                    images_render, frame_stack, attention_records = render_policy_rollout(
-                        policy,
-                        generator,
-                        render_labels,
-                        sample_mode=qual_mode,
-                        log_attention=log_attention_heatmaps,
-                        latent=latent_mode,
-                        vae=vae,
-                        vae_scale_factor=vae_scale_factor,
-                        online_encoding=online_encoding,
-                        given_sudoku_numbers=35,
-                        givens_batch=givens_batch,
-                    )
-                    if frame_stack is not None and qual_dir is not None:
-                        for sample_idx in range(min(qual_num, frame_stack.shape[1])):
-                            frames = frame_stack[:, sample_idx]
-                            gif_path = qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
-                            save_animation(frames, gif_path, qual_fps)
-                            if wandb_run is not None and sample_idx == 0:
-                                wandb_run.log(
-                                    {
-                                        "qualitative/animation": wandb.Video(
-                                            str(gif_path),
-                                            format="gif",
-                                        )
-                                    },
-                                    step=update_idx,
-                                )
-                        png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
-                        save_image(
-                            images_render,
-                            png_path,
-                            nrow=min(images_render.shape[0], qual_num),
-                            normalize=True,
-                            value_range=(0, 1),
+            render_conditions = trajectory.get("conditions")
+            if render_conditions is None:
+                print(
+                    f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available."
+                )
+            else:
+                render_labels = render_conditions[0][:qual_num].cpu()
+                givens_batch = next_givens_batch(qual_num)
+                images_render, frame_stack, attention_records = render_policy_rollout(
+                    policy,
+                    generator,
+                    render_labels,
+                    sample_mode=qual_mode,
+                    log_attention=log_attention_heatmaps,
+                    latent=latent_mode,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    online_encoding=online_encoding,
+                    given_sudoku_numbers=35,
+                    givens_batch=givens_batch,
+                )
+                if frame_stack is not None and qual_dir is not None:
+                    for sample_idx in range(min(qual_num, frame_stack.shape[1])):
+                        frames = frame_stack[:, sample_idx]
+                        gif_path = (
+                            qual_dir
+                            / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
                         )
-                        if wandb_run is not None:
+                        save_animation(frames, gif_path, qual_fps)
+                        if wandb_run is not None and sample_idx == 0:
                             wandb_run.log(
-                                {"qualitative/grid": wandb.Image(str(png_path))},
+                                {
+                                    "qualitative/animation": wandb.Video(
+                                        str(gif_path),
+                                        format="gif",
+                                    )
+                                },
                                 step=update_idx,
                             )
-                        if log_attention_heatmaps and attention_records:
-                            attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
-                            attn_dir.mkdir(parents=True, exist_ok=True)
-                            for source, record in attention_records.items():
-                                heatmaps = record.get("heatmaps") or []
-                                query_indices = record.get("query_indices")
-                                valid_mask = record.get("valid_mask", None)
-                                title_prefix = record.get("title_prefix", source.title())
-                                max_samples = min(len(heatmaps), qual_num)
-                                for sample_idx in range(max_samples):
-                                    if valid_mask is not None and sample_idx < len(valid_mask):
-                                        if not bool(valid_mask[sample_idx].item()):
-                                            continue
-                                    heatmap = heatmaps[sample_idx]
-                                    query_idx_val = None
-                                    if query_indices is not None and sample_idx < len(query_indices):
-                                        query_idx_val = int(query_indices[sample_idx].item())
-                                    rowinfo = ""
-                                    if query_idx_val is not None:
-                                        row = query_idx_val // grid_side
-                                        col = query_idx_val % grid_side
-                                        rowinfo = f" | patch {query_idx_val} ({row}, {col})"
-                                    title = f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
-                                    heatmap_path = attn_dir / f"{source}_sample_{sample_idx:02d}.png"
-                                    save_attention_heatmap(
-                                        heatmap,
-                                        heatmap_path,
-                                        title,
-                                        grid_side=grid_side,
-                                        query_idx=query_idx_val,
+                    png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
+                    save_image(
+                        images_render,
+                        png_path,
+                        nrow=min(images_render.shape[0], qual_num),
+                        normalize=True,
+                        value_range=(0, 1),
+                    )
+                    if wandb_run is not None:
+                        wandb_run.log(
+                            {"qualitative/grid": wandb.Image(str(png_path))},
+                            step=update_idx,
+                        )
+                    if log_attention_heatmaps and attention_records:
+                        attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
+                        attn_dir.mkdir(parents=True, exist_ok=True)
+                        for source, record in attention_records.items():
+                            heatmaps = record.get("heatmaps") or []
+                            query_indices = record.get("query_indices")
+                            valid_mask = record.get("valid_mask", None)
+                            title_prefix = record.get("title_prefix", source.title())
+                            max_samples = min(len(heatmaps), qual_num)
+                            for sample_idx in range(max_samples):
+                                if valid_mask is not None and sample_idx < len(
+                                    valid_mask
+                                ):
+                                    if not bool(valid_mask[sample_idx].item()):
+                                        continue
+                                heatmap = heatmaps[sample_idx]
+                                query_idx_val = None
+                                if query_indices is not None and sample_idx < len(
+                                    query_indices
+                                ):
+                                    query_idx_val = int(
+                                        query_indices[sample_idx].item()
                                     )
-                                    if wandb_run is not None and sample_idx == 0:
-                                        wandb_run.log(
-                                            {f"attention/{source}": wandb.Image(str(heatmap_path), caption=title)},
-                                            step=update_idx,
-                                        )
+                                rowinfo = ""
+                                if query_idx_val is not None:
+                                    row = query_idx_val // grid_side
+                                    col = query_idx_val % grid_side
+                                    rowinfo = f" | patch {query_idx_val} ({row}, {col})"
+                                title = (
+                                    f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
+                                )
+                                heatmap_path = (
+                                    attn_dir / f"{source}_sample_{sample_idx:02d}.png"
+                                )
+                                save_attention_heatmap(
+                                    heatmap,
+                                    heatmap_path,
+                                    title,
+                                    grid_side=grid_side,
+                                    query_idx=query_idx_val,
+                                )
+                                if wandb_run is not None and sample_idx == 0:
+                                    wandb_run.log(
+                                        {
+                                            f"attention/{source}": wandb.Image(
+                                                str(heatmap_path), caption=title
+                                            )
+                                        },
+                                        step=update_idx,
+                                    )
         last_metrics = metrics
         last_step = update_idx
 
     if ckpt_manager.enabled and last_step > 0 and is_rank0(rank):
-        ckpt_manager.save_final(last_step, lambda step=last_step: build_payload(step), last_metrics)
+        ckpt_manager.save_final(
+            last_step, lambda step=last_step: build_payload(step), last_metrics
+        )
 
     if cfg.save_policy is not None and last_step > 0 and is_rank0(rank):
         policy_path = Path(to_absolute_path(str(cfg.save_policy)))
         normalized_metrics = _normalize_metrics(last_metrics)
         if ckpt_manager.enabled:
-            ckpt_manager.save_to_path(policy_path, lambda step=last_step: build_payload(step), normalized_metrics)
+            ckpt_manager.save_to_path(
+                policy_path,
+                lambda step=last_step: build_payload(step),
+                normalized_metrics,
+            )
         else:
             payload = build_payload(last_step)
             payload["metrics"] = normalized_metrics
