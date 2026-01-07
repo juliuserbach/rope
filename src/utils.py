@@ -136,3 +136,61 @@ def fill_sudoku_patches(
     if return_cell_mask:
         return generated_patches, permuation, num_prefill, given_cell_mask.view(batch_size, 9, 9)
     return generated_patches, permuation, num_prefill
+
+
+def prefill_sudoku_history(
+    patch_tokens: torch.Tensor,
+    num_given: torch.Tensor | int,
+    *,
+    img_size: int,
+    patch_size: int,
+    device: torch.device,
+    require_uniform: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Build prefilled history/masks using the same Sudoku prefill logic as eval.
+
+    Returns:
+        history: (B, K, dim_patch) prefilled patches (K = max num_given).
+        history_idx: (B, K) indices of those patches; padded with -1 when needed.
+        history_mask: (B, K) bool mask for valid prefilled entries.
+        mask: (B, N) candidate mask with givens marked unavailable.
+    """
+    batch_size, num_patches, dim_patch = patch_tokens.size()
+    permutation = torch.argsort(
+        torch.rand(batch_size, num_patches, device=device), dim=-1
+    )
+    prefilled, permutation, prefill_counts = fill_sudoku_patches(
+        patch_tokens=patch_tokens,
+        permuation=permutation,
+        device=device,
+        given_patches=num_given,
+        img_size=img_size,
+        patch_size=patch_size,
+    )
+    if require_uniform and prefill_counts.numel():
+        if not torch.all(prefill_counts == prefill_counts[0]):
+            raise ValueError("Prefill counts must be uniform across the batch.")
+
+    max_prefill = int(prefill_counts.max().item()) if prefill_counts.numel() else 0
+    if max_prefill <= 0:
+        history = patch_tokens.new_empty(batch_size, 0, dim_patch)
+        history_idx = patch_tokens.new_empty(batch_size, 0, dtype=torch.long)
+        history_mask = patch_tokens.new_empty(batch_size, 0, dtype=torch.bool)
+        mask = torch.ones(batch_size, num_patches, device=device, dtype=torch.bool)
+        return history, history_idx, history_mask, mask
+
+    valid_mask = (
+        torch.arange(max_prefill, device=device).unsqueeze(0)
+        < prefill_counts.unsqueeze(1)
+    )
+    history = prefilled[:, :max_prefill, :]
+    history_idx = permutation[:, :max_prefill].masked_fill(~valid_mask, -1)
+    history_mask = valid_mask
+
+    mask = torch.ones(batch_size, num_patches, device=device, dtype=torch.bool)
+    if valid_mask.any():
+        batch_idx, step_idx = valid_mask.nonzero(as_tuple=True)
+        mask[batch_idx, history_idx[batch_idx, step_idx]] = False
+
+    return history, history_idx, history_mask, mask

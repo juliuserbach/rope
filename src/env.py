@@ -5,7 +5,7 @@ from src.vae import AutoencoderKL
 import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
-from src.utils import decode
+from src.utils import decode, prefill_sudoku_history
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
@@ -39,8 +39,8 @@ class Environment():
         self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
     
-    def reset(self, given_ratio: float = 0.0):
-        self.given_ratio = given_ratio
+    def reset(self, given_ratio: float , group_size: int = 1):
+        # given_ratio may be a scalar or per-sample tensor; values are clipped to [0, 1].
         try:
             sample = next(self.data_iter)
         except StopIteration:
@@ -48,13 +48,30 @@ class Environment():
             sample = next(self.data_iter)
 
         gt, condition = sample
-
         device = self.device
+
+        if group_size > 1:
+            gt = gt.repeat_interleave(group_size, dim=0)
+            if condition is not None and hasattr(condition, "repeat_interleave"):
+                condition = condition.repeat_interleave(group_size, dim=0)
+        # align per-sample given ratios with batch after group replication
+        if torch.is_tensor(given_ratio):
+            given_ratio_tensor = given_ratio.to(device=device, dtype=torch.float32).view(-1)
+        else:
+            given_ratio_tensor = torch.tensor([given_ratio], device=device, dtype=torch.float32)
+
         gt = gt.to(device)
         if condition is not None and hasattr(condition, "to"):
             condition = condition.to(device=device, dtype=torch.long)
 
         batch_size = gt.shape[0]
+        if given_ratio_tensor.numel() == 1 and batch_size > 1:
+            given_ratio_tensor = given_ratio_tensor.expand(batch_size)
+        elif given_ratio_tensor.numel() != batch_size:
+            raise ValueError(
+                f"given_ratio must be a scalar or per-sample tensor of size {batch_size}."
+            )
+        self.given_ratio = given_ratio_tensor
         
 
         if self.vae is not None and self.online_encode:
@@ -67,26 +84,16 @@ class Environment():
             self.generator.patch_size,
         )  # B, N_patches, dim_patch
 
-        if given_ratio > 0.0:
-            # randomly select patches which are given (not to be generated)
-            num_given = int(self.seq_len * given_ratio)
-            permutations = torch.argsort(torch.rand(batch_size, self.seq_len, device=device), dim=-1)
-            history_idx = permutations[:, :num_given]  # B, num_given
-            history = torch.gather(
-                gt_patches,
-                1,
-                history_idx.unsqueeze(-1).expand(-1, -1, gt_patches.shape[-1]),
-            )  # B, num_given, dim_patch
-            # encode given patches to latent space
-            history_latent = self.generator.to_latent(history)
-            mask = torch.ones(batch_size, self.seq_len, device=device)
-            batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-            mask[batch_indices, history_idx] = 0  # mark given patches as generated
-        else:
-            history = torch.empty(batch_size, 0, self.generator.dim_patch, device=device)
-            history_latent = torch.empty(batch_size, 0, self.generator.dim_latent, device=device)
-            history_idx = torch.empty(batch_size, 0, dtype=torch.long, device=device)
-            mask = torch.ones(batch_size, self.seq_len, device=device)
+        num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
+        history, history_idx, history_mask, mask = prefill_sudoku_history(
+            patch_tokens=gt_patches,
+            num_given=num_given,
+            img_size=self.image_size,
+            patch_size=self.generator.patch_size,
+            device=device,
+            require_uniform=False,
+        )
+        history_latent = self.generator.to_latent(history)
 
         # init kv-cache 
         kv_cache = self.generator.init_kv_cache()
@@ -103,6 +110,7 @@ class Environment():
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
+            'history_mask': history_mask,
             'kv_cache': kv_cache,
             'valid': valid,
             'done_mask': done_mask,
@@ -123,6 +131,7 @@ class Environment():
         history_latent = state['history_latent']
         history = state['history']
         history_idx = state['history_idx']
+        history_mask = state.get('history_mask')
         condition = state['condition']
         kv_cache = state.get('kv_cache', None)
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
@@ -148,6 +157,7 @@ class Environment():
             history_idx,
             query_idx=safe_query_idx,
             condition=condition,
+            history_mask=history_mask,
             cache=kv_cache,
         )
         # update mask: set the generated patch to 0 (only for active samples)
@@ -175,6 +185,7 @@ class Environment():
                 safe_query_idx,
                 condition=condition,
                 target=target_patch.unsqueeze(1),
+                history_mask=history_mask,
                 deterministic_loss=False,
             )
             if self.diffusion_reward:
@@ -195,41 +206,39 @@ class Environment():
         valid_per_sample = valid_bool.float()
 
         if should_eval_sudoku:
+            batch_sz = history.shape[0]
             generated_patches = torch.ones(
-                history.shape[0],
+                batch_sz,
                 self.seq_len,
                 self.generator.dim_patch,
                 device=mask.device,
                 dtype=history.dtype,
             ) * 0.5
-            # fill in generated patches in generation order
-            num_history = history.shape[1]
-            if num_history > 0:
-                generated_patches[:, :num_history, :] = history
-            generated_patches[:, num_history, :] = predicted_patch
-            # build permutation covering all patch positions
-            all_indices = torch.arange(self.seq_len, device=mask.device).unsqueeze(0).expand(history.shape[0], -1)
-            permutation = all_indices.clone()
-            if num_history > 0:
-                permutation[:, :num_history] = history_idx
-            permutation[:, num_history] = flat_query_idx
-            remaining_mask = torch.ones_like(permutation, dtype=torch.bool)
-            if num_history > 0:
-                remaining_mask.scatter_(1, history_idx, False)
-            remaining_mask.scatter_(1, flat_query_idx.unsqueeze(1), False)
-            remaining_count = self.seq_len - (num_history + 1)
-            if remaining_count > 0:
-                # gather remaining indices per sample; duplicates in history_idx can otherwise break view()
-                remaining_indices_per_batch = []
-                for b in range(history.shape[0]):
-                    avail = all_indices[b][remaining_mask[b]]
-                    if avail.numel() < remaining_count:
-                        # pad by repeating last available index (should rarely happen)
-                        pad = avail[-1:].expand(remaining_count - avail.numel())
-                        avail = torch.cat([avail, pad], dim=0)
-                    remaining_indices_per_batch.append(avail[:remaining_count])
-                remaining_indices = torch.stack(remaining_indices_per_batch, dim=0)
-                permutation[:, num_history + 1:] = remaining_indices
+            permutation = torch.full(
+                (batch_sz, self.seq_len),
+                -1,
+                device=mask.device,
+                dtype=torch.long,
+            )
+            all_indices = torch.arange(self.seq_len, device=mask.device)
+            for b in range(batch_sz):
+                valid_hist_mask = history_mask[b] if history_mask is not None else torch.ones(history.shape[1], device=mask.device, dtype=torch.bool)
+                valid_hist_idx = history_idx[b][valid_hist_mask]
+                valid_hist = history[b][valid_hist_mask]
+                hist_len = valid_hist.shape[0]
+                if hist_len > 0:
+                    generated_patches[b, :hist_len] = valid_hist
+                    permutation[b, :hist_len] = valid_hist_idx
+                generated_patches[b, hist_len] = predicted_patch[b]
+                permutation[b, hist_len] = flat_query_idx[b]
+                remaining = all_indices[~torch.isin(all_indices, permutation[b, : hist_len + 1])]
+                remaining_needed = self.seq_len - (hist_len + 1)
+                if remaining.numel() < remaining_needed and remaining.numel() > 0:
+                    pad = remaining[-1:].expand(remaining_needed - remaining.numel())
+                    remaining = torch.cat([remaining, pad], dim=0)
+                elif remaining.numel() == 0:
+                    remaining = torch.zeros(remaining_needed, device=mask.device, dtype=torch.long)
+                permutation[b, hist_len + 1 :] = remaining[:remaining_needed]
             # decode all patches to images
             generated_images = self.generator.scatter_to_canonical(
                 generated_patches,
@@ -258,15 +267,16 @@ class Environment():
             )  # B,9,9
             # mask to 9x9
             mask_grid = mask.view(mask.shape[0], 9, 9) # B,9,9
-            valid, _, dist = self.sudoku_evaluator._sudoku_distance_and_mask(
-                pred_digits-1,
-                (1-mask_grid).to(torch.bool)
-            )  # B,9,9
+            observed_mask = mask_grid.logical_not()
+            valid = self.sudoku_evaluator.is_solvable_sudoku(
+                pred_digits,
+                pred_mask=observed_mask,
+            )
             valid_bool = torch.logical_and(prev_valid, valid)
             valid_per_sample = valid_bool.float() # (B,)
             # compute weight depending on given ratio
             if accuracy_reward_weight > 0.0:
-                intermediate_reward_weight = accuracy_reward_weight / ((1-self.given_ratio) * self.seq_len)
+                intermediate_reward_weight = accuracy_reward_weight / ((1 - self.given_ratio) * self.seq_len)
                 reward = reward + valid_per_sample * intermediate_reward_weight
 
         # Early termination when Sudoku becomes invalid
@@ -291,12 +301,21 @@ class Environment():
         target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
         history = torch.cat([history, new_patch], dim=1)
         history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
-        history_idx = torch.cat([history_idx, safe_query_idx], dim=1)
+        appended_idx = torch.where(
+            active_mask.view(batch_size, 1),
+            safe_query_idx,
+            torch.full_like(safe_query_idx, -1),
+        )
+        history_idx = torch.cat([history_idx, appended_idx], dim=1)
+        if history_mask is None:
+            history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+        history_mask = torch.cat([history_mask, active_mask.view(batch_size, 1)], dim=1)
 
         # once invalid, remain invalid
         valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)
         done_mask = torch.logical_or(done_mask, done_by_invalid)
-        done_by_horizon = torch.full_like(done_mask, t == self.seq_len - 1)
+        # Horizon when no patches remain to generate; still fall back to t limit as a safety net.
+        done_by_horizon = mask.sum(dim=1) == 0
         done_mask = torch.logical_or(done_mask, done_by_horizon)
 
         # zero out rewards for samples that were already finished before this step
@@ -306,7 +325,8 @@ class Environment():
         if done:
             # scatter history back to spatial order and unpatchify. The generator
             # now returns images in canonical B,C,H,W order.
-            canvas = self.generator.scatter_to_canonical(history, history_idx)
+            history_mask_tensor = history_mask if history_mask is not None else None
+            canvas = self.generator.scatter_to_canonical(history, history_idx, mask=history_mask_tensor)
             canvas = self.generator.unpatchify(
                 canvas,
                 self.generator.patch_size,
@@ -324,6 +344,7 @@ class Environment():
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
+            'history_mask': history_mask,
             'mask': mask,
             'gt_image': state['gt_image'],
             'gt': state['gt_image'],

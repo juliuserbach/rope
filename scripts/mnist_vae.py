@@ -39,7 +39,12 @@ def parse_args() -> argparse.Namespace:
         default=(1, 28, 28),
         help="Shape of input images as (C, H, W).",
     )
-    parser.add_argument("--learning-rate", type=float, default=3e-4, help="Optimizer learning rate.")
+    parser.add_argument("--learning-rate", type=float, default=2e-4, help="Optimizer learning rate.")
+    parser.add_argument(
+        "--use-cosine-lr",
+        action="store_true",
+        help="Use CosineAnnealingLR scheduler over epochs (T_max=epochs).",
+    )
     parser.add_argument("--beta", type=float, default=1.0, help="Weight applied to KL divergence.")
     parser.add_argument("--num-workers", type=int, default=4, help="Dataloader worker processes.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -222,6 +227,7 @@ def main() -> None:
         image_shape=args.image_shape,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs) if args.use_cosine_lr else None
 
     history: list[dict[str, object]] = []
     print(
@@ -233,13 +239,18 @@ def main() -> None:
         train_metrics = train_one_epoch(model, train_loader, optimizer, device, args.beta)
         eval_metrics = evaluate(model, eval_loader, device, args.beta)
         history.append({"epoch": epoch, "train": train_metrics, "eval": eval_metrics})
+        current_lr = optimizer.param_groups[0].get("lr", args.learning_rate)
         print(
             f"Epoch {epoch:03d} | "
             f"train_loss={train_metrics['loss']:.4f} "
             f"(recon={train_metrics['recon']:.4f}, kl={train_metrics['kl']:.4f}) | "
             f"val_loss={eval_metrics['loss']:.4f} "
-            f"(recon={eval_metrics['recon']:.4f}, kl={eval_metrics['kl']:.4f})"
+            f"(recon={eval_metrics['recon']:.4f}, kl={eval_metrics['kl']:.4f}) | "
+            f"lr={current_lr:.3e}"
         )
+
+        if scheduler is not None:
+            scheduler.step()
 
         should_sample = args.sample_frequency > 0 and (epoch % args.sample_frequency == 0 or epoch == args.epochs)
         if should_sample:
@@ -255,6 +266,7 @@ def main() -> None:
         {
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
             "config": config,
             "history": history,
         },

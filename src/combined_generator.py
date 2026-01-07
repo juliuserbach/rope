@@ -121,7 +121,9 @@ class CombinedGenerator(torch.nn.Module):
         generator_attn_ctx: Optional[Dict[str, Any]] = None
         policy_attn_ctx: Optional[Dict[str, Any]] = None
         generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
-        policy_n_cond_tokens = 1 if (getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None) else 0
+        policy_n_cond_tokens = getattr(self.planner, "n_prefix_tokens", 0)
+        if getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None:
+            policy_n_cond_tokens += getattr(self.planner, "n_condition_tokens", 1)
 
         for _ in range(self.num_patches):
             _, _, _, mask, _ = state
@@ -259,10 +261,21 @@ class CombinedGenerator(torch.nn.Module):
                     "query_indices": indices.detach().clone(),
                 }
             if planner_snapshot is not None:
+                query_positions = planner_snapshot.query_positions
+                if query_positions is None:
+                    # map chosen patch indices back to the planner query row that produced them
+                    candidate_order = candidate_mask.long().cumsum(dim=1) - 1  # (B, N)
+                    chosen_mask = candidate_mask.gather(1, indices)
+                    query_positions = candidate_order.gather(1, indices)
+                    query_positions = torch.where(chosen_mask, query_positions, torch.full_like(query_positions, -1))
+                else:
+                    query_positions = query_positions.unsqueeze(-1) if query_positions.ndim == 1 else query_positions
+
                 attention_payload["planner"] = {
                     "attn_layers": planner_snapshot.attn_layers,
                     "history_indices": planner_snapshot.history_indices,
                     "actions": indices.squeeze(-1).detach().clone(),
+                    "query_positions": query_positions.squeeze(-1).detach().clone(),
                 }
         return new_state, step, attention_payload
 
@@ -337,18 +350,23 @@ class CombinedGenerator(torch.nn.Module):
 
         if policy_ctx is not None:
             actions_cpu = policy_ctx["actions"].detach().cpu()
-            
+            query_positions = policy_ctx.get("query_positions")
             heatmaps = build_attention_heatmaps(
                 policy_ctx["attn_layers"],
                 policy_ctx["history_indices"],
                 grid_side=grid_side,
                 n_cond_tokens=policy_n_cond_tokens,
+                query_positions=query_positions,
             )
+            valid_mask = None
+            if query_positions is not None:
+                valid_mask = (query_positions.detach().cpu() >= 0)
             if heatmaps:
                 records["policy"] = {
                     "heatmaps": heatmaps,
                     "query_indices": actions_cpu,
                     "title_prefix": "Policy query attention",
+                    "valid_mask": valid_mask,
                 }
 
         return records or None

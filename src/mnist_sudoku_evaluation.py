@@ -6,6 +6,17 @@ import torch
 from torch import nn, Tensor
 import torch.nn.functional as F
 
+_SUDOKU_SIZE = 9
+_SUDOKU_CELL_COUNT = _SUDOKU_SIZE * _SUDOKU_SIZE
+_SUDOKU_BOX = 3
+_SUDOKU_FULL_MASK = (1 << _SUDOKU_SIZE) - 1
+_SUDOKU_ROW = [i // _SUDOKU_SIZE for i in range(_SUDOKU_CELL_COUNT)]
+_SUDOKU_COL = [i % _SUDOKU_SIZE for i in range(_SUDOKU_CELL_COUNT)]
+_SUDOKU_BOX_INDEX = [
+    (_SUDOKU_ROW[i] // _SUDOKU_BOX) * _SUDOKU_BOX + (_SUDOKU_COL[i] // _SUDOKU_BOX)
+    for i in range(_SUDOKU_CELL_COUNT)
+]
+
 
 class MNISTClassifier(nn.Module): 
     def __init__(self) -> None: 
@@ -79,6 +90,104 @@ class MNISTSudokuEvaluation:
         pred[zero_mask] = idx[zero_mask, 1]
         pred = pred.reshape(batch_size, grid_size, grid_size)
         return pred
+
+    @staticmethod
+    def _is_sudoku_solvable(flat_grid: list[int]) -> bool:
+        if len(flat_grid) != _SUDOKU_CELL_COUNT:
+            raise ValueError(f"Expected {_SUDOKU_CELL_COUNT} cells, got {len(flat_grid)}.")
+
+        row_mask = [0] * _SUDOKU_SIZE
+        col_mask = [0] * _SUDOKU_SIZE
+        box_mask = [0] * _SUDOKU_SIZE
+        empties = []
+
+        for idx, value in enumerate(flat_grid):
+            if value == 0:
+                empties.append(idx)
+                continue
+            if value < 1 or value > _SUDOKU_SIZE:
+                return False
+            bit = 1 << (value - 1)
+            row = _SUDOKU_ROW[idx]
+            col = _SUDOKU_COL[idx]
+            box = _SUDOKU_BOX_INDEX[idx]
+            if row_mask[row] & bit or col_mask[col] & bit or box_mask[box] & bit:
+                return False
+            row_mask[row] |= bit
+            col_mask[col] |= bit
+            box_mask[box] |= bit
+
+        if not empties:
+            return True
+
+        def backtrack() -> bool:
+            if not empties:
+                return True
+            min_index = -1
+            min_mask = 0
+            min_count = _SUDOKU_SIZE + 1
+            for i, idx in enumerate(empties):
+                row = _SUDOKU_ROW[idx]
+                col = _SUDOKU_COL[idx]
+                box = _SUDOKU_BOX_INDEX[idx]
+                used = row_mask[row] | col_mask[col] | box_mask[box]
+                cand_mask = _SUDOKU_FULL_MASK & ~used
+                if cand_mask == 0:
+                    return False
+                count = cand_mask.bit_count()
+                if count < min_count:
+                    min_count = count
+                    min_index = i
+                    min_mask = cand_mask
+                    if count == 1:
+                        break
+
+            idx = empties.pop(min_index)
+            row = _SUDOKU_ROW[idx]
+            col = _SUDOKU_COL[idx]
+            box = _SUDOKU_BOX_INDEX[idx]
+            mask = min_mask
+            while mask:
+                bit = mask & -mask
+                mask ^= bit
+                row_mask[row] |= bit
+                col_mask[col] |= bit
+                box_mask[box] |= bit
+                if backtrack():
+                    return True
+                row_mask[row] ^= bit
+                col_mask[col] ^= bit
+                box_mask[box] ^= bit
+
+            empties.insert(min_index, idx)
+            return False
+
+        return backtrack()
+
+    @torch.no_grad()
+    def is_solvable_sudoku(
+        self,
+        pred: Integer[Tensor, "batch grid_size grid_size"],
+        pred_mask: Bool[Tensor, "batch grid_size grid_size"] | None = None,
+    ) -> torch.BoolTensor:
+        if pred.dim() == 2:
+            pred = pred.unsqueeze(0)
+
+        if pred_mask is None:
+            mask = torch.ones_like(pred, dtype=torch.bool)
+        else:
+            mask = pred_mask.to(torch.bool)
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(0)
+            if mask.shape != pred.shape:
+                raise ValueError(
+                    f"pred_mask shape {mask.shape} must match pred shape {pred.shape}."
+                )
+
+        grid = torch.where(mask, pred, torch.zeros_like(pred))
+        flat_grids = grid.detach().to("cpu", dtype=torch.long).view(pred.shape[0], -1).tolist()
+        results = [self._is_sudoku_solvable(flat) for flat in flat_grids]
+        return torch.tensor(results, device=pred.device, dtype=torch.bool)
 
     @torch.no_grad()
     def is_valid_sudoku(

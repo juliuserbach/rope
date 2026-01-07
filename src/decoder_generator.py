@@ -40,6 +40,7 @@ class ArbitraryOrderDecoder(nn.Module):
         ff_mult: int = 4,
         dropout: float = 0.0,
         flash: bool = False,
+        causal: bool = True,
     ):
         super().__init__()
         
@@ -51,6 +52,7 @@ class ArbitraryOrderDecoder(nn.Module):
                 mlp_ratio=ff_mult,
                 dropout=dropout,
                 flash=flash,
+                causal=causal,
             ))
 
     def init_cache(self) -> DecoderKVCache:
@@ -132,13 +134,14 @@ class _DecoderBlock(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         flash: bool = False,
+        causal: bool = True,
     ) -> None:
         super().__init__()
         self.attn = Attention(
             dim=dim,
             dim_head=dim // heads,
             heads=heads,
-            causal=True,
+            causal=causal,
             dropout=dropout,
             flash=flash,
             # cross_attention=True
@@ -325,10 +328,23 @@ class ArbitraryOrderGenerator(nn.Module):
         assert self.dim_patch == patches.shape[-1], "Patch dimension mismatch."
         return patches
 
-    def scatter_to_canonical(self, permuted, permutation):
-        """Undo `sample_permutations` by scattering permuted patches back to spatial order."""
-        canonical = torch.empty_like(permuted)
-        canonical.scatter_(1, permutation.unsqueeze(-1).expand_as(permuted), permuted)
+    def scatter_to_canonical(self, permuted, permutation, mask: Optional[Tensor] = None):
+        """Undo `sample_permutations` by scattering permuted patches back to spatial order.
+
+        Args:
+            permuted: (B, L, dim) patches in permuted order.
+            permutation: (B, L) indices into canonical spatial order.
+            mask: optional (B, L) bool indicating which positions are valid.
+        """
+        B, N, dim = permuted.shape
+        canonical = permuted.new_zeros(B, self.N_patches, dim)
+        if mask is None:
+            valid = torch.ones_like(permutation, dtype=torch.bool)
+        else:
+            valid = mask.to(dtype=torch.bool, device=permuted.device)
+        safe_perm = permutation.clamp(min=0)
+        values = torch.where(valid.unsqueeze(-1), permuted, torch.zeros_like(permuted))
+        canonical.scatter_(1, safe_perm.unsqueeze(-1).expand_as(permuted), values)
         return canonical
     
     def unpatchify(self, patches, patch_size, H, W):
@@ -368,6 +384,7 @@ class ArbitraryOrderGenerator(nn.Module):
         history_idx,
         query_idx,
         condition,
+        history_mask: Optional[Tensor] = None,
         causal=True,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
@@ -381,6 +398,11 @@ class ArbitraryOrderGenerator(nn.Module):
             condition: optional class labels (ignored if classifier-free)
             return_attn: when True, also return attention intermediates for analysis.
         """
+        if history_mask is None:
+            history_mask = torch.ones(history.shape[0], history.shape[1], device=history.device, dtype=torch.bool)
+        else:
+            history_mask = history_mask.to(device=history.device, dtype=torch.bool)
+
         # encode history to latent space
         history_len = history.size(1)
         if history_len == 0:
@@ -400,11 +422,14 @@ class ArbitraryOrderGenerator(nn.Module):
         if history_idx.shape[1] != history_latents.shape[1]:
             raise ValueError("history_idx length must match history sequence length.")
 
-        if history_idx.numel():
-            history_pos_embeddings = self._positional_lookup(history_idx)
+        safe_history_idx = history_idx.clamp(min=0)
+        if safe_history_idx.numel():
+            history_pos_embeddings = self._positional_lookup(safe_history_idx)
             history = history_latents + history_pos_embeddings
         else:
             history = history_latents
+        # mask out padded history entries when provided
+        history = torch.where(history_mask.unsqueeze(-1), history, torch.zeros_like(history))
         query_pos_embeddings = self._positional_lookup(query_idx)
         # add class conditioning if enabled
         B = history.shape[0]
@@ -412,8 +437,16 @@ class ArbitraryOrderGenerator(nn.Module):
             class_token = self.class_token(condition)  # (B, dim_latent)
             history = torch.cat([class_token.unsqueeze(1), history], dim=1)  # (B, N_patches + n_cond, dim_latent)
             n_cond = history.shape[1] - history_idx.shape[1]
+            context_mask = torch.cat(
+                [
+                    torch.ones(B, 1, device=history.device, dtype=torch.bool),
+                    history_mask,
+                ],
+                dim=1,
+            )
         else:
             n_cond = 0
+            context_mask = history_mask
 
         # add buffer tokens to query if enabled
         if self.buffer_tokens is not None:
@@ -439,6 +472,7 @@ class ArbitraryOrderGenerator(nn.Module):
             x=query_embeddings,
             context=history,
             attn_mask=attn_mask,
+            context_mask=context_mask,
             return_attn=return_attn,
             cache=cache,
         )  # (B, N_patches, dim_latent)
@@ -448,7 +482,7 @@ class ArbitraryOrderGenerator(nn.Module):
 
         return (decoder_out, attn_info) if return_attn else decoder_out
         
-    def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False):
+    def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False, history_mask: Optional[Tensor] = None):
         """
         Compute the diffusion loss for the given inputs.
         Args:
@@ -469,7 +503,8 @@ class ArbitraryOrderGenerator(nn.Module):
             history_idx,
             query_idx,
             condition,
-            causal=True
+            history_mask=history_mask,
+            causal=causal
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
         target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
@@ -492,6 +527,7 @@ class ArbitraryOrderGenerator(nn.Module):
         history_idx,
         query_idx,
         condition,
+        history_mask: Optional[Tensor] = None,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
     ):
@@ -512,6 +548,7 @@ class ArbitraryOrderGenerator(nn.Module):
             history_idx,
             query_idx,
             condition,
+            history_mask=history_mask,
             causal=False,
             cache=cache,
             return_attn=return_attn,
@@ -571,7 +608,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         self.n_discrete_tokens = n_discrete_tokens
         self.to_logits = nn.Linear(dim_latent, n_discrete_tokens)
 
-    def train_step(self, history, history_idx, query_idx, condition, target):
+    def train_step(self, history, history_idx, query_idx, condition, target, history_mask: Optional[Tensor] = None):
         """
         Compute the Cross entropy loss for the given inputs.
         Args:
@@ -587,6 +624,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             history_idx,
             query_idx,
             condition,
+            history_mask=history_mask,
             causal=True
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
@@ -603,6 +641,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         history_idx,
         query_idx,
         condition,
+        history_mask: Optional[Tensor] = None,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
     ):
@@ -611,6 +650,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             history_idx,
             query_idx,
             condition,
+            history_mask=history_mask,
             causal=False,
             cache=cache,
             return_attn=return_attn,

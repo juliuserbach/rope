@@ -16,3 +16,6 @@ checkpoint:
   save_final: true
   load_path: null
   load_strict: true
+gradient_logging:
+  per_layer: true
+  enabled: true

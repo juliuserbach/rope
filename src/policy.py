@@ -6,6 +6,7 @@ Supports:
     - DiT (Diffusion Transformer)
 """
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 import math
@@ -21,21 +22,21 @@ from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
 
 class PointerPolicy(nn.Module):
-    def __init__(self, d=256, N_patches=None):
+    def __init__(self, d=256, N_patches=None, use_value_head: bool = False):
         super().__init__()
         # Features per candidate patch j will be concatenated later:
         # [coord_emb_j, global_ctx, per-candidate signals (uncertainty, edges, etc.)]
         # projection to scalar per candidate
 
         self.logit_head = nn.Linear(d, 1)   # per-candidate score
-        self.value_head = nn.Linear(d, 1)   # state-value 
+        self.value_head = nn.Linear(d, 1) if use_value_head else None
 
     def forward(self, cand_feats, candidate_indices, mask):
         """
         cand_feats:         (B, n_queries, d) features for candidate positions (padded)
         candidate_indices:  (B, n_queries) long, indices of candidates, padded with -1
         mask:               (B, N_patches) bool, True = unobserved / valid candidate
-        returns:    (dist, value)
+        returns:    (dist, value) where value is zero when no value head is configured.
         """
         mask_bool = mask.to(torch.bool)  # (B, N_patches)
         if not torch.all(mask_bool.any(dim=1)):
@@ -64,17 +65,21 @@ class PointerPolicy(nn.Module):
             raise RuntimeError("PointerPolicy constructed invalid logits (no finite values per batch).")
 
         dist = Categorical(logits=full_logits)
-        # compute state-value from valid query embeddings only
-        valid_feats = torch.where(query_mask.unsqueeze(-1), cand_feats, torch.zeros_like(cand_feats))
-        denom = query_mask.sum(dim=1).clamp(min=1).unsqueeze(-1)
-        value = self.value_head(valid_feats.sum(dim=1) / denom).squeeze(-1)  # (B,)
+        if self.value_head is not None:
+            # compute state-value from valid query embeddings only
+            valid_feats = torch.where(query_mask.unsqueeze(-1), cand_feats, torch.zeros_like(cand_feats))
+            denom = query_mask.sum(dim=1).clamp(min=1).unsqueeze(-1)
+            value = self.value_head(valid_feats.sum(dim=1) / denom).squeeze(-1)  # (B,)
+        else:
+            value = cand_feats.new_zeros(B)
         return dist, value
 
 
 @dataclass
 class PointerAttentionSnapshot:
-    attn_layers: List[Intermediates]
+    attn_layers: List[Any]
     history_indices: torch.Tensor
+    query_positions: Optional[torch.Tensor] = None
     
 class PointerPlanner(nn.Module):
     SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
@@ -101,15 +106,18 @@ class PointerPlanner(nn.Module):
             heads=pointer_n_heads,
             ff_mult=pointer_ff_mult,
             dropout=pointer_dropout,
-            flash=pointer_flash
+            flash=pointer_flash,
+            causal=False,
         )
-        self.pointer_policy = PointerPolicy(d=pointer_d, N_patches=N_patches)
+        self.pointer_policy = PointerPolicy(d=pointer_d, N_patches=N_patches, use_value_head=False)
 
         # learned candidate queries (fixed for all images) (mask + positional embeddings)
         self.mask_token = nn.Parameter(
             torch.randn(1, 1, pointer_d) * (pointer_d ** -0.5)
         )
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.n_prefix_tokens = 0
+        self.n_condition_tokens = 1 if self.use_class_conditioning else 0
         if self.use_class_conditioning:
             # class token
             self.class_token = nn.Embedding(n_classes, pointer_d)
@@ -246,7 +254,325 @@ class PointerPlanner(nn.Module):
             )
             return dist, value, snapshot
         return dist, value
-            
+
+
+class _CausalSelfAttentionBlock(nn.Module):
+    """Lightweight causal self-attention block used by CausalOrderPlanner."""
+
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        ff_hidden: int,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.attn = nn.MultiheadAttention(
+            embed_dim=dim,
+            num_heads=heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.norm_attn = nn.LayerNorm(dim)
+        self.norm_ff = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, ff_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(ff_hidden, dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        attn_mask: Optional[torch.Tensor],
+        key_padding_mask: Optional[torch.Tensor],
+        return_attn: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Any]]:
+        norm_x = self.norm_attn(x)
+        attn_out, attn_weights = self.attn(
+            norm_x,
+            norm_x,
+            norm_x,
+            attn_mask=attn_mask,
+            key_padding_mask=key_padding_mask,
+            need_weights=return_attn,
+            average_attn_weights=False,
+        )
+        x = x + attn_out
+        x = x + self.ff(self.norm_ff(x))
+
+        attn_record: Optional[Intermediates]
+        if return_attn:
+            attn_record = SimpleNamespace(post_softmax_attn=attn_weights)
+        else:
+            attn_record = None
+        return x, attn_record
+
+
+class CausalOrderPlanner(nn.Module):
+    """Autoregressive planner that predicts the next patch location in one shot."""
+
+    SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
+
+    def __init__(
+        self,
+        N_patches: int,
+        dim_patch: int,
+        n_classes: int = 10,
+        pointer_d: int = 256,
+        pointer_depth: int = 4,
+        pointer_n_heads: int = 8,
+        pointer_ff_mult: float = 4.0,
+        pointer_dropout: float = 0.1,
+        pointer_flash: bool = False,  # unused; kept for config compatibility
+        positional_embedding: str = "sinusoidal",
+        output_head: str = "dot",
+        use_class_conditioning: bool = True,
+    ) -> None:
+        super().__init__()
+        self.dim_model = int(pointer_d)
+        self.num_patches = int(N_patches)
+        self.use_class_conditioning = bool(use_class_conditioning)
+        self.n_prefix_tokens = 1  # start token
+        self.n_condition_tokens = 1 if self.use_class_conditioning else 0
+
+        self.to_latent = nn.Linear(dim_patch, self.dim_model)
+        self.start_token = nn.Parameter(
+            torch.randn(1, 1, self.dim_model) * (self.dim_model ** -0.5)
+        )
+        if self.use_class_conditioning:
+            self.class_token = nn.Embedding(n_classes, self.dim_model)
+        else:
+            self.register_parameter("class_token", None)
+
+        pos_embed_type = positional_embedding.lower()
+        if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
+            raise ValueError(
+                f"Unsupported positional embedding '{positional_embedding}'. "
+                f"Choose from {sorted(self.SUPPORTED_POSITIONAL_EMBEDDINGS)}."
+            )
+        self.positional_embedding = pos_embed_type
+        if self.positional_embedding == "learned":
+            self.position_map = nn.Parameter(torch.randn(self.num_patches, self.dim_model))
+        else:
+            sinusoidal = PointerPlanner._build_sinusoidal_embeddings(self.num_patches, self.dim_model)
+            self.register_buffer("position_map", sinusoidal, persistent=False)
+
+        head_type = str(output_head).lower()
+        if head_type not in {"dot", "linear"}:
+            raise ValueError("output_head must be 'dot' or 'linear'.")
+        self.output_head = head_type
+        if self.output_head == "linear":
+            self.head_norm = nn.RMSNorm(self.dim_model)
+            self.head = nn.Linear(self.dim_model, self.num_patches)
+        else:
+            self.register_module("head_norm", None)
+            self.register_module("head", None)
+
+        ff_hidden = int(self.dim_model * pointer_ff_mult)
+        self.layers = nn.ModuleList(
+            [
+                _CausalSelfAttentionBlock(
+                    dim=self.dim_model,
+                    heads=pointer_n_heads,
+                    ff_hidden=ff_hidden,
+                    dropout=pointer_dropout,
+                )
+                for _ in range(pointer_depth)
+            ]
+        )
+
+    def init_kv_cache(self) -> None:
+        # This planner does not currently use KV caching; method is provided for API symmetry.
+        return None
+
+    def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "learned":
+            return self.position_map[indices]
+        assert self.position_map is not None
+        return self.position_map[indices]
+
+    def _build_causal_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
+        if seq_len <= 0:
+            raise ValueError("Sequence length must be positive for causal masking.")
+        return torch.triu(
+            torch.ones(seq_len, seq_len, device=device, dtype=torch.bool),
+            diagonal=1,
+        )
+
+    def _apply_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.output_head == "linear":
+            assert self.head_norm is not None
+            assert self.head is not None
+            normed = self.head_norm(hidden)
+            return self.head(normed)
+        if self.positional_embedding == "learned":
+            pos_all = self.position_map
+        else:
+            pos_all = self.position_map.to(device=hidden.device, dtype=hidden.dtype)
+        scale = math.sqrt(self.dim_model)
+        return torch.matmul(hidden, pos_all.t()) / scale
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        cache: Any = None,
+        return_attn: bool = False,
+        **_: Any,
+    ) -> Tuple[Categorical, torch.Tensor] | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]:
+        device = history.device
+        B, L = history.shape[0], history.shape[1]
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        candidate_mask = candidate_mask.to(torch.bool)
+        if not torch.all(candidate_mask.any(dim=1)):
+            raise RuntimeError("CausalOrderPlanner received a state with no available actions.")
+
+        if L == 0:
+            history_tokens = history.new_zeros(B, 0, self.dim_model)
+        else:
+            history_proj = self.to_latent(history)
+            safe_idx = history_idx.clamp(min=0)
+            pos = self._positional_lookup(safe_idx).to(dtype=history_proj.dtype, device=history_proj.device)
+            history_tokens = history_proj + pos
+            history_tokens = torch.where(
+                history_mask.unsqueeze(-1),
+                history_tokens,
+                torch.zeros_like(history_tokens),
+            )
+
+        start = self.start_token.to(device=device, dtype=history_tokens.dtype)
+        start = start.expand(B, 1, -1)
+
+        tokens = [start]
+        token_mask = [torch.ones(B, 1, device=device, dtype=torch.bool)]
+        if condition is not None and self.use_class_conditioning:
+            class_emb = self.class_token(condition).unsqueeze(1)
+            tokens.insert(0, class_emb)
+            token_mask.insert(0, torch.ones(B, 1, device=device, dtype=torch.bool))
+
+        tokens.append(history_tokens)
+        token_mask.append(history_mask)
+        tokens_cat = torch.cat(tokens, dim=1)
+        token_mask_cat = torch.cat(token_mask, dim=1)
+
+        causal_mask = self._build_causal_mask(tokens_cat.size(1), device=device)
+        padding_mask = ~token_mask_cat
+
+        attn_records: Optional[List[Intermediates]] = [] if return_attn else None
+        x = tokens_cat
+        for layer in self.layers:
+            x, attn = layer(
+                x,
+                attn_mask=causal_mask,
+                key_padding_mask=padding_mask,
+                return_attn=return_attn,
+            )
+            if return_attn and attn_records is not None:
+                attn_records.append(attn)
+
+        token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
+        last_indices = (token_lengths - 1).long()
+        batch_idx = torch.arange(B, device=device)
+        last_hidden = x[batch_idx, last_indices]
+
+        logits = self._apply_head(last_hidden)
+        mask_fill = torch.finfo(logits.dtype).min
+        logits = logits.masked_fill(~candidate_mask, mask_fill)
+
+        dist = Categorical(logits=logits)
+        value = logits.new_zeros(B)
+
+        if return_attn:
+            snapshot = PointerAttentionSnapshot(
+                attn_layers=attn_records or [],
+                history_indices=history_idx.detach().clone(),
+                query_positions=last_indices.detach().clone(),
+            )
+            return dist, value, snapshot
+        return dist, value
+
+    def sequence_logits(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Return per-step logits for the full history sequence.
+
+        The logits at step t are computed from the hidden state at the
+        corresponding causal position (start token for t=0, history token t-1
+        for t>0).
+        """
+        device = history.device
+        B, L = history.shape[0], history.shape[1]
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        if L == 0:
+            return history.new_empty(B, 0, self.num_patches)
+
+        history_proj = self.to_latent(history)
+        safe_idx = history_idx.clamp(min=0)
+        pos = self._positional_lookup(safe_idx).to(dtype=history_proj.dtype, device=history_proj.device)
+        history_tokens = history_proj + pos
+        history_tokens = torch.where(
+            history_mask.unsqueeze(-1),
+            history_tokens,
+            torch.zeros_like(history_tokens),
+        )
+
+        start = self.start_token.to(device=device, dtype=history_tokens.dtype)
+        start = start.expand(B, 1, -1)
+
+        tokens = [start]
+        token_mask = [torch.ones(B, 1, device=device, dtype=torch.bool)]
+        has_class = condition is not None and self.use_class_conditioning
+        if has_class:
+            class_emb = self.class_token(condition).unsqueeze(1)
+            tokens.insert(0, class_emb)
+            token_mask.insert(0, torch.ones(B, 1, device=device, dtype=torch.bool))
+
+        tokens.append(history_tokens)
+        token_mask.append(history_mask)
+        tokens_cat = torch.cat(tokens, dim=1)
+        token_mask_cat = torch.cat(token_mask, dim=1)
+
+        causal_mask = self._build_causal_mask(tokens_cat.size(1), device=device)
+        padding_mask = ~token_mask_cat
+
+        x = tokens_cat
+        for layer in self.layers:
+            x, _ = layer(
+                x,
+                attn_mask=causal_mask,
+                key_padding_mask=padding_mask,
+                return_attn=False,
+            )
+
+        start_pos = 1 if has_class else 0
+        step_positions = torch.arange(L, device=device) + start_pos
+        step_hidden = x[:, step_positions]
+
+        logits = self._apply_head(step_hidden)
+        return logits
+
     
 class RandomPlanner(nn.Module):
     """ Planner that selects patches uniformly at random.
@@ -291,10 +617,10 @@ class RandomPlanner(nn.Module):
 class LegacyPointerPolicy(nn.Module):
     """Pointer policy that assumes a single learned query (original behavior)."""
 
-    def __init__(self, d=256, N_patches=None):
+    def __init__(self, d=256, N_patches=None, use_value_head: bool = False):
         super().__init__()
         self.logit_head = nn.Linear(d, N_patches)   # per-candidate score
-        self.value_head = nn.Linear(d, 1)   # state-value
+        self.value_head = nn.Linear(d, 1) if use_value_head else None   # state-value
 
     def forward(self, cand_feats, mask):
         """
@@ -311,7 +637,10 @@ class LegacyPointerPolicy(nn.Module):
             raise RuntimeError("LegacyPointerPolicy expects a single query.")
         logits = logits.squeeze(1)  # (B, N_patches)
         dist = Categorical(logits=logits)
-        value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
+        if self.value_head is not None:
+            value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
+        else:
+            value = cand_feats.new_zeros(cand_feats.shape[0])
         return dist, value
 
 
@@ -344,13 +673,16 @@ class LegacyPointerPlanner(nn.Module):
             ff_mult=pointer_ff_mult,
             dropout=pointer_dropout,
             flash=pointer_flash,
+            causal=False,
         )
-        self.pointer_policy = LegacyPointerPolicy(d=pointer_d, N_patches=N_patches)
+        self.pointer_policy = LegacyPointerPolicy(d=pointer_d, N_patches=N_patches, use_value_head=False)
 
         self.mask_token = nn.Parameter(
             torch.randn(1, 1, pointer_d) * (pointer_d ** -0.5)
         )
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.n_prefix_tokens = 0
+        self.n_condition_tokens = 1 if self.use_class_conditioning else 0
         if self.use_class_conditioning:
             self.class_token = nn.Embedding(n_classes, pointer_d)
         else:

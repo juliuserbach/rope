@@ -1,4 +1,4 @@
-_target_: src.policy.PointerPlanner
+_target_: src.policy.CausalOrderPlanner
 pointer_d: 64
 pointer_depth: 2
 pointer_n_heads: 6

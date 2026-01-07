@@ -32,7 +32,7 @@ val:
     mnist_resize: 28
     deterministic_eval: true
   loader:
-    batch_size: ${trainer.batch_size}
+    batch_size: 512
     shuffle: false
     drop_last: false
     num_workers: ${trainer.num_workers}
