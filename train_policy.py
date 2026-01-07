@@ -1,5 +1,5 @@
 """
-Hydra-driven training entry point for the pointer-based policy using PPO.
+Hydra-driven training entry point for the pointer-based policy using GRPO.
 
 Run example:
     python train_policy.py generator_checkpoint=/path/to/checkpoint.pt freeze_generator=true
@@ -8,6 +8,7 @@ Run example:
 from __future__ import annotations
 
 import time
+import os
 import math
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
@@ -15,10 +16,11 @@ from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 import hydra
 from hydra.utils import get_class, instantiate, to_absolute_path
 from omegaconf import DictConfig, OmegaConf
-
 import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+import torch.distributed as dist
 from torchvision import transforms
 from torchvision.utils import save_image
 import wandb
@@ -29,7 +31,7 @@ from src.env import Environment
 from src.policy import PointerPlanner
 from src.visualization import save_attention_heatmap
 from src.logging_utils import log_gradients_to_wandb
-from src.utils import decode, fill_sudoku_patches
+from src.utils import decode, prefill_sudoku_history
 from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
 
@@ -40,6 +42,21 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def setup_distributed() -> Tuple[bool, int, int, int]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size <= 1:
+        return False, 0, 1, 0
+    if not dist.is_initialized():
+        dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    return True, rank, world_size, local_rank
+
+
+def is_rank0(rank: int) -> bool:
+    return rank == 0
 
 
 def load_pretrained_generator(
@@ -103,6 +120,9 @@ def build_dataloader(
     batch_size: int,
     num_workers: int,
     split: str = "train",
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> DataLoader:
     """
     Build a dataloader either by instantiating the structured Hydra config
@@ -125,7 +145,18 @@ def build_dataloader(
             loader_kwargs["collate_fn"] = collate_fn
 
         loader_kwargs.setdefault("batch_size", batch_size)
-        loader_kwargs.setdefault("shuffle", True)
+        if distributed and split == "train":
+            sampler = DistributedSampler(
+                dataset,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                drop_last=True,
+            )
+            loader_kwargs["sampler"] = sampler
+            loader_kwargs["shuffle"] = False
+        else:
+            loader_kwargs.setdefault("shuffle", True)
         loader_kwargs.setdefault("drop_last", True)
         loader_kwargs.setdefault("num_workers", num_workers)
         loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
@@ -162,56 +193,140 @@ def build_dataloader(
     except TypeError:
         dataset = dataset_cls(data_root=root_path, **dataset_kwargs)
 
+    if distributed and split == "train":
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=shuffle_flag,
+            drop_last=True,
+        )
+        shuffle_flag = False
+    else:
+        sampler = None
+
     return DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=shuffle_flag,
+        sampler=sampler,
         num_workers=num_workers,
         drop_last=True,
         pin_memory=torch.cuda.is_available(),
     )
 
 
-def compute_gae(
-    rewards: Tensor,
-    values: Tensor,
-    dones: Tensor,
-    gamma: float,
-    gae_lambda: float,
-) -> Tuple[Tensor, Tensor]:
+def compute_group_advantages(
+    returns: Tensor,
+    group_size: int,
+    eps: float = 1e-5,
+) -> Tensor:
     """
-    rewards, values, dones: shape (T, B)
-    Returns: advantages, returns (both (T, B))
+    Compute group-relative, zero-mean/unit-std advantages over the batch.
+    returns: (B,)
+    group_size: number of samples per group; last group can be smaller.
     """
-    T, B = rewards.shape
-    values_ext = torch.cat(
-        [values, torch.zeros(1, B, device=values.device, dtype=values.dtype)],
-        dim=0,
-    )
-    advantages = torch.zeros_like(values)
-    gae = torch.zeros(B, device=values.device, dtype=values.dtype)
-
-    for t in reversed(range(T)):
-        mask = 1.0 - dones[t].float()
-        delta = rewards[t] + gamma * values_ext[t + 1] * mask - values_ext[t]
-        gae = delta + gamma * gae_lambda * mask * gae
-        advantages[t] = gae
-
-    returns = advantages + values
-    return advantages, returns
-
-
-def explained_variance(y_true: Tensor, y_pred: Tensor) -> Tensor:
-    """1 - var(y - y_pred) / var(y); returns 0 if var(y) == 0."""
-    var_y = torch.var(y_true)
-    if torch.isnan(var_y) or var_y < 1e-8:
-        return torch.tensor(0.0, device=y_true.device, dtype=y_true.dtype)
-    return 1.0 - torch.var(y_true - y_pred) / var_y
+    B = returns.shape[0]
+    if group_size <= 0:
+        group_size = B
+    advantages = torch.zeros_like(returns)
+    start = 0
+    while start < B:
+        end = min(start + group_size, B)
+        group = returns[start:end]
+        mean = group.mean()
+        std = group.std(unbiased=False).clamp_min(eps)
+        advantages[start:end] = (group - mean) / std
+        start = end
+    return advantages
 
 
 def sample_permutations(batch_size: int, num_patches: int, device: torch.device) -> torch.Tensor:
     """Return a batch of random patch permutations (B, N)."""
     return torch.argsort(torch.rand(batch_size, num_patches, device=device), dim=-1)
+
+
+def _maybe_encode_patches(
+    combo: CombinedGenerator,
+    images: Tensor,
+    *,
+    online_encoding: bool,
+    vae: Optional[AutoencoderKL],
+    vae_scale_factor: float,
+) -> Tensor:
+    if not online_encoding:
+        return images.to(device=combo.device, dtype=combo.dtype)
+    if vae is None:
+        raise ValueError("online encoding requested but no VAE was provided.")
+    vae_device = next(vae.parameters()).device
+    vae_dtype = next(vae.parameters()).dtype
+    encoded = vae.encode(images.to(device=vae_device, dtype=vae_dtype)).sample()
+    return (encoded * vae_scale_factor).to(device=combo.device, dtype=combo.dtype)
+
+
+def build_prefill_state(
+    combo: CombinedGenerator,
+    *,
+    images: Tensor,
+    given_numbers: Optional[int | List[int] | Tuple[int, int]],
+    online_encoding: bool,
+    vae: Optional[AutoencoderKL],
+    vae_scale_factor: float,
+    condition: Optional[Tensor],
+    include_canvas: bool = False,
+) -> Tuple[Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]], Optional[Tensor]]:
+    """Prepare a CombinedGenerator state with optional Sudoku givens prefilled."""
+    batch_size = images.shape[0]
+    base_state = combo.create_state(batch_size, condition=condition)
+    _, _, _, _, condition_tensor = base_state
+    if not given_numbers:
+        return base_state, None
+
+    given_value: int
+    if isinstance(given_numbers, (list, tuple)):
+        if len(given_numbers) != 2:
+            raise ValueError("given_numbers range must have exactly two bounds.")
+        low, high = int(given_numbers[0]), int(given_numbers[1])
+        given_value = int(torch.randint(low, high + 1, (1,), device=combo.device).item())
+    else:
+        given_value = int(given_numbers)
+
+    patch_source = _maybe_encode_patches(
+        combo,
+        images,
+        online_encoding=online_encoding,
+        vae=vae,
+        vae_scale_factor=vae_scale_factor,
+    )
+    patch_tokens = combo.generator.patchify(patch_source.contiguous(), combo.patch_size)
+    history, history_idx, _, mask = prefill_sudoku_history(
+        patch_tokens=patch_tokens,
+        num_given=given_value,
+        img_size=combo.height,
+        patch_size=combo.patch_size,
+        device=combo.device,
+        require_uniform=True,
+    )
+    if history.shape[1] == 0:
+        return base_state, None
+
+    history_latent = combo.generator.to_latent(history)
+
+    prefill_state = (history, history_latent, history_idx, mask, condition_tensor)
+    canvas = None
+    if include_canvas:
+        canvas = torch.ones(
+            batch_size,
+            combo.num_patches,
+            combo.dim_patch,
+            device=combo.device,
+            dtype=combo.dtype,
+        )
+        valid_mask = history_idx >= 0
+        if valid_mask.any():
+            batch_idx, step_idx = valid_mask.nonzero(as_tuple=True)
+            canvas[batch_idx, history_idx[batch_idx, step_idx]] = history[batch_idx, step_idx]
+    return prefill_state, canvas
 
 
 @torch.no_grad()
@@ -231,8 +346,6 @@ def evaluate_policy_metrics(
     given_sudoku_numbers: Optional[list[Any]],
     online_encoding: bool,
     latent_mode: bool,
-    image_size: int,
-    patch_size: int,
     num_classes: Optional[int],
 ) -> Dict[str, float]:
     """
@@ -300,56 +413,16 @@ def evaluate_policy_metrics(
                 labels_tensor = None
                 if labels is not None and hasattr(labels, "to"):
                     labels_tensor = labels.to(device=device, dtype=torch.long)
-                if not isinstance(given_numbers, int):
-                    given_numbers_value = int(
-                        torch.randint(given_numbers[0], given_numbers[1] + 1, (1,), device=device).item()
-                    )
-                else:
-                    given_numbers_value = given_numbers
 
-                patch_source = images
-                if online_encoding and vae is not None:
-                    vae_device = next(vae.parameters()).device
-                    vae_dtype = next(vae.parameters()).dtype
-                    encoded = vae.encode(images.to(device=vae_device, dtype=vae_dtype)).sample()
-                    patch_source = (encoded * vae_scale_factor).to(device=combo.device, dtype=combo.dtype)
-
-                patch_tokens = combo.generator.patchify(patch_source.contiguous(), patch_size)
-                num_patches = patch_tokens.size(1)
-                perm = sample_permutations(batch_size, num_patches, device=device)
-
-                prefilled: torch.Tensor | None = None
-                prefill_counts = torch.zeros(batch_size, device=device, dtype=torch.long)
-                if given_numbers is not None:
-                    prefilled, perm, prefill_counts = fill_sudoku_patches(
-                        patch_tokens=patch_tokens,
-                        permuation=perm,
-                        device=device,
-                        given_patches=given_numbers_value,
-                        img_size=image_size,
-                        patch_size=patch_size,
-                    )
-
-                if not torch.all(prefill_counts == prefill_counts[0]):
-                    raise ValueError("Prefill counts must be uniform across the batch.")
-                count_int = int(prefill_counts[0].item())
-
-                if count_int > 0:
-                    if prefilled is None:
-                        raise RuntimeError("Prefilled patches missing despite nonzero givens.")
-                    history = prefilled[:, :count_int, :]
-                    history_idx = perm[:, :count_int]
-                    history_latent = combo.generator.to_latent(history)
-                    mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
-                    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-                    mask[batch_indices, history_idx] = False
-                else:
-                    history = patch_tokens.new_zeros(batch_size, 0, combo.dim_patch)
-                    history_latent = history.new_zeros(batch_size, 0, combo.dim_latent)
-                    history_idx = perm[:, :0]
-                    mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
-
-                initial_state = (history, history_latent, history_idx, mask, labels_tensor)
+                initial_state, _ = build_prefill_state(
+                    combo,
+                    images=images,
+                    given_numbers=given_numbers,
+                    online_encoding=online_encoding,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    condition=labels_tensor,
+                )
                 generated, _, _, _ = combo.sample(
                     batch_size=batch_size,
                     greedy=greedy_sampling,
@@ -387,6 +460,7 @@ def evaluate_policy_metrics(
 def _stack_padded_histories(
     histories: List[Tensor],
     history_indices: List[Tensor],
+    history_masks_list: Optional[List[Tensor]] = None,
     *,
     dim_patch: int,
     device: torch.device,
@@ -430,11 +504,13 @@ def _stack_padded_histories(
             continue
         history_tensor[t, :, :length] = hist_t.to(device)
         history_idx_tensor[t, :, :length] = idx_t.to(device=device, dtype=torch.long)
-        history_mask[t, :, :length] = True
+        if history_masks_list is not None and t < len(history_masks_list):
+            mask_t = history_masks_list[t].to(device=device, dtype=torch.bool)
+            history_mask[t, :, :length] = mask_t
+        else:
+            history_mask[t, :, :length] = True
 
     return history_tensor, history_idx_tensor, history_mask
-
-
 
 
 def render_policy_rollout(
@@ -474,11 +550,9 @@ def render_policy_rollout(
         Optional[Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]],
         Optional[Tensor],
     ]:
-        if (
-            given_sudoku_numbers is None
-            or givens_batch is None
-        ):
+        if not given_sudoku_numbers or givens_batch is None:
             return None, None
+
         givens_images, _ = givens_batch
         if givens_images is None:
             return None, None
@@ -489,57 +563,16 @@ def render_policy_rollout(
             images_src = images_src.repeat(repeats, 1, 1, 1)
         images_src = images_src[:batch_size]
 
-        if online_encoding:
-            if vae is None:
-                raise ValueError("online encoding requires a VAE for givens prefill.")
-            vae_device = next(vae.parameters()).device
-            vae_dtype = next(vae.parameters()).dtype
-            with torch.no_grad():
-                encoded = vae.encode(images_src.to(device=vae_device, dtype=vae_dtype)).sample() * vae_scale_factor
-            patch_source = encoded.to(device=device, dtype=combo.dtype)
-        else:
-            patch_source = images_src.to(device=device, dtype=combo.dtype)
-
-        patch_tokens = combo.generator.patchify(
-            patch_source.contiguous(),
-            combo.patch_size,
+        return build_prefill_state(
+            combo,
+            images=images_src,
+            given_numbers=given_sudoku_numbers,
+            online_encoding=online_encoding,
+            vae=vae,
+            vae_scale_factor=vae_scale_factor,
+            condition=labels,
+            include_canvas=True,
         )
-        permutation = sample_permutations(batch_size, combo.num_patches, device=device)
-        prefilled, permutation, num_prefill = fill_sudoku_patches(
-            patch_tokens=patch_tokens,
-            permuation=permutation,
-            device=device,
-            given_patches=given_sudoku_numbers,
-            img_size=combo.height,
-            patch_size=combo.patch_size,
-        )
-        if isinstance(num_prefill, torch.Tensor):
-            max_prefill = int(num_prefill.max().item())
-            min_prefill = int(num_prefill.min().item())
-            if max_prefill != min_prefill:
-                raise ValueError("Non-uniform givens per batch are not supported in prefill state.")
-            num_prefill = max_prefill
-        if num_prefill <= 0:
-            return None, None
-
-        history = prefilled[:, :num_prefill, :]
-        history_idx = permutation[:, :num_prefill]
-        history_latent = combo.generator.to_latent(history)
-
-        mask = torch.ones(batch_size, combo.num_patches, dtype=torch.bool, device=device)
-        batch_idx = torch.arange(batch_size, device=device).unsqueeze(1)
-        mask[batch_idx, history_idx] = False
-
-        state = (history, history_latent, history_idx, mask, labels)
-        canvas = torch.ones(
-            batch_size,
-            combo.num_patches,
-            combo.dim_patch,
-            device=device,
-            dtype=combo.dtype,
-        )
-        canvas[batch_idx, history_idx] = history
-        return state, canvas
 
     prefill_state, prefill_canvas = _prepare_prefill_state()
 
@@ -768,246 +801,221 @@ def collect_episode(
     policy: PointerPlanner,
     device: torch.device,
     given_ratio: float = 0.0,
+    group_size: int = 1,
 ) -> Dict[str, Any]:
     
-    state = env.reset(given_ratio=given_ratio)
-    batch_size = state["mask"].shape[0]
-    initial_condition = state.get("condition")
-    has_condition = initial_condition is not None
-    done_mask = state.get("done_mask")
-    if done_mask is None:
-        done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
+    # Reset environment
+    state = env.reset(given_ratio=given_ratio, group_size=group_size)
 
+    # trajectory storage
     histories: List[Tensor] = []
     history_indices: List[Tensor] = []
+    history_masks: List[Tensor] = []
     masks: List[Tensor] = []
+    active_masks: List[Tensor] = []
+    conditions: List[Tensor] = []
     actions: List[Tensor] = []
     log_probs: List[Tensor] = []
-    values: List[Tensor] = []
     rewards: List[Tensor] = []
     dones: List[Tensor] = []
-    conditions: List[Tensor] = []
-    diffusion_losses: List[Tensor] = []
-    active_masks: List[Tensor] = []
+    valids: List[Tensor] = []
 
-    policy_cache = policy.init_kv_cache()
+
     start_t = int(given_ratio * env.seq_len)
+
     for t in range(start_t, env.seq_len):
+        history = state["history"]          # (B, t, dim_patch)
+        history_idx = state["history_idx"]  # (B, t)
+        mask = state["mask"]                # (B, N)
+        condition = state.get("condition")  # (B,) or None
+        history_mask = state.get("history_mask")
         done_mask = state.get("done_mask")
         if done_mask is None:
-            done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
-        if done_mask.all():
-            break
-
-        history = state["history"].to(device)
-        history_idx = state["history_idx"].to(device=device, dtype=torch.long)
-        mask = (state["mask"] > 0).to(device)
-        condition_tensor = state.get("condition")
-        if has_condition:
-            if condition_tensor is None:
-                raise ValueError("Policy expected class labels but received None from the environment.")
-            condition = condition_tensor.to(device=device, dtype=torch.long)
-        else:
-            condition = None
-
+            done_mask = torch.zeros(history.shape[0], device=history.device, dtype=torch.bool)
         active_mask = ~done_mask
-        active_masks.append(active_mask.detach())
 
-        # Collect rollouts without tracking autograd to avoid storing large policy activations.
-        with torch.no_grad():
-            dist, value = policy(history, history_idx, mask, condition, cache=policy_cache)
+        # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
+        histories.append(history.detach().clone())
+        history_indices.append(history_idx.detach().clone())
+        masks.append(mask.detach().clone())
+        active_masks.append(active_mask.detach().clone())
+        if history_mask is not None:
+            history_masks.append(history_mask.detach().clone())
+        if condition is not None:
+            conditions.append(condition.detach().clone())
 
-        action = dist.sample()
-        log_prob = dist.log_prob(action)
-        if done_mask.any():
-            action = torch.where(done_mask, torch.zeros_like(action), action)
-            log_prob = torch.where(done_mask, torch.zeros_like(log_prob), log_prob)
-            value = torch.where(done_mask, torch.zeros_like(value), value)
+        policy_out = policy(
+            history,
+            history_idx,
+            mask,
+            condition,
+        )
+        if isinstance(policy_out, tuple):
+            dist = policy_out[0]
+        else:
+            dist = policy_out
+        action = dist.sample()  # (B, dim_patch)
+        log_prob = dist.log_prob(action)  # (B,)
 
-        next_state, reward, done, diffusion_loss = env.step(state, action, t)
-        reward_tensor = reward.to(device, dtype=torch.float32)
+        next_state, reward, done, _ = env.step(state, action, t)
 
-        histories.append(history.detach())
-        history_indices.append(history_idx.detach())
-        masks.append(mask.detach())
         actions.append(action.detach())
         log_probs.append(log_prob.detach())
-        values.append(value.detach())
-        rewards.append(reward_tensor.detach())
-        step_done_mask = next_state.get("done_mask")
-        if step_done_mask is None:
-            step_done_mask = torch.full((batch_size,), bool(done), device=device, dtype=torch.bool)
-        dones.append(step_done_mask.detach())
-        if has_condition and isinstance(condition, torch.Tensor):
-            conditions.append(condition.detach())
-        if diffusion_loss is not None:
-            diffusion_losses.append(diffusion_loss)
+        rewards.append(reward.detach())
+        dones.append(next_state["done_mask"].detach())
+        valids.append(next_state["valid"].detach())
 
         state = next_state
-        if done or step_done_mask.all():
-            break
 
     trajectory = {
         "histories": histories,
         "history_idx": history_indices,
+        "history_masks": history_masks,
         "masks": masks,
+        "active": torch.stack(active_masks),  # (T, B) active before each action
         "actions": torch.stack(actions),      # (T, B)
         "log_probs": torch.stack(log_probs),  # (T, B)
-        "values": torch.stack(values),        # (T, B)
         "rewards": torch.stack(rewards),      # (T, B)
         "dones": torch.stack(dones),          # (T, B) per-sample termination mask
-        "active": torch.stack(active_masks),  # (T, B) mask of samples active before the step
-        "conditions": torch.stack(conditions) if has_condition else None,
-        "diffusion_losses": diffusion_losses if diffusion_losses else None,
+        "valids": torch.stack(valids),        # (T, B) validity after each action
     }
+    if conditions:
+        trajectory["conditions"] = torch.stack(conditions)
+    final_history = state.get("history")
+    final_history_idx = state.get("history_idx")
+    final_history_mask = state.get("history_mask")
+    if final_history is not None and final_history_idx is not None:
+        trajectory["history_full"] = final_history.detach().clone()
+        trajectory["history_idx_full"] = final_history_idx.detach().clone()
+        if final_history_mask is not None:
+            trajectory["history_mask_full"] = final_history_mask.detach().clone()
+    final_condition = state.get("condition")
+    if final_condition is not None:
+        trajectory["condition"] = final_condition.detach().clone()
+    trajectory["given_ratio"] = env.given_ratio.detach().clone()
+    final_valid = state.get("valid")
+    if final_valid is not None:
+        trajectory["final_valid"] = final_valid.detach().clone()
+    trajectory["start_t"] = start_t
     return trajectory
 
 
-def ppo_update(
+
+def grpo_update(
     policy: PointerPlanner,
     optimiser: torch.optim.Optimizer,
     trajectory: Dict[str, Any],
     advantages: Tensor,
-    returns: Tensor,
-    ppo_cfg: DictConfig,
+    grpo_cfg: DictConfig,
     dim_patch: int,
 ) -> Dict[str, float]:
-    actions: Tensor = trajectory["actions"]        # (T, B)
+    actions: Tensor = trajectory["actions"]         # (T, B)
     old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
-    value_preds: Tensor = trajectory["values"]     # (T, B)
-    histories: List[Tensor] = trajectory["histories"]
-    history_indices: List[Tensor] = trajectory["history_idx"]
     masks: List[Tensor] = trajectory["masks"]
-    conditions_tensor = trajectory.get("conditions")
-    has_condition = conditions_tensor is not None
 
     T, batch_size = actions.shape
-    total_steps = T * batch_size
+    device = actions.device
 
-    actions_flat = actions.reshape(total_steps)
-    old_log_flat = old_log_probs.reshape(total_steps).detach()
-    adv_flat = advantages.reshape(total_steps).detach()
-    ret_flat = returns.reshape(total_steps).detach()
-    value_flat = value_preds.reshape(total_steps).detach()
-    condition_flat = (
-        conditions_tensor.reshape(total_steps).to(actions_flat.device, dtype=torch.long)
-        if has_condition
-        else None
-    )
+    candidate_masks = torch.stack(masks, dim=0).to(device=device, dtype=torch.bool)
+    history_full = trajectory.get("history_full")
+    history_idx_full = trajectory.get("history_idx_full")
+    if history_full is None or history_idx_full is None:
+        raise ValueError("Trajectory is missing final history for sequence GRPO update.")
+    history_full = history_full.to(device=device)
+    history_idx_full = history_idx_full.to(device=device)
+    history_mask_full = trajectory.get("history_mask_full")
+    if history_mask_full is not None:
+        history_mask_full = history_mask_full.to(device=device)
 
-    mask_tensor = torch.stack(masks, dim=0).to(actions_flat.device)
-    mask_flat = (mask_tensor > 0).reshape(total_steps, mask_tensor.shape[-1])
-    history_tensor, history_idx_tensor, history_mask_tensor = _stack_padded_histories(
-        histories,
-        history_indices,
-        dim_patch=dim_patch,
-        device=actions_flat.device,
-    )
+    condition = trajectory.get("condition")
+    if condition is None:
+        conditions_tensor = trajectory.get("conditions")
+        if conditions_tensor is not None and conditions_tensor.numel() > 0:
+            condition = conditions_tensor[0]
+    if condition is not None:
+        condition = condition.to(device=device, dtype=torch.long)
+
     active_mask_tensor: Tensor = trajectory.get("active")
     if active_mask_tensor is None:
-        active_flat = torch.ones_like(actions_flat, dtype=torch.bool)
+        active_mask = torch.ones_like(actions, dtype=torch.bool, device=device)
     else:
-        active_flat = active_mask_tensor.reshape(total_steps).to(actions_flat.device, dtype=torch.bool)
-    active_indices = torch.nonzero(active_flat, as_tuple=False).squeeze(-1)
-    total_active = active_indices.numel()
-    if total_active == 0:
-        return stats
+        active_mask = active_mask_tensor.to(device=device, dtype=torch.bool)
 
-    # restrict to active transitions (samples that were alive before the step)
-    actions_flat = actions_flat[active_indices]
-    old_log_flat = old_log_flat[active_indices]
-    adv_flat = adv_flat[active_indices]
-    ret_flat = ret_flat[active_indices]
-    value_flat = value_flat[active_indices]
-    if has_condition and condition_flat is not None:
-        condition_flat = condition_flat[active_indices]
-    mask_flat = mask_flat[active_indices]
-
-    # map active indices back to (t, b)
-    active_t = active_indices // batch_size
-    active_b = active_indices % batch_size
-
-    mb_size = int(ppo_cfg.minibatch_size)
-    clip_coef = float(ppo_cfg.clip_coef)
-    vf_clip_coef = getattr(ppo_cfg, "vf_clip_coef", clip_coef)
-    ent_coef = float(ppo_cfg.entropy_coef)
-    vf_coef = float(ppo_cfg.value_coef)
-    max_grad_norm = float(ppo_cfg.max_grad_norm)
+    clip_coef = float(grpo_cfg.clip_coef)
+    ent_coef = float(grpo_cfg.entropy_coef)
+    max_grad_norm = float(grpo_cfg.max_grad_norm)
 
     stats = {
         "policy_loss": 0.0,
-        "value_loss": 0.0,
         "entropy": 0.0,
         "approx_kl": 0.0,
         "clipfrac": 0.0,
+        "grad_norm": 0.0,
         "updates": 0,
     }
 
-    for _ in range(int(ppo_cfg.ppo_epochs)):
-        permutation = torch.randperm(total_active, device=actions_flat.device)
-        for start in range(0, total_active, mb_size):
-            mb_idx = permutation[start : start + mb_size]
-            if mb_idx.numel() == 0:
-                continue
+    total_active = int(active_mask.sum().item())
+    if total_active == 0:
+        return stats
 
-            t_indices = active_t[mb_idx]
-            b_indices = active_b[mb_idx]
+    if not hasattr(policy, "sequence_logits"):
+        raise TypeError(
+            "Sequence GRPO update requires a causal policy with sequence_logits()."
+        )
 
-            history_batch = history_tensor[t_indices, b_indices]
-            history_idx_batch = history_idx_tensor[t_indices, b_indices]
-            history_mask_batch = history_mask_tensor[t_indices, b_indices]
-            mask_batch = mask_flat[mb_idx].to(actions_flat.device)
-            action_mb = actions_flat[mb_idx]
-            old_log_mb = old_log_flat[mb_idx]
-            adv_mb = adv_flat[mb_idx]
-            ret_mb = ret_flat[mb_idx]
-            value_prev_mb = value_flat[mb_idx]
-            condition_mb = condition_flat[mb_idx] if has_condition else None
+    logits = policy.sequence_logits(
+        history_full,
+        history_idx_full,
+        condition,
+        history_mask=history_mask_full,
+    )
+    if logits.ndim != 3:
+        raise ValueError("sequence_logits must return (B, T, N) logits.")
+    if logits.shape[1] < T:
+        raise ValueError(
+            "Sequence logits shorter than action sequence; check history length."
+        )
+    if logits.shape[1] > T:
+        logits = logits[:, -T:]
+    logits = logits.transpose(0, 1)  # (T, B, N)
+    if logits.shape[0] != candidate_masks.shape[0]:
+        raise ValueError("Candidate masks do not align with sequence logits.")
 
-            dist_mb, value_mb = policy(
-                history_batch,
-                history_idx_batch,
-                mask_batch,
-                condition_mb,
-                history_mask=history_mask_batch,
-            )
-            logprob_mb = dist_mb.log_prob(action_mb)
-            entropy_mb = dist_mb.entropy().mean()
+    mask_fill = torch.finfo(logits.dtype).min
+    logits = logits.masked_fill(~candidate_masks, mask_fill)
 
-            ratio = torch.exp(logprob_mb - old_log_mb)
-            clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-            policy_loss = -torch.min(ratio * adv_mb, clipped_ratio * adv_mb).mean()
+    # active_flat = active_mask.reshape(-1)
+    logits_flat = logits.reshape(-1, logits.shape[-1])
+    actions_flat = actions.reshape(-1)
+    old_log_flat = old_log_probs.reshape(-1).detach()
+    adv_flat = advantages.reshape(-1).detach()
 
-            if vf_clip_coef is not None and vf_clip_coef > 0.0:
-                v_clipped = value_prev_mb + (value_mb - value_prev_mb).clamp(-vf_clip_coef, vf_clip_coef)
-                v_loss_unclipped = (value_mb - ret_mb).pow(2)
-                v_loss_clipped = (v_clipped - ret_mb).pow(2)
-                value_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
-            else:
-                value_loss = 0.5 * (value_mb - ret_mb).pow(2).mean()
+    log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
+    logprob = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
+    entropy_flat = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
 
-            loss = policy_loss + vf_coef * value_loss - ent_coef * entropy_mb
+    ratio = torch.exp(logprob - old_log_flat)
+    clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+    policy_loss = -torch.min(ratio * adv_flat, clipped_ratio * adv_flat).mean()
+    entropy = entropy_flat.mean()
 
-            optimiser.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
-            optimiser.step()
+    loss = policy_loss - ent_coef * entropy
 
-            with torch.no_grad():
-                approx_kl = (old_log_mb - logprob_mb).mean().clamp_min(0.0)
-                clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
+    optimiser.zero_grad()
+    loss.backward()
+    grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
+    optimiser.step()
 
-            stats["policy_loss"] += policy_loss.item()
-            stats["value_loss"] += value_loss.item()
-            stats["entropy"] += entropy_mb.item()
-            stats["approx_kl"] += approx_kl.item()
-            stats["clipfrac"] += clip_fraction.item()
-            stats["updates"] += 1
+    with torch.no_grad():
+        approx_kl = (old_log_flat - logprob).mean().clamp_min(0.0)
+        clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
 
-    if stats["updates"] > 0:
-        scale = 1.0 / stats["updates"]
-        for key in ("policy_loss", "value_loss", "entropy", "approx_kl", "clipfrac"):
-            stats[key] *= scale
+    stats["policy_loss"] = policy_loss.item()
+    stats["entropy"] = entropy.item()
+    stats["approx_kl"] = approx_kl.item()
+    stats["clipfrac"] = clip_fraction.item()
+    stats["grad_norm"] = float(grad_norm)
+    stats["updates"] = 1
     return stats
 
 
@@ -1018,12 +1026,17 @@ def main(cfg: DictConfig) -> None:
     if cfg.generator_checkpoint in (None, "???"):
         raise ValueError("Set `generator_checkpoint` to a pretrained checkpoint path.")
 
+    distributed, rank, world_size, local_rank = setup_distributed()
     device_str = cfg.run.device
     if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
         device_str = "cpu"
-    device = torch.device(device_str)
+    if distributed and device_str.startswith("cuda"):
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device(device_str)
 
-    set_seed(int(cfg.run.seed))
+    set_seed(int(cfg.run.seed) + rank)
 
     checkpoint_path = Path(to_absolute_path(str(cfg.generator_checkpoint)))
     generator, generator_cfg = load_pretrained_generator(
@@ -1039,16 +1052,15 @@ def main(cfg: DictConfig) -> None:
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
     img_chs = int(generator_cfg["img_chs"])
-    dim_latent = int(generator_cfg["dim_latent"])
     num_patches = (image_size // patch_size) ** 2
     dim_patch = patch_size * patch_size * img_chs
     n_classes = int(generator_cfg["n_classes"])
     use_class_conditioning = bool(generator_cfg.get("use_class_conditioning", True))
 
     grid_side = int(math.isqrt(num_patches))
-    log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
-    latent_mode = bool(getattr(cfg.env, "latent", False))
-    online_encoding = bool(getattr(cfg.trainer, "online_encoding", False))
+    log_attention_heatmaps = bool(cfg.trainer.log_attention_heatmaps)
+    latent_mode = bool(cfg.env.latent)
+    online_encoding = bool(cfg.trainer.online_encoding)
 
     dataloader = build_dataloader(
         cfg.data,
@@ -1056,11 +1068,14 @@ def main(cfg: DictConfig) -> None:
         img_channels=img_chs,
         batch_size=int(cfg.trainer.batch_size),
         num_workers=int(cfg.dataloader.num_workers),
+        distributed=distributed,
+        rank=rank,
+        world_size=world_size,
     )
     given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
     given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers)
     qual_data_iter: Optional[Iterator[Any]] = None
-    eval_metrics_cfg = getattr(cfg.trainer, "eval_metrics", None)
+    eval_metrics_cfg = cfg.trainer.eval_metrics
     eval_metrics: Dict[str, Any] = {}
     if eval_metrics_cfg is not None:
         metrics_dict = OmegaConf.to_container(eval_metrics_cfg, resolve=True)
@@ -1076,6 +1091,7 @@ def main(cfg: DictConfig) -> None:
                 batch_size=int(cfg.trainer.batch_size),
                 num_workers=int(cfg.dataloader.num_workers),
                 split="val",
+                distributed=False,
             )
         except Exception as exc:  # pragma: no cover - fallback is informational
             print(f"[Eval] Failed to build validation dataloader: {exc}")
@@ -1138,13 +1154,22 @@ def main(cfg: DictConfig) -> None:
         use_class_conditioning=use_class_conditioning,
     ).to(device)
 
-    if bool(getattr(cfg.trainer, "compile_policy", False)):
+    if bool(cfg.trainer.compile_policy):
         if hasattr(torch, "compile"):
             policy = torch.compile(policy)
         else:
             print("[Warning] torch.compile is unavailable; skipping policy compilation.")
 
-    optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.ppo.lr))
+    if distributed:
+        policy = torch.nn.parallel.DistributedDataParallel(
+            policy, device_ids=[local_rank] if device.type == "cuda" else None
+        )
+        if not cfg.freeze_generator:
+            generator = torch.nn.parallel.DistributedDataParallel(
+                generator, device_ids=[local_rank] if device.type == "cuda" else None
+            )
+
+    optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.grpo.lr))
     if not cfg.freeze_generator:
         optimiser_generator = torch.optim.AdamW(
             generator.parameters(),
@@ -1155,19 +1180,19 @@ def main(cfg: DictConfig) -> None:
     else:
         optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    wandb_run = setup_wandb(getattr(cfg, "logging", None), resolved_cfg)
-    checkpoint_cfg = getattr(cfg.trainer, "checkpoint", None)
+    wandb_run = setup_wandb(cfg.logging, resolved_cfg) if is_rank0(rank) else None
+    checkpoint_cfg = cfg.trainer.checkpoint
     ckpt_manager = CheckpointManager(checkpoint_cfg)
 
     def build_payload(step: int) -> Dict[str, Any]:
         payload = {
             "step": step,
-            "policy_state": policy.state_dict(),
+            "policy_state": (policy.module if hasattr(policy, "module") else policy).state_dict(),
             "optim_state": optimiser.state_dict(),
             "config": resolved_cfg,
         }
         if optimiser_generator is not None:
-            payload["generator_state"] = generator.state_dict()
+            payload["generator_state"] = (generator.module if hasattr(generator, "module") else generator).state_dict()
             payload["optim_state_generator"] = optimiser_generator.state_dict()
         return payload
 
@@ -1182,7 +1207,8 @@ def main(cfg: DictConfig) -> None:
             payload = torch.load(load_path, map_location=device)
             if "policy_state" not in payload:
                 raise ValueError(f"Checkpoint at {load_path} is missing 'policy_state'.")
-            policy.load_state_dict(payload["policy_state"], strict=load_strict)
+            target_policy = policy.module if hasattr(policy, "module") else policy
+            target_policy.load_state_dict(payload["policy_state"], strict=load_strict)
 
             optim_state = payload.get("optim_state")
             if optim_state:
@@ -1193,7 +1219,8 @@ def main(cfg: DictConfig) -> None:
 
             if not cfg.freeze_generator:
                 if "generator_state" in payload:
-                    generator.load_state_dict(payload["generator_state"], strict=load_strict)
+                    target_generator = generator.module if hasattr(generator, "module") else generator
+                    target_generator.load_state_dict(payload["generator_state"], strict=load_strict)
                 if optimiser_generator is not None and "optim_state_generator" in payload:
                     try:
                         optimiser_generator.load_state_dict(payload["optim_state_generator"])
@@ -1207,23 +1234,23 @@ def main(cfg: DictConfig) -> None:
         else:
             print(f"[Checkpoint] Specified load_path does not exist: {load_path}")
 
-    total_updates = int(cfg.ppo.total_updates)
+    total_updates = int(cfg.grpo.total_updates)
     start_update = resume_step + 1
     if start_update > total_updates:
         print(f"[Checkpoint] Resume step {resume_step} exceeds total_updates {total_updates}; nothing to do.")
         return
 
-    log_interval = max(1, int(cfg.ppo.log_interval))
-    eval_interval_cfg = int(getattr(cfg.trainer, "eval_interval", 0))
+    log_interval = max(1, int(cfg.grpo.log_interval))
+    eval_interval_cfg = int(cfg.trainer.eval_interval)
     eval_interval = max(1, eval_interval_cfg) if eval_interval_cfg > 0 else 0
     if not eval_metrics:
         eval_interval = 0
     eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
     eval_batch_size = int(getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size))
-    eval_num_images = int(getattr(cfg.trainer, "num_fid_eval_images", eval_batch_size))
+    eval_num_images = int(cfg.trainer.num_fid_eval_images)
     real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
 
-    qual_cfg = getattr(cfg, "qualitative", None)
+    qual_cfg = cfg.qualitative
     qual_enabled = bool(qual_cfg and qual_cfg.get("enabled", True))
     if qual_enabled:
         qual_interval = max(1, int(qual_cfg.get("interval", log_interval)))
@@ -1239,8 +1266,8 @@ def main(cfg: DictConfig) -> None:
         qual_fps = 4.0
         qual_dir = None
 
-    grad_logging_cfg = getattr(cfg.trainer, "gradient_logging", None)
-    default_grad_interval = max(1, int(getattr(cfg.ppo, "log_interval", 1)))
+    grad_logging_cfg = cfg.trainer.gradient_logging
+    default_grad_interval = max(1, int(cfg.grpo.log_interval))
     log_gradients_enabled = False
     grad_log_prefix = "gradients/policy"
     grad_log_histograms = True
@@ -1266,43 +1293,93 @@ def main(cfg: DictConfig) -> None:
 
     running_return_mean: Optional[float] = None
     running_return_momentum = 0.1
+    grpo_group_size = max(1, int(cfg.grpo.group_size))
 
     for update_idx in range(start_update, total_updates + 1):
-        tic = torch.cuda.Event(enable_timing=True)
-        toc = torch.cuda.Event(enable_timing=True)
-        tic.record()
-        given_ratio =  0.5 #(cfg.ppo.total_updates - update_idx) / cfg.ppo.total_updates * 0.65
+        if distributed and isinstance(dataloader.sampler, DistributedSampler):
+            dataloader.sampler.set_epoch(update_idx)
+        if device.type == "cuda":
+            tic = torch.cuda.Event(enable_timing=True)
+            toc = torch.cuda.Event(enable_timing=True)
+            tic.record()
+        else:
+            tic = time.time()
+        # sample given ratios according to a schedule from 0.8 to 0.25
+        given_ratio = 0.75 - float(update_idx) / float(total_updates) * (0.8-0.25)
         if cfg.freeze_generator:
             with torch.no_grad():
-                trajectory = collect_episode(env, policy, device, given_ratio)
+                trajectory = collect_episode(env, policy, device, given_ratio, group_size=grpo_group_size)
         else:
-            trajectory = collect_episode(env, policy, device, given_ratio)
-        toc.record()
-        torch.cuda.synchronize()
-        collection_time = tic.elapsed_time(toc) / 1000.0  # convert
+            trajectory = collect_episode(env, policy, device, given_ratio, group_size=grpo_group_size)
+        batch_given = trajectory.get("given_ratio", given_ratio)
+        if torch.is_tensor(batch_given):
+            batch_given = batch_given.detach()
+        if device.type == "cuda":
+            toc.record()
+            torch.cuda.synchronize()
+            collection_time = tic.elapsed_time(toc) / 1000.0  # convert
+        else:
+            collection_time = time.time() - tic
         print(f"[Timing] Episode collection took {collection_time:.3f}s")
 
         rewards = trajectory["rewards"]
-        values = trajectory["values"]
-        dones = trajectory["dones"]
-        tic.record()
-        advantages, returns = compute_gae(
-            rewards=rewards,
-            values=values,
-            dones=dones,
-            gamma=float(cfg.ppo.gamma),
-            gae_lambda=float(cfg.ppo.gae_lambda),
-        )
-        toc.record()
-        torch.cuda.synchronize()
-        gae_time = tic.elapsed_time(toc) / 1000.0
-        print(f"[Timing] GAE computation took {gae_time:.3f}s")
-        adv_mean_raw = advantages.mean()
-        adv_std_raw = advantages.std(unbiased=False)
-        advantages = (advantages - adv_mean_raw) / (adv_std_raw + 1e-8)
-        adv_mean_norm = advantages.mean()
-        adv_std_norm = advantages.std(unbiased=False)
-        value_explained_var = explained_variance(returns.detach(), values.detach())
+        # compute normalized rewards based on sequence length for logging
+        normalized_rewards = rewards / (given_ratio * env.seq_len + 1)
+        gamma = float(cfg.grpo.gamma)
+        steps = torch.arange(rewards.shape[0], device=rewards.device, dtype=rewards.dtype).view(-1, 1)
+        if gamma == 1.0:
+            discounted_rewards = rewards
+            discount_factors = None
+        else:
+            discount_factors = torch.pow(torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype), steps)
+            discounted_rewards = rewards * discount_factors
+        returns = discounted_rewards.sum(dim=0)
+
+        # GRPO: normalize per-trajectory returns within each group, then
+        # broadcast the same advantage across all steps in the trajectory.
+        remainder = rewards.shape[1] % grpo_group_size
+        if remainder != 0:
+            raise ValueError(
+                f"Batch size must be divisible by group_size for GRPO normalization "
+                f"(got batch={rewards.shape[1]}, group_size={grpo_group_size}). "
+                "Ensure drop_last=True and env/group sizing are aligned."
+            )
+        returns_grouped = returns.view(-1, grpo_group_size)
+        mean = returns_grouped.mean(dim=-1, keepdim=True)
+        return_std_per_group = returns_grouped.std(dim=-1, unbiased=False)
+        std = return_std_per_group.unsqueeze(-1).clamp_min(float(cfg.grpo.adv_norm_eps))
+        advantages_per_traj = (returns_grouped - mean) / std
+        advantages_per_traj = advantages_per_traj.view_as(returns)
+        advantages = advantages_per_traj.unsqueeze(0).expand_as(rewards)
+
+        active_mask = trajectory.get("active")
+
+        adv_mean = advantages.mean()
+        adv_std = advantages.std(unbiased=False)
+        final_valid = trajectory.get("final_valid")
+        if final_valid is not None:
+            success_rate = final_valid.float().mean().item()
+        else:
+            success_rate = (returns > 0.0).float().mean().item()
+        groups_with_signal = (return_std_per_group > float(cfg.grpo.adv_norm_eps)).float().mean().item()
+        valid_prefix_len_mean = None
+        valid_prefix_fraction_mean = None
+        first_invalid_step = None
+        valids = trajectory.get("valids")
+        if valids is not None and valids.numel() > 0:
+            valid_mask = valids.to(torch.bool)
+            invalid_mask = ~valid_mask
+            has_invalid = invalid_mask.any(dim=0)
+            first_invalid_step = invalid_mask.float().argmax(dim=0)
+            default_step = torch.full_like(first_invalid_step, valid_mask.shape[0])
+            first_invalid_step = torch.where(has_invalid, first_invalid_step, default_step)
+            start_t = int(trajectory.get("start_t", 0))
+            first_invalid_step_global = first_invalid_step + start_t
+            first_invalid_step = first_invalid_step_global
+            valid_prefix_len_mean = float(first_invalid_step.float().mean().item())
+            valid_prefix_fraction_mean = float(
+                (first_invalid_step.float() / float(env.seq_len)).mean().item()
+            )
         per_step_reward_var = rewards.var(dim=1).mean()
         per_step_reward_var_max = rewards.var(dim=1).max()
         # Track EMA of episode return (sum over time) rather than mean over all steps.
@@ -1314,13 +1391,19 @@ def main(cfg: DictConfig) -> None:
                 running_return_mean * (1.0 - running_return_momentum)
                 + episode_return * running_return_momentum
             )
-        # measure ppo update time
-        tic.record()
-        stats = ppo_update(policy, optimiser, trajectory, advantages, returns, cfg.ppo, dim_patch)
-        toc.record()
-        torch.cuda.synchronize()
-        update_time = tic.elapsed_time(toc) / 1000.0
-        print(f"[Timing] PPO update took {update_time:.3f}s")
+        # measure GRPO update time
+        if device.type == "cuda":
+            tic.record()
+        else:
+            tic = time.time()
+        stats = grpo_update(policy, optimiser, trajectory, advantages, cfg.grpo, dim_patch)
+        if device.type == "cuda":
+            toc.record()
+            torch.cuda.synchronize()
+            update_time = tic.elapsed_time(toc) / 1000.0
+        else:
+            update_time = time.time() - tic
+        print(f"[Timing] GRPO update took {update_time:.3f}s")
 
         generator_loss_value: Optional[float] = None
         if optimiser_generator is not None:
@@ -1346,48 +1429,36 @@ def main(cfg: DictConfig) -> None:
             )
 
         episode_reward = rewards.sum(dim=0).mean().item()
+        # track the average given ratio used this iteration for logging
         metrics = {
             "reward": episode_reward,
+            "normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
             "policy_loss": stats["policy_loss"],
-            "value_loss": stats["value_loss"],
             "entropy": stats["entropy"],
             "approx_kl": stats["approx_kl"],
             "clipfrac": stats["clipfrac"],
+            "grad_norm": stats["grad_norm"],
             "collection_time": collection_time,
             "update_time": update_time,
-            "adv_mean_raw": float(adv_mean_raw.detach().item()),
-            "adv_std_raw": float(adv_std_raw.detach().item()),
-            "adv_mean_norm": float(adv_mean_norm.detach().item()),
-            "adv_std_norm": float(adv_std_norm.detach().item()),
-            "explained_variance": float(value_explained_var.detach().item()),
+            "adv_mean": float(adv_mean.detach().item()),
+            "adv_std": float(adv_std.detach().item()),
+            "success_rate": success_rate,
+            "groups_with_signal": groups_with_signal,
             "reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
             "reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
             "running_return_mean": float(running_return_mean),
         }
+        if valid_prefix_len_mean is not None:
+            metrics["valid_prefix_len_mean"] = valid_prefix_len_mean
+        if valid_prefix_fraction_mean is not None:
+            metrics["valid_prefix_fraction"] = valid_prefix_fraction_mean
         if generator_loss_value is not None:
             metrics["generator_loss"] = generator_loss_value
         eval_results: Dict[str, float] = {}
-        if eval_interval > 0 and (update_idx % eval_interval == 0):
-            current_given_cells = int(num_patches * given_ratio)
-            filtered_givens: list[Any] = []
-            if given_sudoku_numbers:
-                if current_given_cells <= 0:
-                    filtered_givens = list(given_sudoku_numbers)
-                else:
-                    filtered_givens = list(
-                        filter(
-                            lambda spec: isinstance(spec, int)
-                            and spec > current_given_cells
-                            or isinstance(spec, (list, tuple))
-                            and len(spec) == 2
-                            and int(spec[0]) > current_given_cells,
-                            given_sudoku_numbers,
-                        )
-                    )
-
+        if eval_interval > 0 and (update_idx % eval_interval == 0) and is_rank0(rank):
             eval_results = evaluate_policy_metrics(
-                policy,
-                generator,
+                policy.module if hasattr(policy, "module") else policy,
+                generator.module if hasattr(generator, "module") else generator,
                 eval_loader=eval_loader,
                 metrics_cfg=eval_metrics,
                 device=device,
@@ -1397,55 +1468,64 @@ def main(cfg: DictConfig) -> None:
                 vae_scale_factor=vae_scale_factor,
                 sample_mode=eval_sample_mode,
                 real_dataset_path=real_dataset_path,
-                given_sudoku_numbers=filtered_givens,
+                given_sudoku_numbers=list(given_sudoku_numbers),
                 online_encoding=online_encoding,
                 latent_mode=latent_mode,
-                image_size=image_size,
-                patch_size=patch_size,
                 num_classes=n_classes,
             )
             metrics.update(eval_results)
-        if wandb_run is not None:
+        if wandb_run is not None and is_rank0(rank):
             wandb_metrics = {
                 "train/reward": episode_reward,
+                "train/normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
                 "train/policy_loss": stats["policy_loss"],
-                "train/value_loss": stats["value_loss"],
                 "train/entropy": stats["entropy"],
                 "train/approx_kl": stats["approx_kl"],
                 "train/clipfrac": stats["clipfrac"],
-                "train/given_ratio": given_ratio,
+                "train/grad_norm": stats["grad_norm"],
                 "timing/collection_time": collection_time,
                 "timing/update_time": update_time,
-                "diagnostics/adv_mean_raw": float(adv_mean_raw.detach().item()),
-                "diagnostics/adv_std_raw": float(adv_std_raw.detach().item()),
-                "diagnostics/adv_mean_norm": float(adv_mean_norm.detach().item()),
-                "diagnostics/adv_std_norm": float(adv_std_norm.detach().item()),
-                "diagnostics/explained_variance": float(value_explained_var.detach().item()),
+                "diagnostics/adv_mean": float(adv_mean.detach().item()),
+                "diagnostics/adv_std": float(adv_std.detach().item()),
+                "diagnostics/success_rate": success_rate,
+                "diagnostics/groups_with_signal": groups_with_signal,
                 "diagnostics/reward_var_per_step_mean": float(per_step_reward_var.detach().item()),
                 "diagnostics/reward_var_per_step_max": float(per_step_reward_var_max.detach().item()),
                 "diagnostics/running_return_mean": float(running_return_mean),
             }
+            if valid_prefix_len_mean is not None:
+                wandb_metrics["diagnostics/valid_prefix_len_mean"] = valid_prefix_len_mean
+            if valid_prefix_fraction_mean is not None:
+                wandb_metrics["diagnostics/valid_prefix_fraction"] = valid_prefix_fraction_mean
             if generator_loss_value is not None:
                 wandb_metrics["train/generator_loss"] = generator_loss_value
+            if return_std_per_group.numel() > 0:
+                wandb_metrics["diagnostics/return_std_per_group"] = wandb.Histogram(
+                    return_std_per_group.detach().cpu().numpy()
+                )
+            if first_invalid_step is not None and first_invalid_step.numel() > 0:
+                wandb_metrics["diagnostics/first_invalid_step"] = wandb.Histogram(
+                    first_invalid_step.detach().cpu().numpy()
+                )
             wandb_run.log(wandb_metrics, step=update_idx)
             if eval_results:
                 wandb_run.log({f"eval/{key}": value for key, value in eval_results.items()}, step=update_idx)
-        if ckpt_manager.enabled:
+        if ckpt_manager.enabled and is_rank0(rank):
             ckpt_manager.save_step(update_idx, lambda step=update_idx: build_payload(step), metrics)
 
         if update_idx % log_interval == 0 or update_idx == 1:
             gen_loss_str = f" generator_loss: {generator_loss_value:.4f}" if generator_loss_value is not None else ""
-            print(
-                f"[Update {update_idx:05d}] "
-                f"reward: {episode_reward:.4f} "
-                f"policy_loss: {stats['policy_loss']:.4f} "
-                f"value_loss: {stats['value_loss']:.4f} "
-                f"entropy: {stats['entropy']:.4f} "
-                f"collection_time: {collection_time:.3f}s"
-                f" update_time: {update_time:.3f}s"
-                f"{gen_loss_str}"
-            )
-        if qual_enabled and (update_idx % qual_interval == 0):
+            if is_rank0(rank):
+                print(
+                    f"[Update {update_idx:05d}] "
+                    f"reward: {episode_reward:.4f} "
+                    f"policy_loss: {stats['policy_loss']:.4f} "
+                    f"entropy: {stats['entropy']:.4f} "
+                    f"collection_time: {collection_time:.3f}s"
+                    f" update_time: {update_time:.3f}s"
+                    f"{gen_loss_str}"
+                )
+        if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
                 render_conditions = trajectory.get("conditions")
                 if render_conditions is None:
                     print(f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available.")
@@ -1532,10 +1612,10 @@ def main(cfg: DictConfig) -> None:
         last_metrics = metrics
         last_step = update_idx
 
-    if ckpt_manager.enabled and last_step > 0:
+    if ckpt_manager.enabled and last_step > 0 and is_rank0(rank):
         ckpt_manager.save_final(last_step, lambda step=last_step: build_payload(step), last_metrics)
 
-    if cfg.save_policy is not None and last_step > 0:
+    if cfg.save_policy is not None and last_step > 0 and is_rank0(rank):
         policy_path = Path(to_absolute_path(str(cfg.save_policy)))
         normalized_metrics = _normalize_metrics(last_metrics)
         if ckpt_manager.enabled:
@@ -1549,6 +1629,8 @@ def main(cfg: DictConfig) -> None:
 
     if wandb_run is not None:
         wandb_run.finish()
+    if distributed and dist.is_initialized():
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
