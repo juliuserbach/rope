@@ -26,7 +26,7 @@ logging:
   name: sudoku_policy_run
 
 trainer:
-  batch_size: 3
+  batch_size: 6
   compile_policy: false
   online_encoding: true
   eval_interval: 500
@@ -39,9 +39,12 @@ grpo:
   total_updates: 50000
   grpo_epochs: 1
   minibatch_size: 384
-  group_size: 128
+  group_size: 64
   adv_norm_eps: 1e-5
-  lr: 5e-4
+  outcome_coef: 0.
+  process_coef: 1.
+  outcome_terminal_only: true
+  lr: 1e-3
   clip_coef: 0.2
   gamma: 1.
   entropy_coef: 0.00
@@ -72,4 +75,3 @@ device: ${run.device}
 latent: ${env.latent}
 use_lpips: ${env.use_lpips}
 pointer_d: ${policy.pointer_d}
-

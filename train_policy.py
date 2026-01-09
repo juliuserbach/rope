@@ -255,6 +255,44 @@ def compute_group_advantages(
     return advantages
 
 
+def compute_process_advantages(
+    rewards: Tensor,
+    active_mask: Tensor,
+    group_size: int,
+    gamma: float,
+    eps: float = 1e-5,
+) -> Tensor:
+    """
+    Compute GRPO process-supervision advantages with group-normalized step rewards.
+    rewards/active_mask: (T, B)
+    """
+    grouped_rewards = rewards.view(rewards.shape[0], -1, group_size)
+    grouped_active = active_mask.view(active_mask.shape[0], -1, group_size)
+    active_float = grouped_active.to(rewards.dtype)
+    # test what happens with all active
+    # active_float = torch.ones_like(active_float)
+    count = active_float.sum(dim=(0, 2), keepdim=True).clamp_min(1.0)
+    mean = (grouped_rewards * active_float).sum(dim=(0, 2), keepdim=True) / count
+    var = ((grouped_rewards - mean) ** 2 * active_float).sum(
+        dim=(0, 2), keepdim=True
+    ) / count
+    std = var.sqrt().clamp_min(eps)
+    normalized_rewards = (grouped_rewards - mean) / std
+    normalized_rewards = (normalized_rewards * active_float).view_as(rewards)
+
+    advantages = torch.zeros_like(normalized_rewards)
+    running = torch.zeros_like(normalized_rewards[0])
+    if gamma == 1.0:
+        for t in reversed(range(normalized_rewards.shape[0])):
+            running = running + normalized_rewards[t]
+            advantages[t] = running
+    else:
+        for t in reversed(range(normalized_rewards.shape[0])):
+            running = normalized_rewards[t] + gamma * running
+            advantages[t] = running
+    return advantages
+
+
 def sample_permutations(
     batch_size: int, num_patches: int, device: torch.device
 ) -> torch.Tensor:
@@ -1415,24 +1453,32 @@ def main(cfg: DictConfig) -> None:
         print(f"[Timing] Episode collection took {collection_time:.3f}s")
 
         rewards = trajectory["rewards"]
+        active_mask = trajectory.get("active")
+        if active_mask is None:
+            active_mask = torch.ones_like(rewards, dtype=torch.bool)
+        else:
+            active_mask = active_mask.to(device=rewards.device, dtype=torch.bool)
         # compute normalized rewards based on sequence length for logging
         normalized_rewards = rewards / (given_ratio * env.seq_len + 1)
         gamma = float(cfg.grpo.gamma)
-        steps = torch.arange(
-            rewards.shape[0], device=rewards.device, dtype=rewards.dtype
-        ).view(-1, 1)
-        if gamma == 1.0:
-            discounted_rewards = rewards
-            discount_factors = None
+        use_terminal_reward = bool(cfg.grpo.get("outcome_terminal_only", False))
+        if use_terminal_reward:
+            returns = rewards[-1]
         else:
-            discount_factors = torch.pow(
-                torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype), steps
-            )
-            discounted_rewards = rewards * discount_factors
-        returns = discounted_rewards.sum(dim=0)
+            steps = torch.arange(
+                rewards.shape[0], device=rewards.device, dtype=rewards.dtype
+            ).view(-1, 1)
+            if gamma == 1.0:
+                discounted_rewards = rewards
+            else:
+                discount_factors = torch.pow(
+                    torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype),
+                    steps,
+                )
+                discounted_rewards = rewards * discount_factors
+            returns = discounted_rewards.sum(dim=0)
 
-        # GRPO: normalize per-trajectory returns within each group, then
-        # broadcast the same advantage across all steps in the trajectory.
+        # GRPO: combine outcome- and process-style advantages if configured.
         remainder = rewards.shape[1] % grpo_group_size
         if remainder != 0:
             raise ValueError(
@@ -1443,12 +1489,28 @@ def main(cfg: DictConfig) -> None:
         returns_grouped = returns.view(-1, grpo_group_size)
         mean = returns_grouped.mean(dim=-1, keepdim=True)
         return_std_per_group = returns_grouped.std(dim=-1, unbiased=False)
-        std = return_std_per_group.unsqueeze(-1).clamp_min(float(cfg.grpo.adv_norm_eps))
-        advantages_per_traj = (returns_grouped - mean) / std
-        advantages_per_traj = advantages_per_traj.view_as(returns)
-        advantages = advantages_per_traj.unsqueeze(0).expand_as(rewards)
+        adv_norm_eps = float(cfg.grpo.adv_norm_eps)
+        outcome_coef = float(cfg.grpo.get("outcome_coef", 1.0))
+        process_coef = float(cfg.grpo.get("process_coef", 0.0))
 
-        active_mask = trajectory.get("active")
+        outcome_adv = torch.zeros_like(rewards)
+        if outcome_coef != 0.0:
+            std = return_std_per_group.unsqueeze(-1).clamp_min(adv_norm_eps)
+            advantages_per_traj = (returns_grouped - mean) / std
+            advantages_per_traj = advantages_per_traj.view_as(returns)
+            outcome_adv = advantages_per_traj.unsqueeze(0).expand_as(rewards)
+
+        process_adv = torch.zeros_like(rewards)
+        if process_coef != 0.0:
+            process_adv = compute_process_advantages(
+                rewards, active_mask, grpo_group_size, gamma, eps=adv_norm_eps
+            )
+
+        if outcome_coef == 0.0 and process_coef == 0.0:
+            raise ValueError(
+                "At least one of grpo.outcome_coef or grpo.process_coef must be non-zero."
+            )
+        advantages = outcome_coef * outcome_adv + process_coef * process_adv
 
         adv_mean = advantages.mean()
         adv_std = advantages.std(unbiased=False)
@@ -1592,7 +1654,7 @@ def main(cfg: DictConfig) -> None:
             eval_givens = [
                 n
                 for n in given_sudoku_numbers
-                if (n[1] if isinstance(n, (list, tuple)) else n) > min_eval_givens
+                if (n[0] if isinstance(n, (list, tuple)) else n) > min_eval_givens
             ]
             eval_results = evaluate_policy_metrics(
                 policy.module if hasattr(policy, "module") else policy,
