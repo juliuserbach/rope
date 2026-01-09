@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 from src.vae import AutoencoderKL
@@ -5,7 +6,7 @@ from src.vae import AutoencoderKL
 import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
-from src.utils import decode, prefill_sudoku_history
+from src.utils import prefill_sudoku_history
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
@@ -63,6 +64,13 @@ class Environment():
         gt = gt.to(device)
         if condition is not None and hasattr(condition, "to"):
             condition = condition.to(device=device, dtype=torch.long)
+        gt_digits = None
+        if torch.is_tensor(condition) and condition.dim() >= 2:
+            gt_digits = condition
+            if getattr(self.generator, "use_class_conditioning", False):
+                raise ValueError(
+                    "Digit grids provided via condition, but class conditioning is enabled."
+                )
 
         batch_size = gt.shape[0]
         if given_ratio_tensor.numel() == 1 and batch_size > 1:
@@ -72,6 +80,12 @@ class Environment():
                 f"given_ratio must be a scalar or per-sample tensor of size {batch_size}."
             )
         self.given_ratio = given_ratio_tensor
+        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
+        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        if (digit_accuracy_weight > 0.0 or positive_digit_accuracy_reward > 0.0) and gt_digits is None:
+            raise ValueError(
+                "Digit accuracy reward enabled but ground-truth digits were not provided."
+            )
         
 
         if self.vae is not None and self.online_encode:
@@ -94,6 +108,7 @@ class Environment():
             require_uniform=False,
         )
         history_latent = self.generator.to_latent(history)
+        given_mask = mask.logical_not()
 
         # init kv-cache 
         kv_cache = self.generator.init_kv_cache()
@@ -107,6 +122,8 @@ class Environment():
             'gt': gt,
             'gt_patches': gt_patches,
             'condition': condition,
+            'gt_digits': gt_digits,
+            'given_mask': given_mask,
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
@@ -133,6 +150,8 @@ class Environment():
         history_idx = state['history_idx']
         history_mask = state.get('history_mask')
         condition = state['condition']
+        gt_digits = state.get('gt_digits')
+        given_mask = state.get('given_mask')
         kv_cache = state.get('kv_cache', None)
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
         done_mask = state.get('done_mask')
@@ -177,6 +196,7 @@ class Environment():
         reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
         diffusion_loss = None
 
+
         if self.diffusion_reward or self.generator_trainable:
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
@@ -191,93 +211,101 @@ class Environment():
             if self.diffusion_reward:
                 reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
 
-        # Evaluate Sudoku validity when requested (needed for early termination and accuracy rewards)
+        # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
+        # match the ground truth". In "solvable" mode, validity means "the partial Sudoku is solvable".
         accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
-        should_eval_sudoku = (
-            self.terminate_on_invalid
-            or accuracy_reward_weight > 0.0
-            or (
-                (self.config["reward"].get("positive_accuracy_reward", 0.0) > 0.0
-                 or self.config["reward"].get("negative_accuracy_penalty", 0.0) != 0.0)
-                and t == self.seq_len - 1
+        positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
+        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
+        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+
+        digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
+        solvable_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
+        if digit_mode and solvable_reward_mode:
+            raise ValueError(
+                "Enable either digit-accuracy rewards or solvability rewards, not both."
             )
-        )
+
         valid_bool = prev_valid
         valid_per_sample = valid_bool.float()
 
-        if should_eval_sudoku:
-            batch_sz = history.shape[0]
-            generated_patches = torch.ones(
-                batch_sz,
-                self.seq_len,
-                self.generator.dim_patch,
-                device=mask.device,
-                dtype=history.dtype,
-            ) * 0.5
-            permutation = torch.full(
-                (batch_sz, self.seq_len),
-                -1,
-                device=mask.device,
-                dtype=torch.long,
-            )
-            all_indices = torch.arange(self.seq_len, device=mask.device)
-            for b in range(batch_sz):
-                valid_hist_mask = history_mask[b] if history_mask is not None else torch.ones(history.shape[1], device=mask.device, dtype=torch.bool)
-                valid_hist_idx = history_idx[b][valid_hist_mask]
-                valid_hist = history[b][valid_hist_mask]
-                hist_len = valid_hist.shape[0]
-                if hist_len > 0:
-                    generated_patches[b, :hist_len] = valid_hist
-                    permutation[b, :hist_len] = valid_hist_idx
-                generated_patches[b, hist_len] = predicted_patch[b]
-                permutation[b, hist_len] = flat_query_idx[b]
-                remaining = all_indices[~torch.isin(all_indices, permutation[b, : hist_len + 1])]
-                remaining_needed = self.seq_len - (hist_len + 1)
-                if remaining.numel() < remaining_needed and remaining.numel() > 0:
-                    pad = remaining[-1:].expand(remaining_needed - remaining.numel())
-                    remaining = torch.cat([remaining, pad], dim=0)
-                elif remaining.numel() == 0:
-                    remaining = torch.zeros(remaining_needed, device=mask.device, dtype=torch.long)
-                permutation[b, hist_len + 1 :] = remaining[:remaining_needed]
-            # decode all patches to images
-            generated_images = self.generator.scatter_to_canonical(
-                generated_patches,
-                permutation,
-            )
-            generated_images = self.generator.unpatchify(
-                generated_images,
-                self.generator.patch_size,
-                self.image_size,
-                self.image_size,
-            )
-            # decode if vae is used
-            if self.vae is not None:
-                with torch.no_grad():
-                    generated_images = decode(self.vae, generated_images, output_range="unit")
-            # predict numbers on generated images
-            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation, get_classifier
+        # Lazy init evaluator when any digit classification is needed.
+        needs_digit_check = digit_mode
+        needs_solvability_check = (not digit_mode) and (
+            self.terminate_on_invalid
+            or solvable_reward_mode
+        )
+
+        if needs_digit_check:
+            if gt_digits is None:
+                raise ValueError(
+                    "Digit accuracy mode enabled but ground-truth digits were not provided."
+                )
+            if int(self.generator.patch_size) != 1:
+                raise ValueError("Digit accuracy mode requires patch_size=1.")
+            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = "pretrained_models/classifiers/mnist_classifier.pth"
+                classifier_path = self.config.get(
+                    "classifier_path",
+                    "pretrained_models/classifiers/mnist_classifier.pth",
+                )
                 self.sudoku_evaluator = MNISTSudokuEvaluation(
                     classifier_path,
                     device=self.device,
                 )
-            pred_digits = self.sudoku_evaluator.classify_digits(
-                generated_images
-            )  # B,9,9
-            # mask to 9x9
-            mask_grid = mask.view(mask.shape[0], 9, 9) # B,9,9
+            cell_latents = predicted_patch.view(
+                batch_size, self.generator.dim_patch, 1, 1
+            )
+            pred_cell_digit = self.sudoku_evaluator.classify_latents(cell_latents).view(batch_size)
+            flat_gt_digits = gt_digits.view(batch_size, -1)
+            gt_cell_digit = flat_gt_digits[batch_indices, flat_query_idx]
+            digit_correct = pred_cell_digit.eq(gt_cell_digit)
+            digit_correct = torch.where(active_mask, digit_correct, torch.ones_like(digit_correct))
+            valid_bool = torch.logical_and(prev_valid, digit_correct)
+            valid_per_sample = valid_bool.float()
+            if digit_accuracy_weight > 0.0:
+                denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                step_weight = digit_accuracy_weight / denom
+                reward = reward + valid_per_sample * step_weight
+
+        if needs_solvability_check:
+            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
+            if not hasattr(self, "sudoku_evaluator"):
+                classifier_path = self.config.get(
+                    "classifier_path",
+                    "pretrained_models/classifiers/mnist_classifier.pth",
+                )
+                self.sudoku_evaluator = MNISTSudokuEvaluation(
+                    classifier_path,
+                    device=self.device,
+                )
+            # Build a partial canvas by scattering known patches + the newly predicted patch.
+            if history_mask is None:
+                hist_mask = torch.ones_like(history_idx, dtype=torch.bool)
+            else:
+                hist_mask = history_mask.to(device=history_idx.device, dtype=torch.bool)
+            eval_patches = torch.cat([history, predicted_patch.unsqueeze(1)], dim=1)
+            eval_idx = torch.cat([history_idx, flat_query_idx.view(batch_size, 1)], dim=1)
+            eval_mask = torch.cat([hist_mask, active_mask.view(batch_size, 1)], dim=1)
+            canonical = self.generator.scatter_to_canonical(eval_patches, eval_idx, mask=eval_mask)
+            canvas = self.generator.unpatchify(
+                canonical,
+                self.generator.patch_size,
+                self.image_size,
+                self.image_size,
+            )
+            pred_digits = self.sudoku_evaluator.classify_latents(canvas)
+            mask_grid = mask.view(mask.shape[0], 9, 9)
             observed_mask = mask_grid.logical_not()
             valid = self.sudoku_evaluator.is_solvable_sudoku(
                 pred_digits,
                 pred_mask=observed_mask,
             )
             valid_bool = torch.logical_and(prev_valid, valid)
-            valid_per_sample = valid_bool.float() # (B,)
-            # compute weight depending on given ratio
+            valid_per_sample = valid_bool.float()
             if accuracy_reward_weight > 0.0:
-                intermediate_reward_weight = accuracy_reward_weight / ((1 - self.given_ratio) * self.seq_len)
-                reward = reward + valid_per_sample * intermediate_reward_weight
+                denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                step_weight = accuracy_reward_weight / denom
+                reward = reward + valid_per_sample * step_weight
 
         # Early termination when Sudoku becomes invalid
         if self.terminate_on_invalid:
@@ -334,8 +362,10 @@ class Environment():
                 self.image_size,
             )
             # terminal reward: only accuracy bonus when enabled
-            if self.config.reward.positive_accuracy_reward:
-                reward = reward + valid_per_sample * self.config.reward.positive_accuracy_reward
+            if positive_accuracy_reward:
+                reward = reward + valid_per_sample * positive_accuracy_reward
+            if digit_mode and positive_digit_accuracy_reward:
+                reward = reward + valid_per_sample * positive_digit_accuracy_reward
             if self.config.reward.get("negative_accuracy_penalty", 0.0):
                 remaining_invalid = torch.logical_and(torch.logical_not(valid_bool), torch.logical_not(done_by_invalid))
                 reward = reward + remaining_invalid.float() * self.config.reward.negative_accuracy_penalty
@@ -350,6 +380,8 @@ class Environment():
             'gt': state['gt_image'],
             'gt_patches': state['gt_patches'],
             'condition': condition,
+            'gt_digits': gt_digits,
+            'given_mask': given_mask,
             'kv_cache': kv_cache,
             'valid': valid_bool,
             'done_mask': done_mask,

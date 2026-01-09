@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 import math
 from torch import nn
+import torch.nn.functional as F
 from collections import OrderedDict
 import einops
 from einops.layers.torch import Rearrange
@@ -80,6 +81,34 @@ class PointerAttentionSnapshot:
     attn_layers: List[Any]
     history_indices: torch.Tensor
     query_positions: Optional[torch.Tensor] = None
+
+
+@dataclass
+class CausalSelfAttentionCache:
+    key: Optional[torch.Tensor] = None
+    value: Optional[torch.Tensor] = None
+
+
+@dataclass
+class CausalOrderPlannerCache:
+    layer_states: List[CausalSelfAttentionCache]
+    key_padding_mask: Optional[torch.Tensor] = None  # True for padded positions.
+    cached_len: int = 0
+    last_hidden: Optional[torch.Tensor] = None
+
+    def clone(self) -> "CausalOrderPlannerCache":
+        return CausalOrderPlannerCache(
+            layer_states=[
+                CausalSelfAttentionCache(
+                    key=state.key.clone() if state.key is not None else None,
+                    value=state.value.clone() if state.value is not None else None,
+                )
+                for state in self.layer_states
+            ],
+            key_padding_mask=self.key_padding_mask.clone() if self.key_padding_mask is not None else None,
+            cached_len=int(self.cached_len),
+            last_hidden=self.last_hidden.clone() if self.last_hidden is not None else None,
+        )
     
 class PointerPlanner(nn.Module):
     SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
@@ -283,6 +312,50 @@ class _CausalSelfAttentionBlock(nn.Module):
             nn.Dropout(dropout),
         )
 
+    def _project_qkv(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv = F.linear(x, self.attn.in_proj_weight, self.attn.in_proj_bias)
+        return qkv.chunk(3, dim=-1)
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        B, L, D = x.shape
+        H = self.attn.num_heads
+        head_dim = D // H
+        return x.view(B, L, H, head_dim).transpose(1, 2)
+
+    def _merge_heads(self, x: torch.Tensor) -> torch.Tensor:
+        B, H, L, D = x.shape
+        return x.transpose(1, 2).contiguous().view(B, L, H * D)
+
+    def _combine_masks(
+        self,
+        *,
+        attn_mask: Optional[torch.Tensor],
+        key_padding_mask: Optional[torch.Tensor],
+        q_len: int,
+        k_len: int,
+        batch_size: int,
+    ) -> Optional[torch.Tensor]:
+        merged_mask = None
+        if key_padding_mask is not None:
+            if key_padding_mask.shape[-1] != k_len:
+                raise ValueError("key_padding_mask length does not match key length.")
+            pad_mask = key_padding_mask.view(batch_size, 1, 1, k_len).expand(
+                batch_size, 1, q_len, k_len
+            )
+            merged_mask = pad_mask
+        if attn_mask is not None:
+            if attn_mask.dim() == 2:
+                attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)
+            elif attn_mask.dim() == 3:
+                attn_mask = attn_mask.unsqueeze(1)
+            if attn_mask.shape[-2:] != (q_len, k_len):
+                raise ValueError("attn_mask shape does not match query/key lengths.")
+            if merged_mask is None:
+                merged_mask = attn_mask
+            else:
+                merged_mask = merged_mask | attn_mask
+        return merged_mask
+
     def forward(
         self,
         x: torch.Tensor,
@@ -290,17 +363,46 @@ class _CausalSelfAttentionBlock(nn.Module):
         attn_mask: Optional[torch.Tensor],
         key_padding_mask: Optional[torch.Tensor],
         return_attn: bool = False,
+        cache: Optional[CausalSelfAttentionCache] = None,
     ) -> Tuple[torch.Tensor, Optional[Any]]:
         norm_x = self.norm_attn(x)
-        attn_out, attn_weights = self.attn(
-            norm_x,
-            norm_x,
-            norm_x,
-            attn_mask=attn_mask,
-            key_padding_mask=key_padding_mask,
-            need_weights=return_attn,
-            average_attn_weights=False,
-        )
+        if cache is None:
+            attn_out, attn_weights = self.attn(
+                norm_x,
+                norm_x,
+                norm_x,
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask,
+                need_weights=return_attn,
+                average_attn_weights=False,
+            )
+        else:
+            q, k, v = self._project_qkv(norm_x)
+            q = self._split_heads(q)
+            k = self._split_heads(k)
+            v = self._split_heads(v)
+            if cache.key is not None and cache.value is not None:
+                k = torch.cat([cache.key, k], dim=2)
+                v = torch.cat([cache.value, v], dim=2)
+            cache.key = k
+            cache.value = v
+
+            q_len = q.size(2)
+            k_len = k.size(2)
+            merged_mask = self._combine_masks(
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask,
+                q_len=q_len,
+                k_len=k_len,
+                batch_size=q.size(0),
+            )
+            dropout_p = float(self.attn.dropout) if self.training else 0.0
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=merged_mask, dropout_p=dropout_p, is_causal=False
+            )
+            attn_out = self._merge_heads(attn_out)
+            attn_out = self.attn.out_proj(attn_out)
+            attn_weights = None
         x = x + attn_out
         x = x + self.ff(self.norm_ff(x))
 
@@ -386,8 +488,10 @@ class CausalOrderPlanner(nn.Module):
         )
 
     def init_kv_cache(self) -> None:
-        # This planner does not currently use KV caching; method is provided for API symmetry.
-        return None
+        return CausalOrderPlannerCache(
+            layer_states=[CausalSelfAttentionCache() for _ in self.layers],
+            cached_len=0,
+        )
 
     def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
         if self.positional_embedding == "learned":
@@ -424,7 +528,7 @@ class CausalOrderPlanner(nn.Module):
         condition: Optional[torch.Tensor],
         *,
         history_mask: Optional[torch.Tensor] = None,
-        cache: Any = None,
+        cache: Optional[CausalOrderPlannerCache] = None,
         return_attn: bool = False,
         **_: Any,
     ) -> Tuple[Categorical, torch.Tensor] | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]:
@@ -438,6 +542,13 @@ class CausalOrderPlanner(nn.Module):
         candidate_mask = candidate_mask.to(torch.bool)
         if not torch.all(candidate_mask.any(dim=1)):
             raise RuntimeError("CausalOrderPlanner received a state with no available actions.")
+
+        if return_attn and cache is not None:
+            cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
+            cache.key_padding_mask = None
+            cache.cached_len = 0
+            cache.last_hidden = None
+            cache = None
 
         if L == 0:
             history_tokens = history.new_zeros(B, 0, self.dim_model)
@@ -467,25 +578,111 @@ class CausalOrderPlanner(nn.Module):
         tokens_cat = torch.cat(tokens, dim=1)
         token_mask_cat = torch.cat(token_mask, dim=1)
 
-        causal_mask = self._build_causal_mask(tokens_cat.size(1), device=device)
-        padding_mask = ~token_mask_cat
+        if cache is None:
+            causal_mask = self._build_causal_mask(tokens_cat.size(1), device=device)
+            padding_mask = ~token_mask_cat
 
-        attn_records: Optional[List[Intermediates]] = [] if return_attn else None
-        x = tokens_cat
-        for layer in self.layers:
-            x, attn = layer(
-                x,
-                attn_mask=causal_mask,
-                key_padding_mask=padding_mask,
-                return_attn=return_attn,
-            )
-            if return_attn and attn_records is not None:
-                attn_records.append(attn)
+            attn_records: Optional[List[Intermediates]] = [] if return_attn else None
+            x = tokens_cat
+            for layer in self.layers:
+                x, attn = layer(
+                    x,
+                    attn_mask=causal_mask,
+                    key_padding_mask=padding_mask,
+                    return_attn=return_attn,
+                )
+                if return_attn and attn_records is not None:
+                    attn_records.append(attn)
 
-        token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
-        last_indices = (token_lengths - 1).long()
-        batch_idx = torch.arange(B, device=device)
-        last_hidden = x[batch_idx, last_indices]
+            token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
+            last_indices = (token_lengths - 1).long()
+            batch_idx = torch.arange(B, device=device)
+            last_hidden = x[batch_idx, last_indices]
+        else:
+            total_len = tokens_cat.size(1)
+            cached_len = int(cache.cached_len)
+            if cached_len > total_len:
+                raise ValueError("CausalOrderPlanner cache length exceeds token length.")
+            key_padding_mask = ~token_mask_cat
+            if cached_len == 0:
+                attn_mask = self._build_causal_mask(total_len, device=device)
+                x = tokens_cat
+                for layer, layer_cache in zip(self.layers, cache.layer_states):
+                    x, _ = layer(
+                        x,
+                        attn_mask=attn_mask,
+                        key_padding_mask=key_padding_mask,
+                        return_attn=False,
+                        cache=layer_cache,
+                    )
+                token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
+                last_indices = (token_lengths - 1).long()
+                batch_idx = torch.arange(B, device=device)
+                last_hidden = x[batch_idx, last_indices]
+                cache.last_hidden = last_hidden
+                cache.cached_len = total_len
+                cache.key_padding_mask = key_padding_mask
+            else:
+                delta = total_len - cached_len
+                if delta == 0:
+                    if cache.last_hidden is None:
+                        cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
+                        cache.key_padding_mask = None
+                        cache.cached_len = 0
+                        cache.last_hidden = None
+                        return self.forward(
+                            history,
+                            history_idx,
+                            candidate_mask,
+                            condition,
+                            history_mask=history_mask,
+                            cache=None,
+                            return_attn=False,
+                        )
+                    last_hidden = cache.last_hidden
+                else:
+                    new_tokens = tokens_cat[:, cached_len:, :]
+                    new_token_mask = token_mask_cat[:, cached_len:]
+                    if delta > 1:
+                        causal_mask = self._build_causal_mask(total_len, device=device)
+                        attn_mask = causal_mask[-delta:, :]
+                    else:
+                        attn_mask = None
+                    x = new_tokens
+                    for layer, layer_cache in zip(self.layers, cache.layer_states):
+                        x, _ = layer(
+                            x,
+                            attn_mask=attn_mask,
+                            key_padding_mask=key_padding_mask,
+                            return_attn=False,
+                            cache=layer_cache,
+                        )
+                    if cache.last_hidden is None:
+                        cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
+                        cache.key_padding_mask = None
+                        cache.cached_len = 0
+                        cache.last_hidden = None
+                        return self.forward(
+                            history,
+                            history_idx,
+                            candidate_mask,
+                            condition,
+                            history_mask=history_mask,
+                            cache=None,
+                            return_attn=False,
+                        )
+                    update_mask = new_token_mask[:, -1].to(torch.bool)
+                    if update_mask.any():
+                        last_hidden = torch.where(
+                            update_mask.unsqueeze(-1),
+                            x[:, -1, :],
+                            cache.last_hidden,
+                        )
+                    else:
+                        last_hidden = cache.last_hidden
+                    cache.last_hidden = last_hidden
+                    cache.cached_len = total_len
+                    cache.key_padding_mask = key_padding_mask
 
         logits = self._apply_head(last_hidden)
         mask_fill = torch.finfo(logits.dtype).min

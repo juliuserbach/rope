@@ -493,14 +493,7 @@ def evaluate_policy_metrics(
                     initial_state=initial_state,
                 )
 
-                if latent_mode and vae is not None:
-                    # keep decoder output in [0, 1] for the MNIST classifier
-                    recon = decode(vae, generated, output_range="unit")
-                else:
-                    recon = generated.clamp(-1.0, 1.0)
-                    recon = (recon + 1.0) * 0.5
-
-                pred_digits = evaluator.classify_digits(recon)
+                pred_digits = evaluator.classify_latents(generated)
                 valid = evaluator.is_valid_sudoku(pred_digits).float()
                 valid_scores.append(valid)
                 processed += batch_size
@@ -879,6 +872,10 @@ def collect_episode(
 
     # Reset environment
     state = env.reset(given_ratio=given_ratio, group_size=group_size)
+    policy_cache = None
+    init_cache = getattr(policy, "init_kv_cache", None)
+    if callable(init_cache):
+        policy_cache = init_cache()
 
     # trajectory storage
     histories: List[Tensor] = []
@@ -923,14 +920,16 @@ def collect_episode(
             history_idx,
             mask,
             condition,
+            cache=policy_cache,
         )
+
         if isinstance(policy_out, tuple):
             dist = policy_out[0]
         else:
             dist = policy_out
         action = dist.sample()  # (B, dim_patch)
         log_prob = dist.log_prob(action)  # (B,)
-
+        
         next_state, reward, done, _ = env.step(state, action, t)
 
         actions.append(action.detach())

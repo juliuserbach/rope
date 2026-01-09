@@ -5,6 +5,7 @@ from jaxtyping import Bool, Float, Integer
 import torch
 from torch import nn, Tensor
 import torch.nn.functional as F
+from src.vae import VAE
 
 _SUDOKU_SIZE = 9
 _SUDOKU_CELL_COUNT = _SUDOKU_SIZE * _SUDOKU_SIZE
@@ -43,6 +44,77 @@ class MNISTClassifier(nn.Module):
         return x
 
 
+_LATENT_CLASSIFIER_CACHE: dict[tuple[str, str], tuple[nn.Module, VAE]] = {}
+
+
+def _is_latent_classifier_checkpoint(checkpoint: object) -> bool:
+    return (
+        isinstance(checkpoint, dict)
+        and "state_dict" in checkpoint
+        and "model_name" in checkpoint
+    )
+
+
+def _build_latent_classifier(
+    model_name: str,
+    input_dim: int,
+    num_classes: int,
+) -> nn.Module:
+    if model_name == "linear":
+        return nn.Linear(input_dim, num_classes)
+    if model_name == "mlp_small":
+        return nn.Sequential(
+            nn.Linear(input_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_classes),
+        )
+    if model_name == "mlp_large":
+        return nn.Sequential(
+            nn.Linear(input_dim, 512),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_classes),
+        )
+    raise ValueError(f"Unknown latent classifier model_name '{model_name}'.")
+
+
+def _get_latent_classifier_bundle(
+    classifier_path: str,
+    device: torch.device,
+    checkpoint: dict | None = None,
+) -> tuple[nn.Module, VAE]:
+    cache_key = (str(classifier_path), str(device))
+    cached = _LATENT_CLASSIFIER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if checkpoint is None:
+        checkpoint = torch.load(str(classifier_path), map_location="cpu")
+    if not _is_latent_classifier_checkpoint(checkpoint):
+        raise ValueError(f"{classifier_path} is not a latent classifier checkpoint.")
+
+    model_name = str(checkpoint["model_name"])
+    input_dim = int(checkpoint["input_dim"])
+    num_classes = int(checkpoint.get("num_classes", 10))
+    classifier = _build_latent_classifier(model_name, input_dim, num_classes)
+    classifier.load_state_dict(checkpoint["state_dict"], strict=True)
+    classifier.eval().to(device)
+
+    vae_checkpoint = checkpoint.get(
+        "vae_checkpoint",
+        "pretrained_models/vae/mnist_vae.pt",
+    )
+    vae = VAE.from_checkpoint(str(vae_checkpoint))
+    vae.eval().to(device)
+    for param in vae.parameters():
+        param.requires_grad_(False)
+
+    _LATENT_CLASSIFIER_CACHE[cache_key] = (classifier, vae)
+    return classifier, vae
+
+
 @cache
 def get_classifier(
     model_path: str,
@@ -70,7 +142,77 @@ class MNISTSudokuEvaluation:
         classifier_path: str,
         device: torch.device,
     ) -> None:
-        self.classifier = get_classifier(classifier_path, device)
+        checkpoint = torch.load(classifier_path, map_location="cpu")
+        if _is_latent_classifier_checkpoint(checkpoint):
+            self.classifier = None
+            self.latent_classifier, self.latent_vae = _get_latent_classifier_bundle(
+                classifier_path,
+                device,
+                checkpoint=checkpoint,
+            )
+            self.latent_input_dim = int(checkpoint["input_dim"])
+            scale = getattr(self.latent_vae, "scale_factor", None)
+            if scale is None:
+                scale = getattr(self.latent_vae, "scaling_factor", None)
+            if scale is None:
+                scale = 1.0
+            self.latent_scale_factor = float(scale)
+            self.uses_latent_classifier = True
+        else:
+            self.classifier = get_classifier(classifier_path, device)
+            self.latent_classifier = None
+            self.latent_vae = None
+            self.latent_input_dim = None
+            self.latent_scale_factor = None
+            self.uses_latent_classifier = False
+
+    def _logits_to_digits(
+        self,
+        logits: Float[Tensor, "batch 10"],
+        batch_size: int,
+        grid_height: int,
+        grid_width: int,
+    ) -> Integer[Tensor, "batch grid_height grid_width"]:
+        idx = torch.topk(logits, k=2, dim=1).indices
+        pred = idx[:, 0]
+        # Replace zero predictions with second most probable number
+        zero_mask = pred == 0
+        pred[zero_mask] = idx[zero_mask, 1]
+        return pred.reshape(batch_size, grid_height, grid_width)
+
+    @torch.no_grad()
+    def classify_latents(
+        self,
+        latents: Float[Tensor, "batch channels height width"],
+    ) -> Integer[Tensor, "batch grid_height grid_width"]:
+        if self.latent_classifier is None:
+            raise RuntimeError("Latent classifier is not initialized.")
+        if latents.ndim != 4:
+            raise ValueError(
+                f"Expected 4D latent tensor, got shape {tuple(latents.shape)}."
+            )
+        if self.latent_input_dim is None:
+            raise RuntimeError("Latent classifier input dimension is unavailable.")
+        if latents.shape[1] == self.latent_input_dim:
+            latent_grid = latents
+        elif latents.shape[-1] == self.latent_input_dim:
+            latent_grid = latents.permute(0, 3, 1, 2).contiguous()
+        else:
+            raise ValueError(
+                f"Latent channels ({latents.shape[1]} or {latents.shape[-1]}) "
+                f"do not match classifier input dim ({self.latent_input_dim})."
+            )
+        batch_size, channels, grid_h, grid_w = latent_grid.shape
+        if grid_h != grid_w:
+            raise ValueError(
+                f"Expected square latent grid, got ({grid_h}, {grid_w})."
+            )
+        scale = self.latent_scale_factor if self.latent_scale_factor is not None else 1.0
+        latent_grid = latent_grid / scale
+        latent_grid = latent_grid.to(next(self.latent_classifier.parameters()).device)
+        z = latent_grid.permute(0, 2, 3, 1).reshape(-1, channels)
+        logits: Float[Tensor, "batch 10"] = self.latent_classifier(z)
+        return self._logits_to_digits(logits, batch_size, grid_h, grid_w)
 
     @torch.no_grad()
     def classify_digits(
@@ -82,14 +224,24 @@ class MNISTSudokuEvaluation:
         tile_shape = (samples.shape[-2] // grid_size, samples.shape[-1] // grid_size)
         tiles = samples.unfold(2, tile_shape[0], tile_shape[0])\
             .unfold(3, tile_shape[1], tile_shape[1]).reshape(-1, 1, *tile_shape)
-        logits: Float[Tensor, "batch 10"] = self.classifier(tiles)
-        idx = torch.topk(logits, k=2, dim=1).indices
-        pred = idx[:, 0]
-        # Replace zero predictions with second most probable number
-        zero_mask = pred == 0
-        pred[zero_mask] = idx[zero_mask, 1]
-        pred = pred.reshape(batch_size, grid_size, grid_size)
-        return pred
+        if self.latent_classifier is not None and self.latent_vae is not None:
+            # Latent classifier expects inputs normalized to [-1, 1].
+            tiles = tiles * 2.0 - 1.0
+            tiles = tiles.to(next(self.latent_vae.parameters()).device)
+            posterior = self.latent_vae.encode(tiles)
+            if hasattr(posterior, "mean"):
+                z = posterior.mean
+            elif hasattr(posterior, "sample"):
+                z = posterior.sample()
+            elif isinstance(posterior, (tuple, list)):
+                z = posterior[0]
+            else:
+                z = posterior
+            z = z.view(z.size(0), -1)
+            logits: Float[Tensor, "batch 10"] = self.latent_classifier(z)
+        else:
+            logits = self.classifier(tiles)
+        return self._logits_to_digits(logits, batch_size, grid_size, grid_size)
 
     @staticmethod
     def _is_sudoku_solvable(flat_grid: list[int]) -> bool:
