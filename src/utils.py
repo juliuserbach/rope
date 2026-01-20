@@ -145,6 +145,7 @@ def prefill_sudoku_history(
     img_size: int,
     patch_size: int,
     device: torch.device,
+    permutation: torch.Tensor | None = None,
     require_uniform: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
@@ -157,9 +158,19 @@ def prefill_sudoku_history(
         mask: (B, N) candidate mask with givens marked unavailable.
     """
     batch_size, num_patches, dim_patch = patch_tokens.size()
-    permutation = torch.argsort(
-        torch.rand(batch_size, num_patches, device=device), dim=-1
-    )
+    if permutation is None:
+        permutation = torch.argsort(
+            torch.rand(batch_size, num_patches, device=device), dim=-1
+        )
+    else:
+        if permutation.shape != (batch_size, num_patches):
+            raise ValueError(
+                f"permutation must have shape {(batch_size, num_patches)}, got {tuple(permutation.shape)}."
+            )
+        if permutation.device != device:
+            permutation = permutation.to(device)
+        if permutation.dtype != torch.long:
+            permutation = permutation.long()
     prefilled, permutation, prefill_counts = fill_sudoku_patches(
         patch_tokens=patch_tokens,
         permuation=permutation,

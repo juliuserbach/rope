@@ -482,7 +482,19 @@ class ArbitraryOrderGenerator(nn.Module):
 
         return (decoder_out, attn_info) if return_attn else decoder_out
         
-    def train_step(self, history, history_idx, query_idx, condition, target, deterministic_loss=False, history_mask: Optional[Tensor] = None):
+    def train_step(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        target,
+        deterministic_loss=False,
+        history_mask: Optional[Tensor] = None,
+        return_per_sample: bool = False,
+        return_per_step: bool = False,
+        loss_mask: Optional[Tensor] = None,
+    ):
         """
         Compute the diffusion loss for the given inputs.
         Args:
@@ -509,17 +521,39 @@ class ArbitraryOrderGenerator(nn.Module):
         # put sequence in batch dimension for diffusion loss
         target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
         decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
-        # repeat diffusion_batch_mul times in batch dimension 
-        target = target.repeat_interleave(self.diffusion_batch_mul, dim=0)  # (B * N_patches * batch_mul, dim_patch)
-        decoder_out = decoder_out.repeat_interleave(self.diffusion_batch_mul, dim=0)  # (B * N_patches * batch_mul, dim_latent)
-        # compute diffusion loss
-        loss = self.flow_head(
-            target=target,
-            z=decoder_out,
-            loss_weight=None,
-            deterministic=deterministic_loss,
-        )
-        return loss
+        # compute diffusion loss with optional micro-batching over diffusion_batch_mul
+        reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
+        batch_mul = int(self.diffusion_batch_mul)
+        loss = None
+        for _ in range(batch_mul):
+            chunk = self.flow_head(
+                target=target,
+                z=decoder_out,
+                loss_weight=None,
+                deterministic=deterministic_loss,
+                reduction=reduction,
+            )
+            loss = chunk if loss is None else (loss + chunk)
+        loss = loss / float(batch_mul)
+        if not (return_per_sample or return_per_step or loss_mask is not None):
+            return loss
+        batch_size = history.shape[0]
+        if query_idx.dim() > 1:
+            query_len = query_idx.shape[1]
+        else:
+            query_len = 1
+        loss = loss.view(batch_size, query_len)
+        if loss_mask is not None:
+            mask = loss_mask.to(device=loss.device)
+            if mask.dtype != loss.dtype:
+                mask = mask.to(dtype=loss.dtype)
+            loss = loss * mask
+        if return_per_step:
+            return loss
+        if loss_mask is None:
+            return loss.mean(dim=1)
+        denom = mask.sum(dim=1).clamp_min(1.0)
+        return loss.sum(dim=1) / denom
     
     def generate(
         self,
@@ -608,7 +642,18 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         self.n_discrete_tokens = n_discrete_tokens
         self.to_logits = nn.Linear(dim_latent, n_discrete_tokens)
 
-    def train_step(self, history, history_idx, query_idx, condition, target, history_mask: Optional[Tensor] = None):
+    def train_step(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        target,
+        history_mask: Optional[Tensor] = None,
+        return_per_sample: bool = False,
+        return_per_step: bool = False,
+        loss_mask: Optional[Tensor] = None,
+    ):
         """
         Compute the Cross entropy loss for the given inputs.
         Args:
@@ -632,8 +677,27 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         # compute cross entropy loss
         logits = self.to_logits(decoder_out)  # (B * N_patches, n_discrete_tokens)
-        loss = nn.functional.cross_entropy(logits, target.long())
-        return loss
+        reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
+        loss = nn.functional.cross_entropy(logits, target.long(), reduction=reduction)
+        if not (return_per_sample or return_per_step or loss_mask is not None):
+            return loss
+        batch_size = history.shape[0]
+        if query_idx.dim() > 1:
+            query_len = query_idx.shape[1]
+        else:
+            query_len = 1
+        loss = loss.view(batch_size, query_len)
+        if loss_mask is not None:
+            mask = loss_mask.to(device=loss.device)
+            if mask.dtype != loss.dtype:
+                mask = mask.to(dtype=loss.dtype)
+            loss = loss * mask
+        if return_per_step:
+            return loss
+        if loss_mask is None:
+            return loss.mean(dim=1)
+        denom = mask.sum(dim=1).clamp_min(1.0)
+        return loss.sum(dim=1) / denom
     
     def generate(
         self,

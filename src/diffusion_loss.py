@@ -36,10 +36,11 @@ class FlowMatchLoss(nn.Module):
         loss = ((model_out - u) ** 2)
         return loss.mean(dim=-1)  # mean over channels
     
-    def forward(self, target, z, loss_weight, deterministic=False):
+    def forward(self, target, z, loss_weight, deterministic=False, reduction: str = "mean"):
         """
         In case a loss_weight is provided it is used to weight the loss per element.
         """
+        orig_batch = target.shape[0]
         # sample t
         if deterministic:
             # repeat along batch dimension self.num_sampling_steps times
@@ -51,9 +52,20 @@ class FlowMatchLoss(nn.Module):
             # t = logit_sample(target.shape[0], mean=0.0, std=1.0, device=target.device).unsqueeze(-1)
             t = torch.rand(target.shape[0], 1, device=target.device)
         loss = self.flow_step(target, t, z)
+        if deterministic:
+            loss = loss.view(self.num_sampling_steps, orig_batch).mean(dim=0)
         if loss_weight is not None:
-            loss = (loss * loss_weight).sum() / loss_weight.sum().clamp_min(1.0)
-        return loss.mean() 
+            loss = loss * loss_weight
+            if reduction == "mean":
+                return loss.sum() / loss_weight.sum().clamp_min(1.0)
+            if reduction == "none":
+                return loss
+            raise ValueError(f"Unsupported reduction: {reduction}")
+        if reduction == "mean":
+            return loss.mean()
+        if reduction == "none":
+            return loss
+        raise ValueError(f"Unsupported reduction: {reduction}")
 
     def sample(self, z, cfg=1.0):
         device = z.device

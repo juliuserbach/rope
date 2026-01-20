@@ -118,8 +118,10 @@ class CombinedGenerator(torch.nn.Module):
         )
         steps: List[Tuple[Tensor, Tensor, torch.distributions.Categorical]] = []
         attention_records: Optional[Dict[str, Dict[str, Any]]] = None
-        generator_attn_ctx: Optional[Dict[str, Any]] = None
-        policy_attn_ctx: Optional[Dict[str, Any]] = None
+        generator_attn_ctx_first: Optional[Dict[str, Any]] = None
+        policy_attn_ctx_first: Optional[Dict[str, Any]] = None
+        generator_attn_ctx_last: Optional[Dict[str, Any]] = None
+        policy_attn_ctx_last: Optional[Dict[str, Any]] = None
         generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
         policy_n_cond_tokens = getattr(self.planner, "n_prefix_tokens", 0)
         if getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None:
@@ -140,9 +142,13 @@ class CombinedGenerator(torch.nn.Module):
                 steps.append(step)
             if log_attention and attn_payload:
                 if "generator" in attn_payload:
-                    generator_attn_ctx = attn_payload["generator"]
+                    if generator_attn_ctx_first is None:
+                        generator_attn_ctx_first = attn_payload["generator"]
+                    generator_attn_ctx_last = attn_payload["generator"]
                 if "planner" in attn_payload:
-                    policy_attn_ctx = attn_payload["planner"]
+                    if policy_attn_ctx_first is None:
+                        policy_attn_ctx_first = attn_payload["planner"]
+                    policy_attn_ctx_last = attn_payload["planner"]
 
         # Build canonical canvas from history lazily and unpatchify
         history, _, history_idx, _, _ = state
@@ -151,12 +157,25 @@ class CombinedGenerator(torch.nn.Module):
         out_state = state if return_state else None
         out_steps = steps if record_steps else None
         if log_attention:
-            attention_records = self._build_attention_records(
-                generator_ctx=generator_attn_ctx,
-                policy_ctx=policy_attn_ctx,
+            combined_records: Dict[str, Dict[str, Any]] = {}
+            last_records = self._build_attention_records(
+                generator_ctx=generator_attn_ctx_last,
+                policy_ctx=policy_attn_ctx_last,
                 generator_n_cond_tokens=generator_n_cond_tokens,
                 policy_n_cond_tokens=policy_n_cond_tokens,
             )
+            if last_records:
+                combined_records.update(last_records)
+            first_records = self._build_attention_records(
+                generator_ctx=generator_attn_ctx_first,
+                policy_ctx=policy_attn_ctx_first,
+                generator_n_cond_tokens=generator_n_cond_tokens,
+                policy_n_cond_tokens=policy_n_cond_tokens,
+                label="first",
+            )
+            if first_records:
+                combined_records.update(first_records)
+            attention_records = combined_records or None
         return images, out_state, out_steps, attention_records
 
     def generate_next(
@@ -327,12 +346,15 @@ class CombinedGenerator(torch.nn.Module):
         policy_ctx: Optional[Dict[str, Any]],
         generator_n_cond_tokens: int,
         policy_n_cond_tokens: int,
+        label: Optional[str] = None,
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         if generator_ctx is None and policy_ctx is None:
             return None
 
         records: Dict[str, Dict[str, Any]] = {}
         grid_side = self.grid_size
+        key_suffix = f"_{label}" if label else ""
+        title_suffix = f" ({label})" if label else ""
 
         if generator_ctx is not None:
             heatmaps = build_attention_heatmaps(
@@ -342,10 +364,10 @@ class CombinedGenerator(torch.nn.Module):
                 n_cond_tokens=generator_n_cond_tokens,
             )
             if heatmaps:
-                records["generator"] = {
+                records[f"generator{key_suffix}"] = {
                     "heatmaps": heatmaps,
                     "query_indices": generator_ctx["query_indices"].view(-1).cpu(),
-                    "title_prefix": "Generator query attention",
+                    "title_prefix": f"Generator query attention{title_suffix}",
                 }
 
         if policy_ctx is not None:
@@ -362,10 +384,10 @@ class CombinedGenerator(torch.nn.Module):
             if query_positions is not None:
                 valid_mask = (query_positions.detach().cpu() >= 0)
             if heatmaps:
-                records["policy"] = {
+                records[f"policy{key_suffix}"] = {
                     "heatmaps": heatmaps,
                     "query_indices": actions_cpu,
-                    "title_prefix": "Policy query attention",
+                    "title_prefix": f"Policy query attention{title_suffix}",
                     "valid_mask": valid_mask,
                 }
 

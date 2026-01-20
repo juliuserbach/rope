@@ -5,7 +5,7 @@ latent: true
 given_numbers: 
   - [0, 26]
   - [27, 53]
-  - [54, 80]
+  - [49, 49]
 
 train:
   dataset:
@@ -36,3 +36,13 @@ val:
     shuffle: false
     drop_last: false
     num_workers: ${trainer.num_workers}
+
+# Debug option: overfit a single (image, grid) sample by repeating it.
+# Random Sudoku masks still come from `Environment.reset(...)` (random prefill permutation).
+overfit:
+  enabled: true
+  index: 0
+  length: 5000
+  cache: true
+  clone: true
+  splits: ["train"]

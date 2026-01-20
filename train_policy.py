@@ -36,6 +36,7 @@ from src.logging_utils import log_gradients_to_wandb
 from src.utils import decode, prefill_sudoku_history
 from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
+from data.dataset_wrappers import OverfitSingleSampleDataset
 
 WandbRun = Any
 
@@ -137,8 +138,36 @@ def build_dataloader(
     (preferred) or by falling back to the legacy root/transform path.
     """
     split_cfg = OmegaConf.select(data_cfg, split, default=None)
+    overfit_cfg = OmegaConf.select(data_cfg, "overfit", default=None)
+    overfit_enabled = bool(
+        overfit_cfg is not None and bool(getattr(overfit_cfg, "enabled", False))
+    )
+    overfit_splits: list[str] = ["train"]
+    if overfit_cfg is not None:
+        splits_value = getattr(overfit_cfg, "splits", None)
+        if splits_value is not None:
+            if isinstance(splits_value, str):
+                overfit_splits = [splits_value]
+            elif isinstance(splits_value, (list, tuple)):
+                overfit_splits = [str(item) for item in splits_value]
+            else:
+                overfit_splits = [str(splits_value)]
+
     if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
         dataset = instantiate(split_cfg.dataset)
+        if overfit_enabled and split in overfit_splits:
+            min_length = batch_size
+            if distributed and split == "train":
+                min_length = batch_size * max(1, world_size)
+            length = int(getattr(overfit_cfg, "length", 100_000))
+            length = max(length, min_length)
+            dataset = OverfitSingleSampleDataset(
+                dataset,
+                index=int(getattr(overfit_cfg, "index", 0)),
+                length=length,
+                cache=bool(getattr(overfit_cfg, "cache", True)),
+                clone=bool(getattr(overfit_cfg, "clone", True)),
+            )
         loader_cfg = getattr(split_cfg, "loader", None)
         loader_kwargs = (
             OmegaConf.to_container(loader_cfg, resolve=True)
@@ -168,7 +197,7 @@ def build_dataloader(
             loader_kwargs["sampler"] = sampler
             loader_kwargs["shuffle"] = False
         else:
-            loader_kwargs.setdefault("shuffle", True)
+            loader_kwargs.setdefault("shuffle", not (overfit_enabled and split in overfit_splits))
         loader_kwargs.setdefault("drop_last", True)
         loader_kwargs.setdefault("num_workers", num_workers)
         loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
@@ -219,6 +248,21 @@ def build_dataloader(
     else:
         sampler = None
 
+    if overfit_enabled and split in overfit_splits:
+        min_length = batch_size
+        if distributed and split == "train":
+            min_length = batch_size * max(1, world_size)
+        length = int(getattr(overfit_cfg, "length", 100_000))
+        length = max(length, min_length)
+        dataset = OverfitSingleSampleDataset(
+            dataset,
+            index=int(getattr(overfit_cfg, "index", 0)),
+            length=length,
+            cache=bool(getattr(overfit_cfg, "cache", True)),
+            clone=bool(getattr(overfit_cfg, "clone", True)),
+        )
+        shuffle_flag = False
+
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -263,18 +307,16 @@ def compute_process_advantages(
     eps: float = 1e-5,
 ) -> Tensor:
     """
-    Compute GRPO process-supervision advantages with group-normalized step rewards.
+    Compute GRPO process-supervision advantages with per-timestep group-normalized rewards.
     rewards/active_mask: (T, B)
     """
     grouped_rewards = rewards.view(rewards.shape[0], -1, group_size)
     grouped_active = active_mask.view(active_mask.shape[0], -1, group_size)
     active_float = grouped_active.to(rewards.dtype)
-    # test what happens with all active
-    # active_float = torch.ones_like(active_float)
-    count = active_float.sum(dim=(0, 2), keepdim=True).clamp_min(1.0)
-    mean = (grouped_rewards * active_float).sum(dim=(0, 2), keepdim=True) / count
+    count = active_float.sum(dim=2, keepdim=True).clamp_min(1.0)
+    mean = (grouped_rewards * active_float).sum(dim=2, keepdim=True) / count
     var = ((grouped_rewards - mean) ** 2 * active_float).sum(
-        dim=(0, 2), keepdim=True
+        dim=2, keepdim=True
     ) / count
     std = var.sqrt().clamp_min(eps)
     normalized_rewards = (grouped_rewards - mean) / std
@@ -405,6 +447,7 @@ def evaluate_policy_metrics(
     online_encoding: bool,
     latent_mode: bool,
     num_classes: Optional[int],
+    accuracy_classifier_path: Optional[str] = None,
 ) -> Dict[str, float]:
     """
     Evaluate the current policy/generator pair for FID/IS/Sudoku accuracy.
@@ -416,6 +459,8 @@ def evaluate_policy_metrics(
     want_fid = bool(metrics_cfg.get("fid"))
     want_is = bool(metrics_cfg.get("inception_score"))
     accuracy_ckpt = metrics_cfg.get("accuracy")
+    if accuracy_ckpt and accuracy_classifier_path:
+        accuracy_ckpt = accuracy_classifier_path
     real_dataset = metrics_cfg.get("real_dataset_path", None)
     if real_dataset_path is not None:
         real_dataset = real_dataset_path
@@ -493,7 +538,20 @@ def evaluate_policy_metrics(
                     initial_state=initial_state,
                 )
 
-                pred_digits = evaluator.classify_latents(generated)
+                if getattr(evaluator, "uses_latent_classifier", False):
+                    pred_digits = evaluator.classify_latents(generated)
+                else:
+                    if vae is None:
+                        raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                    latents = generated
+                    scale = getattr(vae, "scale_factor", None)
+                    if scale is None:
+                        scale = vae_scale_factor if vae_scale_factor else None
+                    if scale is not None:
+                        latents = latents / scale
+                    decoded = vae.decode(latents)
+                    decoded = decoded.add(1).div(2).clamp(0, 1)
+                    pred_digits = evaluator.classify_digits(decoded)
                 valid = evaluator.is_valid_sudoku(pred_digits).float()
                 valid_scores.append(valid)
                 processed += batch_size
@@ -872,6 +930,33 @@ def collect_episode(
 
     # Reset environment
     state = env.reset(given_ratio=given_ratio, group_size=group_size)
+    init_state = {
+        "history": state["history"].detach().clone(),
+        "history_latent": state["history_latent"].detach().clone(),
+        "history_idx": state["history_idx"].detach().clone(),
+        "history_mask": (
+            state["history_mask"].detach().clone()
+            if state.get("history_mask") is not None
+            else None
+        ),
+        "mask": state["mask"].detach().clone(),
+        "condition": (
+            state["condition"].detach().clone()
+            if state.get("condition") is not None
+            else None
+        ),
+        "gt_patches": state["gt_patches"],
+        "gt_image": state["gt_image"].detach().clone(),
+        "gt": (
+            state["gt"].detach().clone()
+            if state.get("gt") is not None and torch.is_tensor(state.get("gt"))
+            else state["gt_image"].detach().clone()
+        ),
+        "gt_digits": state.get("gt_digits"),
+        "given_mask": state.get("given_mask"),
+        "valid": state.get("valid"),
+        "done_mask": state.get("done_mask"),
+    }
     policy_cache = None
     init_cache = getattr(policy, "init_kv_cache", None)
     if callable(init_cache):
@@ -951,6 +1036,7 @@ def collect_episode(
         "rewards": torch.stack(rewards),  # (T, B)
         "dones": torch.stack(dones),  # (T, B) per-sample termination mask
         "valids": torch.stack(valids),  # (T, B) validity after each action
+        "init_state": init_state,
     }
     if conditions:
         trajectory["conditions"] = torch.stack(conditions)
@@ -970,7 +1056,289 @@ def collect_episode(
     if final_valid is not None:
         trajectory["final_valid"] = final_valid.detach().clone()
     trajectory["start_t"] = start_t
+    diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
+    if diffusion_reward_mode == "post_episode" and (
+        env.diffusion_reward or env.generator_trainable
+    ):
+        history_full = trajectory.get("history_full")
+        history_idx_full = trajectory.get("history_idx_full")
+        if history_full is not None and history_idx_full is not None:
+            history_mask_full = trajectory.get("history_mask_full")
+            condition_full = trajectory.get("condition")
+            gt_patches = trajectory["init_state"]["gt_patches"]
+            safe_query_idx = history_idx_full.clamp(min=0)
+            dim_patch = gt_patches.shape[-1]
+            target = torch.gather(
+                gt_patches,
+                dim=1,
+                index=safe_query_idx.unsqueeze(-1).expand(-1, -1, dim_patch),
+            )
+            if history_mask_full is None:
+                loss_mask = torch.ones_like(history_idx_full, dtype=torch.bool)
+            else:
+                loss_mask = history_mask_full.to(dtype=torch.bool)
+            if start_t > 0:
+                given_mask = (
+                    torch.arange(loss_mask.shape[1], device=loss_mask.device)
+                    .unsqueeze(0)
+                    .lt(start_t)
+                )
+                loss_mask = loss_mask & ~given_mask
+            batch_chunk = int(
+                env.config["reward"].get("diffusion_reward_batch_chunk", 0)
+            )
+            if batch_chunk <= 0 or batch_chunk >= history_full.shape[0]:
+                diffusion_loss_seq = env.generator.train_step(
+                    history=history_full,
+                    history_idx=history_idx_full,
+                    query_idx=safe_query_idx,
+                    condition=condition_full,
+                    target=target,
+                    deterministic_loss=True,
+                    history_mask=history_mask_full,
+                    return_per_step=True,
+                    loss_mask=loss_mask,
+                )
+            else:
+                diffusion_loss_seq = torch.zeros(
+                    history_full.shape[0],
+                    history_full.shape[1],
+                    device=history_full.device,
+                    dtype=target.dtype,
+                )
+                for start in range(0, history_full.shape[0], batch_chunk):
+                    end = min(start + batch_chunk, history_full.shape[0])
+                    slice_obj = slice(start, end)
+                    diffusion_loss_seq[slice_obj] = env.generator.train_step(
+                        history=history_full[slice_obj],
+                        history_idx=history_idx_full[slice_obj],
+                        query_idx=safe_query_idx[slice_obj],
+                        condition=(
+                            condition_full[slice_obj]
+                            if condition_full is not None
+                            else None
+                        ),
+                        target=target[slice_obj],
+                        deterministic_loss=True,
+                        history_mask=(
+                            history_mask_full[slice_obj]
+                            if history_mask_full is not None
+                            else None
+                        ),
+                        return_per_step=True,
+                        loss_mask=loss_mask[slice_obj],
+                    )
+            total_steps = trajectory["rewards"].shape[0]
+            end_t = min(start_t + total_steps, diffusion_loss_seq.shape[1])
+            diffusion_losses = diffusion_loss_seq[:, start_t:end_t]
+            if diffusion_losses.shape[1] < total_steps:
+                pad = total_steps - diffusion_losses.shape[1]
+                pad_tensor = torch.zeros(
+                    diffusion_losses.shape[0],
+                    pad,
+                    device=diffusion_losses.device,
+                    dtype=diffusion_losses.dtype,
+                )
+                diffusion_losses = torch.cat([diffusion_losses, pad_tensor], dim=1)
+            diffusion_losses = diffusion_losses.transpose(0, 1)
+            active_mask = trajectory.get("active")
+            if active_mask is not None:
+                diffusion_losses = diffusion_losses * active_mask.to(
+                    device=diffusion_losses.device, dtype=diffusion_losses.dtype
+                )
+            if env.diffusion_reward:
+                trajectory["rewards"] = (
+                    trajectory["rewards"]
+                    - diffusion_losses * env.diffusion_reward_scale
+                )
+            trajectory["diffusion_losses"] = [
+                diffusion_losses[t] for t in range(diffusion_losses.shape[0])
+            ]
     return trajectory
+
+
+@torch.no_grad()
+def greedy_success_rate(
+    env: Environment,
+    policy: PointerPlanner,
+    *,
+    init_state: Dict[str, Any],
+    start_t: int,
+) -> float:
+    state: Dict[str, Any] = {
+        "history": init_state["history"].detach().clone(),
+        "history_latent": init_state["history_latent"].detach().clone(),
+        "history_idx": init_state["history_idx"].detach().clone(),
+        "history_mask": (
+            init_state["history_mask"].detach().clone()
+            if init_state.get("history_mask") is not None
+            else None
+        ),
+        "mask": init_state["mask"].detach().clone(),
+        "gt_image": init_state["gt_image"].detach().clone(),
+        "gt": init_state["gt"].detach().clone(),
+        "gt_patches": init_state["gt_patches"],
+        "condition": init_state.get("condition"),
+        "gt_digits": init_state.get("gt_digits"),
+        "given_mask": init_state.get("given_mask"),
+        "valid": (
+            init_state["valid"].detach().clone()
+            if init_state.get("valid") is not None
+            else torch.ones(init_state["mask"].shape[0], device=init_state["mask"].device)
+        ),
+        "done_mask": (
+            init_state["done_mask"].detach().clone()
+            if init_state.get("done_mask") is not None
+            else torch.zeros(init_state["mask"].shape[0], device=init_state["mask"].device, dtype=torch.bool)
+        ),
+        "kv_cache": env.generator.init_kv_cache(),
+    }
+
+    policy_cache = None
+    init_cache = getattr(policy, "init_kv_cache", None)
+    if callable(init_cache):
+        policy_cache = init_cache()
+
+    was_training = policy.training
+    policy.eval()
+    try:
+        for t in range(int(start_t), int(env.seq_len)):
+            history = state["history"]
+            history_idx = state["history_idx"]
+            mask = state["mask"]
+            condition = state.get("condition")
+            history_mask = state.get("history_mask")
+
+            policy_out = policy(
+                history,
+                history_idx,
+                mask,
+                condition,
+                cache=policy_cache,
+                history_mask=history_mask,
+            )
+            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
+            action = torch.argmax(dist.logits, dim=-1)
+            next_state, _, _, _ = env.step(state, action, t)
+            state = next_state
+    finally:
+        if was_training:
+            policy.train()
+
+    final_valid = state.get("valid")
+    if final_valid is None:
+        return float("nan")
+    return final_valid.to(torch.float32).mean().item()
+
+
+def _compare_cache_vs_sequence_logprobs(
+    policy: PointerPlanner,
+    trajectory: Dict[str, Any],
+    seq_logprobs: Tensor,
+    actions: Tensor,
+    active_mask: Tensor,
+    condition: Optional[Tensor],
+    candidate_masks: Optional[Tensor],
+    *,
+    max_steps: int = 0,
+    max_batch: int = 0,
+) -> Dict[str, float]:
+    base_policy = policy.module if hasattr(policy, "module") else policy
+    init_kv_cache = getattr(base_policy, "init_kv_cache", None)
+    if not callable(init_kv_cache):
+        return {}
+
+    histories = trajectory.get("histories")
+    history_idx = trajectory.get("history_idx")
+    masks = trajectory.get("masks")
+    if not histories or not history_idx or not masks:
+        return {}
+
+    device = seq_logprobs.device
+    total_steps = min(len(histories), seq_logprobs.shape[0])
+    total_batch = seq_logprobs.shape[1]
+    steps = min(max_steps, total_steps) if max_steps > 0 else total_steps
+    batch = min(max_batch, total_batch) if max_batch > 0 else total_batch
+
+    history_masks_list = trajectory.get("history_masks") or []
+    cache = init_kv_cache()
+
+    if condition is not None:
+        condition = condition.to(device=device, dtype=torch.long)
+        if condition.dim() >= 1 and condition.size(0) == total_batch:
+            condition = condition[:batch]
+
+    cache_logits: List[Tensor] = []
+    with torch.no_grad():
+        for t in range(steps):
+            history_t = histories[t][:batch].to(device=device)
+            history_idx_t = history_idx[t][:batch].to(device=device, dtype=torch.long)
+            mask_t = masks[t][:batch].to(device=device, dtype=torch.bool)
+            if t < len(history_masks_list):
+                history_mask_t = history_masks_list[t][:batch].to(
+                    device=device, dtype=torch.bool
+                )
+            else:
+                history_mask_t = None
+
+            policy_out = base_policy(
+                history_t,
+                history_idx_t,
+                mask_t,
+                condition,
+                history_mask=history_mask_t,
+                cache=cache,
+            )
+            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
+            cache_logits.append(dist.logits)
+
+    if not cache_logits:
+        return {}
+
+    cache_logits_tensor = torch.stack(cache_logits, dim=0)
+    seq_logprobs_slice = seq_logprobs[:steps, :batch]
+    if cache_logits_tensor.shape != seq_logprobs_slice.shape:
+        return {}
+
+    cache_logprobs_tensor = torch.log_softmax(cache_logits_tensor, dim=-1)
+
+    diff = (cache_logprobs_tensor - seq_logprobs_slice).abs()
+    active_slice = active_mask[:steps, :batch]
+    candidate_slice = (
+        candidate_masks[:steps, :batch] if candidate_masks is not None else None
+    )
+    active_flat = active_slice.reshape(-1)
+    diff_flat = diff.reshape(-1, diff.shape[-1])
+    if candidate_slice is not None:
+        valid_token_mask = candidate_slice.reshape(-1, candidate_slice.shape[-1])
+        valid_flat = active_flat.unsqueeze(-1) & valid_token_mask
+    else:
+        valid_flat = active_flat.unsqueeze(-1)
+
+    metrics: Dict[str, float] = {}
+    if valid_flat.any():
+        diff_active = diff_flat[valid_flat]
+        metrics["cache_seq_logprob_abs_mean"] = float(diff_active.mean().item())
+        metrics["cache_seq_logprob_abs_max"] = float(diff_active.max().item())
+
+    actions_slice = actions[:steps, :batch]
+    cache_action = cache_logprobs_tensor.gather(
+        -1, actions_slice.unsqueeze(-1)
+    ).squeeze(-1)
+    seq_action = seq_logprobs_slice.gather(
+        -1, actions_slice.unsqueeze(-1)
+    ).squeeze(-1)
+    action_diff = (cache_action - seq_action).abs()
+    if active_slice.any():
+        action_diff_active = action_diff[active_slice]
+        metrics["cache_seq_action_logprob_abs_mean"] = float(
+            action_diff_active.mean().item()
+        )
+        metrics["cache_seq_action_logprob_abs_max"] = float(
+            action_diff_active.max().item()
+        )
+
+    return metrics
 
 
 def grpo_update(
@@ -989,17 +1357,6 @@ def grpo_update(
     device = actions.device
 
     candidate_masks = torch.stack(masks, dim=0).to(device=device, dtype=torch.bool)
-    history_full = trajectory.get("history_full")
-    history_idx_full = trajectory.get("history_idx_full")
-    if history_full is None or history_idx_full is None:
-        raise ValueError(
-            "Trajectory is missing final history for sequence GRPO update."
-        )
-    history_full = history_full.to(device=device)
-    history_idx_full = history_idx_full.to(device=device)
-    history_mask_full = trajectory.get("history_mask_full")
-    if history_mask_full is not None:
-        history_mask_full = history_mask_full.to(device=device)
 
     condition = trajectory.get("condition")
     if condition is None:
@@ -1018,6 +1375,7 @@ def grpo_update(
     clip_coef = float(grpo_cfg.clip_coef)
     ent_coef = float(grpo_cfg.entropy_coef)
     max_grad_norm = float(grpo_cfg.max_grad_norm)
+    num_grpo_steps = max(1, int(getattr(grpo_cfg, "grpo_epochs", 1)))
 
     stats = {
         "policy_loss": 0.0,
@@ -1033,72 +1391,165 @@ def grpo_update(
         return stats
 
     base_policy = policy.module if hasattr(policy, "module") else policy
-    if not hasattr(base_policy, "sequence_logits"):
-        raise TypeError(
-            "Sequence GRPO update requires a causal policy with sequence_logits()."
-        )
+    history_full = None
+    history_idx_full = None
+    history_mask_full = None
+    histories = None
+    history_idx_steps = None
+    history_masks_list: List[Tensor] = []
+    conditions_steps = None
+    init_kv_cache = None
+    if hasattr(base_policy, "sequence_logits"):
+        history_full = trajectory.get("history_full")
+        history_idx_full = trajectory.get("history_idx_full")
+        if history_full is None or history_idx_full is None:
+            raise ValueError(
+                "Trajectory is missing final history for sequence GRPO update."
+            )
+        history_full = history_full.to(device=device)
+        history_idx_full = history_idx_full.to(device=device)
+        history_mask_full = trajectory.get("history_mask_full")
+        if history_mask_full is not None:
+            history_mask_full = history_mask_full.to(device=device)
+    else:
+        histories = trajectory.get("histories")
+        history_idx_steps = trajectory.get("history_idx")
+        if not histories or not history_idx_steps:
+            raise ValueError(
+                "Trajectory is missing per-step histories for GRPO update."
+            )
+        history_masks_list = trajectory.get("history_masks") or []
+        conditions_steps = trajectory.get("conditions")
+        init_kv_cache = getattr(base_policy, "init_kv_cache", None)
 
-    logits = base_policy.sequence_logits(
-        history_full,
-        history_idx_full,
-        condition,
-        history_mask=history_mask_full,
-    )
-    if logits.ndim != 3:
-        raise ValueError("sequence_logits must return (B, T, N) logits.")
-    if logits.shape[1] < T:
-        raise ValueError(
-            "Sequence logits shorter than action sequence; check history length."
-        )
-    if logits.shape[1] > T:
-        logits = logits[:, -T:]
-    logits = logits.transpose(0, 1)  # (T, B, N)
-    if logits.shape[0] != candidate_masks.shape[0]:
-        raise ValueError("Candidate masks do not align with sequence logits.")
+    def compute_logits() -> Tensor:
+        if hasattr(base_policy, "sequence_logits"):
+            logits_seq = base_policy.sequence_logits(
+                history_full,
+                history_idx_full,
+                condition,
+                history_mask=history_mask_full,
+            )
+            if logits_seq.ndim != 3:
+                raise ValueError("sequence_logits must return (B, T, N) logits.")
+            if logits_seq.shape[1] < T:
+                raise ValueError(
+                    "Sequence logits shorter than action sequence; check history length."
+                )
+            if logits_seq.shape[1] > T:
+                logits_seq = logits_seq[:, -T:]
+            return logits_seq.transpose(0, 1)  # (T, B, N)
 
-    mask_fill = torch.finfo(logits.dtype).min
-    logits = logits.masked_fill(~candidate_masks, mask_fill)
+        cache = init_kv_cache() if callable(init_kv_cache) else None
+        logits_steps: List[Tensor] = []
+        for t in range(T):
+            history_t = histories[t].to(device=device)
+            history_idx_t = history_idx_steps[t].to(device=device, dtype=torch.long)
+            cand_mask_t = candidate_masks[t].to(device=device, dtype=torch.bool)
+            if t < len(history_masks_list):
+                history_mask_t = history_masks_list[t].to(
+                    device=device, dtype=torch.bool
+                )
+            else:
+                history_mask_t = None
+            condition_t = condition
+            if conditions_steps is not None and conditions_steps.numel() > 0:
+                condition_t = conditions_steps[t].to(device=device, dtype=torch.long)
 
-    # active_flat = active_mask.reshape(-1)
-    logits_flat = logits.reshape(-1, logits.shape[-1])
+            policy_out = base_policy(
+                history_t,
+                history_idx_t,
+                cand_mask_t,
+                condition_t,
+                history_mask=history_mask_t,
+                cache=cache,
+            )
+            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
+            logits_steps.append(dist.logits)
+        return torch.stack(logits_steps, dim=0)  # (T, B, N)
+
     actions_flat = actions.reshape(-1)
     old_log_flat = old_log_probs.reshape(-1).detach()
     adv_flat = advantages.reshape(-1).detach()
-
-    log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
-    logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
-    entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
-
     active_mask_flat = active_mask.reshape(-1)
     if not active_mask_flat.any():
         return stats
-    logprob = logprob_all[active_mask_flat]
     old_log = old_log_flat[active_mask_flat]
     adv = adv_flat[active_mask_flat]
-    entropy_flat = entropy_all[active_mask_flat]
 
-    ratio = torch.exp(logprob - old_log)
-    clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-    policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
-    entropy = entropy_flat.mean()
+    debug_cache_compare = bool(getattr(grpo_cfg, "debug_cache_compare", False))
+    debug_steps = int(getattr(grpo_cfg, "debug_cache_compare_steps", 0))
+    debug_batch = int(getattr(grpo_cfg, "debug_cache_compare_batch", 0))
 
-    loss = policy_loss - ent_coef * entropy
+    policy_loss_sum = 0.0
+    entropy_sum = 0.0
+    grad_norm_sum = 0.0
+    approx_kl_last = 0.0
+    clipfrac_last = 0.0
+    updates_done = 0
 
-    optimiser.zero_grad()
-    loss.backward()
-    grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
-    optimiser.step()
+    for step_idx in range(num_grpo_steps):
+        logits = compute_logits()
+        if logits.shape[0] != candidate_masks.shape[0]:
+            raise ValueError("Candidate masks do not align with sequence logits.")
 
-    with torch.no_grad():
-        approx_kl = (old_log - logprob).mean().clamp_min(0.0)
-        clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
+        mask_fill = torch.finfo(logits.dtype).min
+        logits = logits.masked_fill(~candidate_masks, mask_fill)
 
-    stats["policy_loss"] = policy_loss.item()
-    stats["entropy"] = entropy.item()
-    stats["approx_kl"] = approx_kl.item()
-    stats["clipfrac"] = clip_fraction.item()
-    stats["grad_norm"] = float(grad_norm)
-    stats["updates"] = 1
+        logits_flat = logits.reshape(-1, logits.shape[-1])
+        log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
+
+        if debug_cache_compare and step_idx == 0:
+            log_probs_raw = torch.log_softmax(logits, dim=-1)
+            stats.update(
+                _compare_cache_vs_sequence_logprobs(
+                    policy,
+                    trajectory,
+                    log_probs_raw,
+                    actions,
+                    active_mask,
+                    condition,
+                    candidate_masks,
+                    max_steps=debug_steps,
+                    max_batch=debug_batch,
+                )
+            )
+        logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
+        entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
+
+        logprob = logprob_all[active_mask_flat]
+        entropy_flat = entropy_all[active_mask_flat]
+
+        ratio = torch.exp(logprob - old_log)
+        clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+        policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
+        entropy = entropy_flat.mean()
+
+        loss = policy_loss - ent_coef * entropy
+
+        optimiser.zero_grad()
+        loss.backward()
+        grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
+        optimiser.step()
+
+        with torch.no_grad():
+            approx_kl = (old_log - logprob).mean().clamp_min(0.0)
+            clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
+
+        policy_loss_sum += policy_loss.item()
+        entropy_sum += entropy.item()
+        grad_norm_sum += float(grad_norm)
+        approx_kl_last = approx_kl.item()
+        clipfrac_last = clip_fraction.item()
+        updates_done += 1
+
+    if updates_done > 0:
+        stats["policy_loss"] = policy_loss_sum / updates_done
+        stats["entropy"] = entropy_sum / updates_done
+        stats["approx_kl"] = approx_kl_last
+        stats["clipfrac"] = clipfrac_last
+        stats["grad_norm"] = grad_norm_sum / updates_done
+        stats["updates"] = updates_done
     return stats
 
 
@@ -1166,6 +1617,15 @@ def main(cfg: DictConfig) -> None:
             eval_metrics = metrics_dict
     eval_loader: Optional[DataLoader] = None
     if eval_metrics.get("accuracy"):
+        overfit_cfg = OmegaConf.select(cfg.data, "overfit", default=None)
+        overfit_enabled = bool(
+            overfit_cfg is not None and bool(getattr(overfit_cfg, "enabled", False))
+        )
+        accuracy_eval_split = "train" if overfit_enabled else "val"
+        if overfit_enabled:
+            print(
+                "[Eval] Overfit mode enabled; using training split for accuracy evaluation."
+            )
         try:
             eval_loader = build_dataloader(
                 cfg.data,
@@ -1173,7 +1633,7 @@ def main(cfg: DictConfig) -> None:
                 img_channels=img_chs,
                 batch_size=int(cfg.trainer.batch_size),
                 num_workers=int(cfg.dataloader.num_workers),
-                split="val",
+                split=accuracy_eval_split,
                 distributed=False,
             )
         except Exception as exc:  # pragma: no cover - fallback is informational
@@ -1417,6 +1877,10 @@ def main(cfg: DictConfig) -> None:
     running_return_mean: Optional[float] = None
     running_return_momentum = 0.1
     grpo_group_size = max(1, int(cfg.grpo.group_size))
+    greedy_cfg = getattr(cfg.trainer, "greedy_success_rate", None)
+    greedy_rate_enabled = bool(greedy_cfg and greedy_cfg.get("enabled", True))
+    greedy_rate_interval = int(greedy_cfg.get("interval", log_interval)) if greedy_cfg else log_interval
+    greedy_rate_interval = max(1, greedy_rate_interval)
 
     for update_idx in range(start_update, total_updates + 1):
         if distributed and isinstance(dataloader.sampler, DistributedSampler):
@@ -1440,6 +1904,17 @@ def main(cfg: DictConfig) -> None:
             trajectory = collect_episode(
                 env, policy, device, given_ratio, group_size=grpo_group_size
             )
+        greedy_rate_value = None
+        if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
+            init_state = trajectory.get("init_state")
+            start_t = int(trajectory.get("start_t", 0))
+            if isinstance(init_state, dict):
+                greedy_rate_value = greedy_success_rate(
+                    env,
+                    policy.module if hasattr(policy, "module") else policy,
+                    init_state=init_state,
+                    start_t=start_t,
+                )
         batch_given = trajectory.get("given_ratio", given_ratio)
         if torch.is_tensor(batch_given):
             batch_given = batch_given.detach()
@@ -1641,6 +2116,17 @@ def main(cfg: DictConfig) -> None:
             ),
             "running_return_mean": float(running_return_mean),
         }
+        if greedy_rate_value is not None:
+            metrics["success_rate_greedy"] = float(greedy_rate_value)
+        if "cache_seq_logprob_abs_mean" in stats:
+            metrics["cache_seq_logprob_abs_mean"] = stats["cache_seq_logprob_abs_mean"]
+            metrics["cache_seq_logprob_abs_max"] = stats["cache_seq_logprob_abs_max"]
+            metrics["cache_seq_action_logprob_abs_mean"] = stats[
+                "cache_seq_action_logprob_abs_mean"
+            ]
+            metrics["cache_seq_action_logprob_abs_max"] = stats[
+                "cache_seq_action_logprob_abs_max"
+            ]
         if valid_prefix_len_mean is not None:
             metrics["valid_prefix_len_mean"] = valid_prefix_len_mean
         if valid_prefix_fraction_mean is not None:
@@ -1671,6 +2157,7 @@ def main(cfg: DictConfig) -> None:
                 online_encoding=online_encoding,
                 latent_mode=latent_mode,
                 num_classes=n_classes,
+                accuracy_classifier_path=str(cfg.env.classifier_path),
             )
             metrics.update(eval_results)
         if wandb_run is not None and is_rank0(rank):
@@ -1699,6 +2186,21 @@ def main(cfg: DictConfig) -> None:
                 ),
                 "diagnostics/running_return_mean": float(running_return_mean),
             }
+            if greedy_rate_value is not None:
+                wandb_metrics["diagnostics/success_rate_greedy"] = float(greedy_rate_value)
+            if "cache_seq_logprob_abs_mean" in stats:
+                wandb_metrics["diagnostics/cache_seq_logprob_abs_mean"] = stats[
+                    "cache_seq_logprob_abs_mean"
+                ]
+                wandb_metrics["diagnostics/cache_seq_logprob_abs_max"] = stats[
+                    "cache_seq_logprob_abs_max"
+                ]
+                wandb_metrics["diagnostics/cache_seq_action_logprob_abs_mean"] = stats[
+                    "cache_seq_action_logprob_abs_mean"
+                ]
+                wandb_metrics["diagnostics/cache_seq_action_logprob_abs_max"] = stats[
+                    "cache_seq_action_logprob_abs_max"
+                ]
             if valid_prefix_len_mean is not None:
                 wandb_metrics["diagnostics/valid_prefix_len_mean"] = (
                     valid_prefix_len_mean
@@ -1734,6 +2236,11 @@ def main(cfg: DictConfig) -> None:
                 if generator_loss_value is not None
                 else ""
             )
+            greedy_str = (
+                f" greedy_success: {greedy_rate_value:.4f}"
+                if greedy_rate_value is not None
+                else ""
+            )
             if is_rank0(rank):
                 print(
                     f"[Update {update_idx:05d}] "
@@ -1743,6 +2250,7 @@ def main(cfg: DictConfig) -> None:
                     f"collection_time: {collection_time:.3f}s"
                     f" update_time: {update_time:.3f}s"
                     f"{gen_loss_str}"
+                    f"{greedy_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
             render_conditions = trajectory.get("conditions")

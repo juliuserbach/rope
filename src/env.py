@@ -37,8 +37,13 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.diffusion_reward = config["reward"].get("diffusion_reward", False)
         self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
+        self.diffusion_reward_mode = str(
+            config["reward"].get("diffusion_reward_mode", "per_step")
+        ).lower()
         self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
+        self._fixed_givens_permutation = None
+        self._fixed_givens_seed = None
     
     def reset(self, given_ratio: float , group_size: int = 1):
         # given_ratio may be a scalar or per-sample tensor; values are clipped to [0, 1].
@@ -50,6 +55,7 @@ class Environment():
 
         gt, condition = sample
         device = self.device
+        base_batch_size = gt.shape[0]
 
         if group_size > 1:
             gt = gt.repeat_interleave(group_size, dim=0)
@@ -99,14 +105,76 @@ class Environment():
         )  # B, N_patches, dim_patch
 
         num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
+        permutation = None
+        givens_cfg = self.config.get("givens", None)
+        givens_mode = "random"
+        givens_seed = 0
+        givens_history_order = "random"
+        if givens_cfg is not None:
+            givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
+            givens_seed = int(givens_cfg.get("seed", givens_seed))
+            givens_history_order = str(
+                givens_cfg.get("history_order", givens_history_order)
+            ).lower().strip()
+
+        if givens_mode == "fixed":
+            needs_init = (
+                self._fixed_givens_permutation is None
+                or self._fixed_givens_seed != givens_seed
+                or (
+                    torch.is_tensor(self._fixed_givens_permutation)
+                    and self._fixed_givens_permutation.shape[-1] != self.seq_len
+                )
+            )
+            if needs_init:
+                gen = torch.Generator(device=device)
+                gen.manual_seed(givens_seed)
+                self._fixed_givens_permutation = torch.argsort(
+                    torch.rand(1, self.seq_len, device=device, generator=gen), dim=-1
+                )
+                self._fixed_givens_seed = givens_seed
+            base_perm = self._fixed_givens_permutation
+            if base_perm.device != device:
+                base_perm = base_perm.to(device)
+            base_perm = base_perm.expand(base_batch_size, -1)
+            permutation = (
+                base_perm.repeat_interleave(group_size, dim=0)
+                if group_size > 1
+                else base_perm
+            )
+        elif group_size > 1:
+            base_perm = torch.argsort(
+                torch.rand(base_batch_size, self.seq_len, device=device), dim=-1
+            )
+            permutation = base_perm.repeat_interleave(group_size, dim=0)
         history, history_idx, history_mask, mask = prefill_sudoku_history(
             patch_tokens=gt_patches,
             num_given=num_given,
             img_size=self.image_size,
             patch_size=self.generator.patch_size,
             device=device,
+            permutation=permutation,
             require_uniform=False,
         )
+        if (
+            givens_history_order in {"sorted", "canonical"}
+            and history_idx.numel() > 0
+            and history.shape[1] > 0
+        ):
+            # Sort the prefilled givens by cell index (history_idx) to reduce order noise.
+            # Keep padded entries at the end by assigning them a large sort key.
+            num_patches = int(self.seq_len)
+            pad_key = num_patches + 1
+            sort_key = torch.where(
+                history_mask.to(torch.bool),
+                history_idx,
+                torch.full_like(history_idx, pad_key),
+            )
+            order = torch.argsort(sort_key, dim=1)
+            history_idx = torch.gather(history_idx, 1, order)
+            history_mask = torch.gather(history_mask, 1, order)
+            order_expanded = order.unsqueeze(-1).expand(-1, -1, history.shape[-1])
+            history = torch.gather(history, 1, order_expanded)
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
 
@@ -197,7 +265,10 @@ class Environment():
         diffusion_loss = None
 
 
-        if self.diffusion_reward or self.generator_trainable:
+        if (
+            (self.diffusion_reward or self.generator_trainable)
+            and self.diffusion_reward_mode == "per_step"
+        ):
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
                 history_latent,
@@ -206,7 +277,8 @@ class Environment():
                 condition=condition,
                 target=target_patch.unsqueeze(1),
                 history_mask=history_mask,
-                deterministic_loss=False,
+                deterministic_loss=True,
+                return_per_sample=True,
             )
             if self.diffusion_reward:
                 reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
@@ -252,12 +324,26 @@ class Environment():
                     classifier_path,
                     device=self.device,
                 )
-            cell_latents = predicted_patch.view(
-                batch_size, self.generator.dim_patch, 1, 1
-            )
-            pred_cell_digit = self.sudoku_evaluator.classify_latents(cell_latents).view(batch_size)
+            if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
+                cell_latents = predicted_patch.view(
+                    batch_size, self.generator.dim_patch, 1, 1
+                )
+                pred_cell_digit = self.sudoku_evaluator.classify_latents(cell_latents).view(batch_size)
+            else:
+                if self.vae is None:
+                    raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                latents = predicted_patch
+                scale = getattr(self.vae, "scale_factor", None)
+                if scale is not None:
+                    latents = latents / scale
+                decoded = self.vae.decode(latents)
+                decoded = decoded.add(1).div(2).clamp(0, 1)
+                logits = self.sudoku_evaluator.classifier(decoded)
+                pred_cell_digit = self.sudoku_evaluator._logits_to_digits(
+                    logits, batch_size, 1, 1
+                ).view(batch_size)
             flat_gt_digits = gt_digits.view(batch_size, -1)
-            gt_cell_digit = flat_gt_digits[batch_indices, flat_query_idx]
+            gt_cell_digit = flat_gt_digits[batch_indices, query_idx.view(-1)]
             digit_correct = pred_cell_digit.eq(gt_cell_digit)
             digit_correct = torch.where(active_mask, digit_correct, torch.ones_like(digit_correct))
             valid_bool = torch.logical_and(prev_valid, digit_correct)
@@ -287,13 +373,24 @@ class Environment():
             eval_idx = torch.cat([history_idx, flat_query_idx.view(batch_size, 1)], dim=1)
             eval_mask = torch.cat([hist_mask, active_mask.view(batch_size, 1)], dim=1)
             canonical = self.generator.scatter_to_canonical(eval_patches, eval_idx, mask=eval_mask)
-            canvas = self.generator.unpatchify(
+            generated_images = self.generator.unpatchify(
                 canonical,
                 self.generator.patch_size,
                 self.image_size,
                 self.image_size,
             )
-            pred_digits = self.sudoku_evaluator.classify_latents(canvas)
+            if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
+                pred_digits = self.sudoku_evaluator.classify_latents(generated_images)
+            else:
+                if self.vae is None:
+                    raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                latents = generated_images
+                scale = getattr(self.vae, "scale_factor", None)
+                if scale is not None:
+                    latents = latents / scale
+                decoded = self.vae.decode(latents)
+                decoded = decoded.add(1).div(2).clamp(0, 1)
+                pred_digits = self.sudoku_evaluator.classify_digits(decoded)
             mask_grid = mask.view(mask.shape[0], 9, 9)
             observed_mask = mask_grid.logical_not()
             valid = self.sudoku_evaluator.is_solvable_sudoku(
@@ -361,6 +458,32 @@ class Environment():
                 self.image_size,
                 self.image_size,
             )
+            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
+            if not hasattr(self, "sudoku_evaluator"):
+                classifier_path = self.config.get(
+                    "classifier_path",
+                    "pretrained_models/classifiers/mnist_classifier.pth",
+                )
+                self.sudoku_evaluator = MNISTSudokuEvaluation(
+                    classifier_path,
+                    device=self.device,
+                )
+            if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
+                pred_digits = self.sudoku_evaluator.classify_latents(canvas)
+            else:
+                if self.vae is None:
+                    raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                latents = canvas
+                scale = getattr(self.vae, "scale_factor", None)
+                if scale is not None:
+                    latents = latents / scale
+                decoded = self.vae.decode(latents)
+                decoded = decoded.add(1).div(2).clamp(0, 1)
+                pred_digits = self.sudoku_evaluator.classify_digits(decoded)
+            final_valid = self.sudoku_evaluator.is_valid_sudoku(pred_digits)
+            final_valid = torch.where(active_mask, final_valid, valid_bool)
+            valid_bool = torch.logical_and(valid_bool, final_valid)
+            valid_per_sample = valid_bool.float()
             # terminal reward: only accuracy bonus when enabled
             if positive_accuracy_reward:
                 reward = reward + valid_per_sample * positive_accuracy_reward

@@ -283,8 +283,6 @@ class PointerPlanner(nn.Module):
             )
             return dist, value, snapshot
         return dist, value
-
-
 class _CausalSelfAttentionBlock(nn.Module):
     """Lightweight causal self-attention block used by CausalOrderPlanner."""
 
@@ -335,6 +333,8 @@ class _CausalSelfAttentionBlock(nn.Module):
         k_len: int,
         batch_size: int,
     ) -> Optional[torch.Tensor]:
+        # Returns a boolean mask in `nn.MultiheadAttention` convention:
+        # True = blocked (NOT allowed to attend). SDPA uses the opposite (True = allowed).
         merged_mask = None
         if key_padding_mask is not None:
             if key_padding_mask.shape[-1] != k_len:
@@ -396,9 +396,12 @@ class _CausalSelfAttentionBlock(nn.Module):
                 k_len=k_len,
                 batch_size=q.size(0),
             )
+            # SDPA boolean masks use True=allowed, so invert the MultiheadAttention-style mask.
+            # Example: MHA [[F,T]] (block k1) -> SDPA [[T,F]] (allow only k0).
+            sdpa_mask = (~merged_mask) if merged_mask is not None else None
             dropout_p = float(self.attn.dropout) if self.training else 0.0
             attn_out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=merged_mask, dropout_p=dropout_p, is_causal=False
+                q, k, v, attn_mask=sdpa_mask, dropout_p=dropout_p, is_causal=False
             )
             attn_out = self._merge_heads(attn_out)
             attn_out = self.attn.out_proj(attn_out)
@@ -727,7 +730,9 @@ class CausalOrderPlanner(nn.Module):
 
         history_proj = self.to_latent(history)
         safe_idx = history_idx.clamp(min=0)
-        pos = self._positional_lookup(safe_idx).to(dtype=history_proj.dtype, device=history_proj.device)
+        pos = self._positional_lookup(safe_idx).to(
+            dtype=history_proj.dtype, device=history_proj.device
+        )
         history_tokens = history_proj + pos
         history_tokens = torch.where(
             history_mask.unsqueeze(-1),
@@ -735,19 +740,20 @@ class CausalOrderPlanner(nn.Module):
             torch.zeros_like(history_tokens),
         )
 
-        start = self.start_token.to(device=device, dtype=history_tokens.dtype)
-        start = start.expand(B, 1, -1)
-
-        tokens = [start]
-        token_mask = [torch.ones(B, 1, device=device, dtype=torch.bool)]
-        has_class = condition is not None and self.use_class_conditioning
-        if has_class:
+        tokens: List[torch.Tensor] = []
+        token_mask: List[torch.Tensor] = []
+        if condition is not None and self.use_class_conditioning:
             class_emb = self.class_token(condition).unsqueeze(1)
-            tokens.insert(0, class_emb)
-            token_mask.insert(0, torch.ones(B, 1, device=device, dtype=torch.bool))
+            tokens.append(class_emb)
+            token_mask.append(torch.ones(B, 1, device=device, dtype=torch.bool))
+
+        start = self.start_token.to(device=device, dtype=history_tokens.dtype)
+        tokens.append(start.expand(B, 1, -1))
+        token_mask.append(torch.ones(B, 1, device=device, dtype=torch.bool))
 
         tokens.append(history_tokens)
         token_mask.append(history_mask)
+
         tokens_cat = torch.cat(tokens, dim=1)
         token_mask_cat = torch.cat(token_mask, dim=1)
 
@@ -763,7 +769,9 @@ class CausalOrderPlanner(nn.Module):
                 return_attn=False,
             )
 
-        start_pos = 1 if has_class else 0
+        # Use the hidden state at the end of each prefix *before* the next action.
+        # This aligns with rollout, where the policy is evaluated on the current history.
+        start_pos = 1 if (condition is not None and self.use_class_conditioning) else 0
         step_positions = torch.arange(L, device=device) + start_pos
         step_hidden = x[:, step_positions]
 
@@ -816,6 +824,7 @@ class LegacyPointerPolicy(nn.Module):
 
     def __init__(self, d=256, N_patches=None, use_value_head: bool = False):
         super().__init__()
+        self.logit_norm = nn.RMSNorm(d)
         self.logit_head = nn.Linear(d, N_patches)   # per-candidate score
         self.value_head = nn.Linear(d, 1) if use_value_head else None   # state-value
 
@@ -828,7 +837,8 @@ class LegacyPointerPolicy(nn.Module):
         if not torch.all(mask_bool.any(dim=1)):
             raise RuntimeError("LegacyPointerPolicy received a state with no available actions.")
 
-        logits = self.logit_head(cand_feats).squeeze(-1)  # (B, 1, N_patches)
+        normed_feats = self.logit_norm(cand_feats)
+        logits = self.logit_head(normed_feats).squeeze(-1)  # (B, 1, N_patches)
         logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
         if logits.shape[1] != 1:
             raise RuntimeError("LegacyPointerPolicy expects a single query.")
@@ -859,9 +869,11 @@ class LegacyPointerPlanner(nn.Module):
         pointer_dropout=0.1,
         pointer_flash=True,
         positional_embedding="learned",
+        output_head: str = "linear",
         use_class_conditioning: bool = True,
     ):
         super().__init__()
+        self.num_patches = int(N_patches)
         self.to_latent = nn.Linear(dim_patch, pointer_d)
         self.encoder = ArbitraryOrderDecoder(
             dim_latent=pointer_d,
@@ -870,9 +882,16 @@ class LegacyPointerPlanner(nn.Module):
             ff_mult=pointer_ff_mult,
             dropout=pointer_dropout,
             flash=pointer_flash,
-            causal=False,
+            causal=True,
         )
-        self.pointer_policy = LegacyPointerPolicy(d=pointer_d, N_patches=N_patches, use_value_head=False)
+        head_type = str(output_head).lower()
+        if head_type not in {"linear", "dot"}:
+            raise ValueError("output_head must be 'linear' or 'dot'.")
+        self.output_head = head_type
+        if self.output_head == "linear":
+            self.pointer_policy = LegacyPointerPolicy(d=pointer_d, N_patches=N_patches, use_value_head=False)
+        else:
+            self.register_module("pointer_policy", None)
 
         self.mask_token = nn.Parameter(
             torch.randn(1, 1, pointer_d) * (pointer_d ** -0.5)
@@ -899,6 +918,16 @@ class LegacyPointerPlanner(nn.Module):
             sinusoidal = PointerPlanner._build_sinusoidal_embeddings(N_patches, pointer_d)
             self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
             self.position_embeddings = None
+
+    def _apply_dot_head(self, encoded: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "learned":
+            pos_all = self.position_embeddings.weight
+        else:
+            assert self.sinusoidal_positions is not None
+            pos_all = self.sinusoidal_positions
+        pos_all = pos_all.to(device=encoded.device, dtype=encoded.dtype)
+        scale = math.sqrt(encoded.size(-1))
+        return torch.matmul(encoded, pos_all.t()) / scale
 
     def init_kv_cache(self) -> DecoderKVCache:
         return self.encoder.init_cache()
@@ -964,7 +993,15 @@ class LegacyPointerPlanner(nn.Module):
             return_attn=return_attn,
         )
 
-        dist, value = self.pointer_policy(encoded, candidate_mask)
+        if self.output_head == "linear":
+            assert self.pointer_policy is not None
+            dist, value = self.pointer_policy(encoded, candidate_mask)
+        else:
+            logits = self._apply_dot_head(encoded).squeeze(1)
+            mask_fill = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(~candidate_mask, mask_fill)
+            dist = Categorical(logits=logits)
+            value = logits.new_zeros(B)
 
         if return_attn:
             snapshot = PointerAttentionSnapshot(
@@ -973,3 +1010,70 @@ class LegacyPointerPlanner(nn.Module):
             )
             return dist, value, snapshot
         return dist, value
+
+    def sequence_logits(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Return per-step logits for the full history sequence.
+
+        Each query token is the learned mask token and attends to a causal
+        prefix of the history (and optional class conditioning).
+        """
+        device = history.device
+        B, T = history.shape[0], history.shape[1]
+        if T == 0:
+            return history.new_empty(B, 0, self.num_patches)
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        history_proj = self.to_latent(history)
+        safe_idx = history_idx.clamp(min=0)
+        history_pos = self._positional_lookup(safe_idx)
+        history_context = history_proj + history_pos
+        history_context = torch.where(
+            history_mask.unsqueeze(-1),
+            history_context,
+            torch.zeros_like(history_context),
+        )
+        context_mask = history_mask
+
+        n_cond = 0
+        if condition is not None and self.use_class_conditioning:
+            class_emb = self.class_token(condition).unsqueeze(1)
+            history_context = torch.cat([class_emb, history_context], dim=1)
+            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
+            context_mask = torch.cat([class_mask, context_mask], dim=1)
+            n_cond = 1
+
+        queries = self.mask_token.expand(B, T, -1)
+        context_len = history_context.shape[1]
+        query_positions = torch.arange(T, device=device).unsqueeze(-1)
+        context_positions = torch.arange(context_len, device=device).unsqueeze(0)
+        base_mask = context_positions < (n_cond + query_positions)
+        attn_mask = base_mask.unsqueeze(0).unsqueeze(0).expand(B, -1, -1, -1)
+
+        encoded, _ = self.encoder(
+            x=queries,
+            context=history_context,
+            context_mask=context_mask,
+            attn_mask=attn_mask,
+            return_attn=False,
+            cache=None,
+        )
+
+        if self.output_head == "linear":
+            assert self.pointer_policy is not None
+            logits = self.pointer_policy.logit_head(
+                self.pointer_policy.logit_norm(encoded)
+            )
+        else:
+            logits = self._apply_dot_head(encoded)
+        return logits
