@@ -19,9 +19,9 @@ reward:
   mse_weight: 0
   lpips_weight: 0.0
   diffusion_reward: false
-  diffusion_reward_scale: 0.1
+  diffusion_reward_scale: 0.
   accuracy: 0
   digit_accuracy: 0
-  positive_accuracy_reward: 1.
-  positive_digit_accuracy_reward: 0
+  positive_accuracy_reward: 0.
+  positive_digit_accuracy_reward: 1
   negative_accuracy_penalty: 0

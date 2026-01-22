@@ -15,7 +15,7 @@ run:
   output_dir: ${hydra:run.dir}
 
 model:
-  diffusion_batch_mul: 1
+  diffusion_batch_mul: 14
 
 generator_checkpoint: ??? #outputs/2025-11-07/00-08-21/checkpoints/checkpoint_step_250000.pt
 freeze_generator: true
@@ -39,16 +39,16 @@ trainer:
 grpo:
   total_updates: 50000
   grpo_epochs: 1
-  minibatch_size: 384 
+  minibatch_size: 384
   group_size: 64
   adv_norm_eps: 1e-5
   outcome_coef: 1.
   process_coef: 0.
   outcome_terminal_only: false
-  lr: 1e-5
+  lr: 5e-5
   clip_coef: 0.2
   gamma: 1.
-  entropy_coef: 0.0
+  entropy_coef: 0.01
   max_grad_norm: 100
   log_interval: 10
   debug_cache_compare: false
