@@ -40,7 +40,7 @@ val:
 # Debug option: overfit a single (image, grid) sample by repeating it.
 # Random Sudoku masks still come from `Environment.reset(...)` (random prefill permutation).
 overfit:
-  enabled: true
+  enabled: false
   index: 0
   length: 5000
   cache: true

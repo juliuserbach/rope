@@ -40,6 +40,8 @@ class Environment():
         self.diffusion_reward_mode = str(
             config["reward"].get("diffusion_reward_mode", "per_step")
         ).lower()
+        self.solution_set_enabled = bool(config["reward"].get("solution_set", False))
+        self.solution_set_max = int(config["reward"].get("solution_set_max", 6))
         self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
         self._fixed_givens_permutation = None
@@ -178,6 +180,63 @@ class Environment():
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
 
+        solution_set = None
+        solution_mask = None
+        if self.solution_set_enabled:
+            if gt_digits is None:
+                raise ValueError(
+                    "Solution-set validation enabled but ground-truth digits were not provided."
+                )
+            if int(self.generator.patch_size) != 1:
+                raise ValueError("Solution-set validation requires patch_size=1.")
+            grid_side = int(self.image_size // self.generator.patch_size)
+            if grid_side * grid_side != int(self.seq_len):
+                raise ValueError("Sudoku grid size mismatch for solution-set validation.")
+            given_mask_grid = given_mask.view(batch_size, grid_side, grid_side)
+            if group_size > 1:
+                given_mask_base = given_mask_grid.view(
+                    base_batch_size, group_size, grid_side, grid_side
+                )[:, 0]
+                gt_digits_base = gt_digits.view(
+                    base_batch_size, group_size, grid_side, grid_side
+                )[:, 0]
+            else:
+                given_mask_base = given_mask_grid
+                gt_digits_base = gt_digits
+
+            puzzle_base = torch.where(
+                given_mask_base, gt_digits_base, torch.zeros_like(gt_digits_base)
+            )
+            from src.mnist_sudoku_evaluation import enumerate_sudoku_solutions
+
+            solutions_list = []
+            solution_mask_list = []
+            for b in range(puzzle_base.shape[0]):
+                sols, _ = enumerate_sudoku_solutions(
+                    puzzle_base[b], limit=self.solution_set_max
+                )
+                if not sols:
+                    raise ValueError("No solutions found for givens mask.")
+                sol_tensor = torch.tensor(sols, dtype=torch.long)
+                num_solutions = sol_tensor.shape[0]
+                if num_solutions < self.solution_set_max:
+                    pad = torch.full(
+                        (self.solution_set_max - num_solutions, sol_tensor.shape[1]),
+                        -1,
+                        dtype=sol_tensor.dtype,
+                    )
+                    sol_tensor = torch.cat([sol_tensor, pad], dim=0)
+                sol_tensor = sol_tensor.view(self.solution_set_max, grid_side, grid_side)
+                solutions_list.append(sol_tensor)
+                mask_row = torch.zeros(self.solution_set_max, dtype=torch.bool)
+                mask_row[:num_solutions] = True
+                solution_mask_list.append(mask_row)
+            solution_set = torch.stack(solutions_list).to(device=device)
+            solution_mask = torch.stack(solution_mask_list).to(device=device)
+            if group_size > 1:
+                solution_set = solution_set.repeat_interleave(group_size, dim=0)
+                solution_mask = solution_mask.repeat_interleave(group_size, dim=0)
+
         # init kv-cache 
         kv_cache = self.generator.init_kv_cache()
         valid = torch.ones(batch_size, device=device)
@@ -197,6 +256,8 @@ class Environment():
             'history_idx': history_idx,
             'history_mask': history_mask,
             'kv_cache': kv_cache,
+            'solution_set': solution_set,
+            'solution_mask': solution_mask,
             'valid': valid,
             'done_mask': done_mask,
         }
@@ -221,6 +282,8 @@ class Environment():
         gt_digits = state.get('gt_digits')
         given_mask = state.get('given_mask')
         kv_cache = state.get('kv_cache', None)
+        solution_set = state.get('solution_set')
+        solution_mask = state.get('solution_mask')
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
         done_mask = state.get('done_mask')
         if done_mask is None:
@@ -290,8 +353,13 @@ class Environment():
         digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
         positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
 
+        solution_set_mode = bool(self.solution_set_enabled and solution_set is not None)
         digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
         solvable_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
+        if solution_set_mode and digit_mode:
+            raise ValueError(
+                "Solution-set validation cannot be combined with digit-accuracy rewards."
+            )
         if digit_mode and solvable_reward_mode:
             raise ValueError(
                 "Enable either digit-accuracy rewards or solvability rewards, not both."
@@ -301,8 +369,8 @@ class Environment():
         valid_per_sample = valid_bool.float()
 
         # Lazy init evaluator when any digit classification is needed.
-        needs_digit_check = digit_mode
-        needs_solvability_check = (not digit_mode) and (
+        needs_digit_check = digit_mode or solution_set_mode
+        needs_solvability_check = (not digit_mode) and (not solution_set_mode) and (
             self.terminate_on_invalid
             or solvable_reward_mode
         )
@@ -310,10 +378,10 @@ class Environment():
         if needs_digit_check:
             if gt_digits is None:
                 raise ValueError(
-                    "Digit accuracy mode enabled but ground-truth digits were not provided."
+                    "Digit or solution-set accuracy mode enabled but ground-truth digits were not provided."
                 )
             if int(self.generator.patch_size) != 1:
-                raise ValueError("Digit accuracy mode requires patch_size=1.")
+                raise ValueError("Digit or solution-set accuracy mode requires patch_size=1.")
             from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
                 classifier_path = self.config.get(
@@ -342,15 +410,39 @@ class Environment():
                 pred_cell_digit = self.sudoku_evaluator._logits_to_digits(
                     logits, batch_size, 1, 1
                 ).view(batch_size)
-            flat_gt_digits = gt_digits.view(batch_size, -1)
-            gt_cell_digit = flat_gt_digits[batch_indices, query_idx.view(-1)]
-            digit_correct = pred_cell_digit.eq(gt_cell_digit)
-            digit_correct = torch.where(active_mask, digit_correct, torch.ones_like(digit_correct))
-            valid_bool = torch.logical_and(prev_valid, digit_correct)
+            if digit_mode:
+                flat_gt_digits = gt_digits.view(batch_size, -1)
+                gt_cell_digit = flat_gt_digits[batch_indices, query_idx.view(-1)]
+                digit_correct = pred_cell_digit.eq(gt_cell_digit)
+                digit_correct = torch.where(
+                    active_mask, digit_correct, torch.ones_like(digit_correct)
+                )
+                valid_bool = torch.logical_and(prev_valid, digit_correct)
+                valid_per_sample = valid_bool.float()
+                if digit_accuracy_weight > 0.0:
+                    denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                    step_weight = digit_accuracy_weight / denom
+                    reward = reward + valid_per_sample * step_weight
+
+        if needs_digit_check and solution_set_mode:
+            if solution_set is None or solution_mask is None:
+                raise ValueError("Solution-set validation is missing cached solutions.")
+            solution_set_flat = solution_set.reshape(batch_size, solution_set.shape[1], -1)
+            idx_expanded = flat_query_idx.view(batch_size, 1, 1).expand(
+                -1, solution_set_flat.shape[1], 1
+            )
+            solution_digits = solution_set_flat.gather(2, idx_expanded).squeeze(-1)
+            match = solution_digits.eq(pred_cell_digit.view(batch_size, 1))
+            updated_mask = solution_mask & match
+            solution_mask = torch.where(
+                active_mask.view(batch_size, 1), updated_mask, solution_mask
+            )
+            solution_alive = solution_mask.any(dim=1)
+            valid_bool = torch.logical_and(prev_valid, solution_alive)
             valid_per_sample = valid_bool.float()
-            if digit_accuracy_weight > 0.0:
+            if accuracy_reward_weight > 0.0:
                 denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
-                step_weight = digit_accuracy_weight / denom
+                step_weight = accuracy_reward_weight / denom
                 reward = reward + valid_per_sample * step_weight
 
         if needs_solvability_check:
@@ -448,39 +540,42 @@ class Environment():
 
         done = bool(done_mask.all() or t == self.seq_len - 1)
         if done:
-            # scatter history back to spatial order and unpatchify. The generator
-            # now returns images in canonical B,C,H,W order.
-            history_mask_tensor = history_mask if history_mask is not None else None
-            canvas = self.generator.scatter_to_canonical(history, history_idx, mask=history_mask_tensor)
-            canvas = self.generator.unpatchify(
-                canvas,
-                self.generator.patch_size,
-                self.image_size,
-                self.image_size,
-            )
-            from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
-            if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = self.config.get(
-                    "classifier_path",
-                    "pretrained_models/classifiers/mnist_classifier.pth",
-                )
-                self.sudoku_evaluator = MNISTSudokuEvaluation(
-                    classifier_path,
-                    device=self.device,
-                )
-            if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
-                pred_digits = self.sudoku_evaluator.classify_latents(canvas)
+            if solution_set_mode and solution_mask is not None:
+                final_valid = solution_mask.any(dim=1)
             else:
-                if self.vae is None:
-                    raise ValueError("Pixel classifier requires a VAE to decode latents.")
-                latents = canvas
-                scale = getattr(self.vae, "scale_factor", None)
-                if scale is not None:
-                    latents = latents / scale
-                decoded = self.vae.decode(latents)
-                decoded = decoded.add(1).div(2).clamp(0, 1)
-                pred_digits = self.sudoku_evaluator.classify_digits(decoded)
-            final_valid = self.sudoku_evaluator.is_valid_sudoku(pred_digits)
+                # scatter history back to spatial order and unpatchify. The generator
+                # now returns images in canonical B,C,H,W order.
+                history_mask_tensor = history_mask if history_mask is not None else None
+                canvas = self.generator.scatter_to_canonical(history, history_idx, mask=history_mask_tensor)
+                canvas = self.generator.unpatchify(
+                    canvas,
+                    self.generator.patch_size,
+                    self.image_size,
+                    self.image_size,
+                )
+                from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
+                if not hasattr(self, "sudoku_evaluator"):
+                    classifier_path = self.config.get(
+                        "classifier_path",
+                        "pretrained_models/classifiers/mnist_classifier.pth",
+                    )
+                    self.sudoku_evaluator = MNISTSudokuEvaluation(
+                        classifier_path,
+                        device=self.device,
+                    )
+                if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
+                    pred_digits = self.sudoku_evaluator.classify_latents(canvas)
+                else:
+                    if self.vae is None:
+                        raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                    latents = canvas
+                    scale = getattr(self.vae, "scale_factor", None)
+                    if scale is not None:
+                        latents = latents / scale
+                    decoded = self.vae.decode(latents)
+                    decoded = decoded.add(1).div(2).clamp(0, 1)
+                    pred_digits = self.sudoku_evaluator.classify_digits(decoded)
+                final_valid = self.sudoku_evaluator.is_valid_sudoku(pred_digits)
             final_valid = torch.where(active_mask, final_valid, valid_bool)
             valid_bool = torch.logical_and(valid_bool, final_valid)
             valid_per_sample = valid_bool.float()
@@ -506,6 +601,8 @@ class Environment():
             'gt_digits': gt_digits,
             'given_mask': given_mask,
             'kv_cache': kv_cache,
+            'solution_set': solution_set,
+            'solution_mask': solution_mask,
             'valid': valid_bool,
             'done_mask': done_mask,
         }

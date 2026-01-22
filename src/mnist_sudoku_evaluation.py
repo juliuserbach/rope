@@ -19,6 +19,115 @@ _SUDOKU_BOX_INDEX = [
 ]
 
 
+def _grid_to_flat_list(grid: torch.Tensor | list[list[int]] | list[int]) -> list[int]:
+    if torch.is_tensor(grid):
+        flat = grid.detach().to("cpu", dtype=torch.long).view(-1).tolist()
+    elif isinstance(grid, list):
+        if grid and isinstance(grid[0], list):
+            flat = [int(val) for row in grid for val in row]
+        else:
+            flat = [int(val) for val in grid]
+    else:
+        raise TypeError("Grid must be a tensor or list.")
+    if len(flat) != _SUDOKU_CELL_COUNT:
+        raise ValueError(f"Expected {_SUDOKU_CELL_COUNT} cells, got {len(flat)}.")
+    return flat
+
+
+def enumerate_sudoku_solutions(
+    grid: torch.Tensor | list[list[int]] | list[int],
+    *,
+    limit: int = 6,
+) -> tuple[list[list[int]], bool]:
+    """Enumerate up to ``limit`` solutions for a given Sudoku puzzle.
+
+    Returns:
+        solutions: list of flat 81-element grids.
+        truncated: True if the solver hit the solution limit.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be a positive integer.")
+    flat = _grid_to_flat_list(grid)
+
+    row_mask = [0] * _SUDOKU_SIZE
+    col_mask = [0] * _SUDOKU_SIZE
+    box_mask = [0] * _SUDOKU_SIZE
+    empties: list[int] = []
+
+    for idx, value in enumerate(flat):
+        if value == 0:
+            empties.append(idx)
+            continue
+        if value < 1 or value > _SUDOKU_SIZE:
+            return [], False
+        bit = 1 << (value - 1)
+        row = _SUDOKU_ROW[idx]
+        col = _SUDOKU_COL[idx]
+        box = _SUDOKU_BOX_INDEX[idx]
+        if row_mask[row] & bit or col_mask[col] & bit or box_mask[box] & bit:
+            return [], False
+        row_mask[row] |= bit
+        col_mask[col] |= bit
+        box_mask[box] |= bit
+
+    solutions: list[list[int]] = []
+    truncated = False
+
+    def backtrack() -> None:
+        nonlocal truncated
+        if len(solutions) >= limit:
+            truncated = True
+            return
+        if not empties:
+            solutions.append(flat.copy())
+            return
+
+        min_index = -1
+        min_mask = 0
+        min_count = _SUDOKU_SIZE + 1
+        for i, idx in enumerate(empties):
+            row = _SUDOKU_ROW[idx]
+            col = _SUDOKU_COL[idx]
+            box = _SUDOKU_BOX_INDEX[idx]
+            used = row_mask[row] | col_mask[col] | box_mask[box]
+            cand_mask = _SUDOKU_FULL_MASK & ~used
+            if cand_mask == 0:
+                return
+            count = cand_mask.bit_count()
+            if count < min_count:
+                min_count = count
+                min_index = i
+                min_mask = cand_mask
+                if count == 1:
+                    break
+
+        idx = empties.pop(min_index)
+        row = _SUDOKU_ROW[idx]
+        col = _SUDOKU_COL[idx]
+        box = _SUDOKU_BOX_INDEX[idx]
+        mask = min_mask
+        while mask:
+            bit = mask & -mask
+            mask ^= bit
+            value = bit.bit_length()
+            flat[idx] = value
+            row_mask[row] |= bit
+            col_mask[col] |= bit
+            box_mask[box] |= bit
+            backtrack()
+            row_mask[row] ^= bit
+            col_mask[col] ^= bit
+            box_mask[box] ^= bit
+            flat[idx] = 0
+            if truncated:
+                break
+
+        empties.insert(min_index, idx)
+
+    backtrack()
+    return solutions, truncated
+
+
 class MNISTClassifier(nn.Module): 
     def __init__(self) -> None: 
         super().__init__()
