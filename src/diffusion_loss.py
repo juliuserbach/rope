@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+from torch.func import jacfwd, jacrev, vmap
 from torch.utils.checkpoint import checkpoint
 
 
@@ -90,6 +91,150 @@ class FlowMatchLoss(nn.Module):
                 # Euler step
                 x = x + (t_next - t_cur) * model_out
         return x
+
+    def _exact_divergence(self, x, t, z, use_jacfwd: bool = True):
+        """
+        Compute exact divergence Tr(dv/dx) for each sample in the batch.
+        """
+        def single_vf(x_single, t_single, z_single):
+            x_single = x_single.unsqueeze(0)
+            t_single = t_single.view(1)
+            z_single = z_single.unsqueeze(0)
+            return self.net(x_single, t_single, z_single).squeeze(0)
+
+        jac_fn = jacfwd if use_jacfwd else jacrev
+        jac = vmap(jac_fn(single_vf), in_dims=(0, 0, 0))(x, t, z)
+        return jac.diagonal(dim1=-2, dim2=-1).sum(-1)
+
+    def _hutchinson_divergence(self, x, t, z, num_samples: int = 1, noise_type: str = "rademacher"):
+        """
+        Compute divergence approximation using Hutchinson's trace estimator.
+
+        Uses the identity: Tr(J) = E[v^T J v] where v ~ N(0, I) or Rademacher
+        This allows computing div(f) = Tr(df/dx) without forming the full Jacobian.
+
+        Args:
+            x: Input tensor [batch_size, channels]
+            t: Time tensor [batch_size]
+            z: Conditioning tensor [batch_size, z_channels]
+            num_samples: Number of random samples for Hutchinson estimator
+            noise_type: Type of noise to use ("gaussian" or "rademacher")
+
+        Returns:
+            divergence: Approximated divergence [batch_size]
+        """
+        batch_size = x.shape[0]
+        divergences = []
+
+        for _ in range(num_samples):
+            # Sample random vector v
+            if noise_type == "rademacher":
+                # Rademacher: uniform {-1, +1}
+                v = torch.randint_like(x, low=0, high=2).float() * 2 - 1
+            elif noise_type == "gaussian":
+                # Gaussian: N(0, I)
+                v = torch.randn_like(x)
+            else:
+                raise ValueError(f"Unknown noise_type: {noise_type}. Use 'gaussian' or 'rademacher'.")
+
+            # Enable gradient computation for x
+            x_copy = x.detach().requires_grad_(True)
+
+            # Compute velocity field v(x, t, z)
+            velocity = self.net(x_copy, t, z)
+
+            # Compute v^T * velocity (element-wise multiply and sum)
+            v_dot_velocity = (v * velocity).sum()
+
+            # Compute gradient of v^T * velocity w.r.t. x
+            # This gives us v^T * (dv/dx), which is the trace estimator
+            grad_outputs = torch.ones_like(v_dot_velocity)
+            vjp = torch.autograd.grad(v_dot_velocity, x_copy, grad_outputs=grad_outputs, create_graph=True)[0]
+
+            # Compute v^T * vjp to get the divergence estimate
+            div_estimate = (v * vjp).sum(dim=-1)
+            divergences.append(div_estimate)
+
+        # Average over samples
+        divergence = torch.stack(divergences).mean(dim=0)
+        return divergence
+
+    def sample_with_log_prob(self, z, cfg: float = 1.0, use_jacfwd: bool = True,
+                            divergence_method: str = "exact", hutchinson_noise_type: str = "rademacher",
+                            hutchinson_samples: int = 1, noise: torch.Tensor | None = None):
+        """
+        Sample from the flow and compute log p(x|z) via divergence computation.
+
+        Args:
+            z: Conditioning tensor
+            cfg: Classifier-free guidance scale (only 1.0 supported for log_prob)
+            use_jacfwd: If True, use jacfwd for exact divergence, else jacrev
+            divergence_method: "exact" for full Jacobian trace, "hutchinson" for stochastic estimator
+            hutchinson_noise_type: "rademacher" or "gaussian" (only used if divergence_method="hutchinson")
+            hutchinson_samples: Number of samples for Hutchinson estimator (only used if divergence_method="hutchinson")
+            noise: Optional initial noise tensor matching (B, in_channels) for shared randomness.
+        """
+        if cfg != 1.0:
+            raise ValueError("Exact log_prob only supported for cfg=1.0.")
+        device = z.device
+        if noise is None:
+            x = torch.randn(z.shape[0], self.in_channels, device=device)
+        else:
+            if noise.shape != (z.shape[0], self.in_channels):
+                raise ValueError("noise must have shape (B, in_channels).")
+            x = noise.to(device=device)
+        log2pi = math.log(2.0 * math.pi)
+        logp = -0.5 * (x.pow(2).sum(dim=-1) + self.in_channels * log2pi)
+        t = torch.linspace(1.0, 0.0, self.num_sampling_steps + 1, device=device)
+        for i in range(self.num_sampling_steps):
+            t_cur, t_next = t[i], t[i + 1]
+            t_batch = t_cur.expand(x.shape[0])
+            with torch.enable_grad():
+                if divergence_method == "exact":
+                    trace = self._exact_divergence(x, t_batch, z, use_jacfwd=use_jacfwd)
+                elif divergence_method == "hutchinson":
+                    trace = self._hutchinson_divergence(x, t_batch, z,
+                                                       num_samples=hutchinson_samples,
+                                                       noise_type=hutchinson_noise_type)
+                else:
+                    raise ValueError(f"Unknown divergence_method: {divergence_method}. Use 'exact' or 'hutchinson'.")
+            with torch.no_grad():
+                model_out = self.net(x, t_batch, z)
+            dt = t_next - t_cur
+            logp = logp + dt * (-trace)
+            x = x + dt * model_out
+        return x, logp
+
+    def log_prob(self, x, z, use_jacfwd: bool = True,
+                 divergence_method: str = "exact", hutchinson_noise_type: str = "rademacher",
+                 hutchinson_samples: int = 1):
+        """
+        Compute log p(x|z) for a given x at t=0 by integrating the flow to t=1.
+        """
+        device = z.device
+        x = x.to(device=device).clone()
+        t = torch.linspace(0.0, 1.0, self.num_sampling_steps + 1, device=device)
+        logp_correction = torch.zeros(x.shape[0], device=device, dtype=x.dtype)
+        for i in range(self.num_sampling_steps):
+            t_cur, t_next = t[i], t[i + 1]
+            t_batch = t_cur.expand(x.shape[0])
+            with torch.enable_grad():
+                if divergence_method == "exact":
+                    trace = self._exact_divergence(x, t_batch, z, use_jacfwd=use_jacfwd)
+                elif divergence_method == "hutchinson":
+                    trace = self._hutchinson_divergence(x, t_batch, z,
+                                                        num_samples=hutchinson_samples,
+                                                        noise_type=hutchinson_noise_type)
+                else:
+                    raise ValueError(f"Unknown divergence_method: {divergence_method}. Use 'exact' or 'hutchinson'.")
+            dt = t_next - t_cur
+            logp_correction = logp_correction + dt * trace
+            with torch.no_grad():
+                model_out = self.net(x, t_batch, z)
+                x = x + dt * model_out
+        log2pi = math.log(2.0 * math.pi)
+        logp_noise = -0.5 * (x.pow(2).sum(dim=-1) + self.in_channels * log2pi)
+        return logp_noise + logp_correction
     
 def modulate(x, shift, scale):
     return x * (1 + scale) + shift

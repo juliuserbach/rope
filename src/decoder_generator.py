@@ -564,6 +564,13 @@ class ArbitraryOrderGenerator(nn.Module):
         history_mask: Optional[Tensor] = None,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
+        return_log_prob: bool = False,
+        log_prob_target: Optional[Tensor] = None,
+        log_prob_use_jacfwd: bool = True,
+        log_prob_noise: Optional[Tensor] = None,
+        divergence_method: str = "exact",
+        hutchinson_noise_type: str = "rademacher",
+        hutchinson_samples: int = 1,
     ):
         """
         Generate the next patch conditioning vectors.
@@ -574,6 +581,13 @@ class ArbitraryOrderGenerator(nn.Module):
             condition: optional class labels (ignored if classifier-free)
             cache: optional decoder KV cache for incremental generation.
             return_attn: when True, also return attention intermediates from the decoder.
+            return_log_prob: when True, also return log probabilities
+            log_prob_target: optional target patches (B, N, dim_patch) for log_prob evaluation
+            log_prob_use_jacfwd: use jacfwd for exact divergence (only if divergence_method="exact")
+            log_prob_noise: optional noise tensor for sampling (B, N, dim_patch) or (B*N, dim_patch)
+            divergence_method: "exact" or "hutchinson" for divergence computation
+            hutchinson_noise_type: "rademacher" or "gaussian" (only if divergence_method="hutchinson")
+            hutchinson_samples: number of samples for Hutchinson estimator (only if divergence_method="hutchinson")
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
         """
@@ -594,14 +608,75 @@ class ArbitraryOrderGenerator(nn.Module):
             attn_intermediates = None
         # diffusion sampling
         decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
-        sampled_patch = self.flow_head.sample(
-            z=decoder_out,
-            cfg=1.0
-        )  # (B * N_patches, dim_patch)
+        if log_prob_target is not None and not return_log_prob:
+            raise ValueError("log_prob_target requires return_log_prob=True.")
+        if return_log_prob:
+            if log_prob_target is None:
+                noise_flat = None
+                if log_prob_noise is not None:
+                    query_len = query_idx.shape[1] if query_idx.dim() > 1 else 1
+                    batch_size = decoder_out.shape[0] // query_len
+                    if log_prob_noise.dim() == 3:
+                        if log_prob_noise.shape[:2] != (batch_size, query_len):
+                            raise ValueError("log_prob_noise batch or sequence length mismatch.")
+                        noise_flat = log_prob_noise.view(-1, self.dim_patch)
+                    elif log_prob_noise.dim() == 2:
+                        noise_flat = log_prob_noise
+                    else:
+                        raise ValueError("log_prob_noise must have shape (B, N, dim_patch) or (B*N, dim_patch).")
+                    if noise_flat.shape[-1] != self.dim_patch:
+                        raise ValueError("log_prob_noise has an unexpected patch dimension.")
+                    if noise_flat.shape[0] != decoder_out.shape[0]:
+                        raise ValueError("log_prob_noise batch size does not match decoder output.")
+                sampled_patch, log_prob = self.flow_head.sample_with_log_prob(
+                    z=decoder_out,
+                    cfg=1.0,
+                    use_jacfwd=log_prob_use_jacfwd,
+                    divergence_method=divergence_method,
+                    hutchinson_noise_type=hutchinson_noise_type,
+                    hutchinson_samples=hutchinson_samples,
+                    noise=noise_flat,
+                )
+            else:
+                if log_prob_target.dim() == 3:
+                    if log_prob_target.shape[1] != query_idx.shape[1]:
+                        raise ValueError("log_prob_target sequence length mismatch.")
+                    target_flat = log_prob_target.view(-1, self.dim_patch)
+                elif log_prob_target.dim() == 2:
+                    target_flat = log_prob_target
+                else:
+                    raise ValueError("log_prob_target must have shape (B, N, dim_patch) or (B*N, dim_patch).")
+                if target_flat.shape[-1] != self.dim_patch:
+                    raise ValueError("log_prob_target has an unexpected patch dimension.")
+                if target_flat.shape[0] != decoder_out.shape[0]:
+                    raise ValueError("log_prob_target batch size does not match decoder output.")
+                sampled_patch = self.flow_head.sample(
+                    z=decoder_out,
+                    cfg=1.0,
+                )
+                log_prob = self.flow_head.log_prob(
+                    x=target_flat,
+                    z=decoder_out,
+                    use_jacfwd=log_prob_use_jacfwd,
+                    divergence_method=divergence_method,
+                    hutchinson_noise_type=hutchinson_noise_type,
+                    hutchinson_samples=hutchinson_samples,
+                )
+        else:
+            sampled_patch = self.flow_head.sample(
+                z=decoder_out,
+                cfg=1.0
+            )  # (B * N_patches, dim_patch)
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
         sampled_patch_latent = self.to_latent(sampled_patch)  # (B, N_patches, dim_latent)
         if return_attn:
+            if return_log_prob:
+                log_prob = log_prob.view(-1, query_idx.shape[1])
+                return sampled_patch, sampled_patch_latent, log_prob, attn_intermediates
             return sampled_patch, sampled_patch_latent, attn_intermediates
+        if return_log_prob:
+            log_prob = log_prob.view(-1, query_idx.shape[1])
+            return sampled_patch, sampled_patch_latent, log_prob
         return sampled_patch, sampled_patch_latent
 
     
@@ -708,7 +783,12 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         history_mask: Optional[Tensor] = None,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
+        return_log_prob: bool = False,
+        log_prob_target: Optional[Tensor] = None,
+        log_prob_use_jacfwd: bool = True,
     ):
+        if return_log_prob or log_prob_target is not None:
+            raise NotImplementedError("Log-probabilities are not supported for discrete generators.")
         decoder_forward = self.forward(
             history,
             history_idx,
