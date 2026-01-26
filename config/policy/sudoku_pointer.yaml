@@ -1,0 +1,11 @@
+_target_: src.policy.PointerPlanner
+pointer_d: 768
+pointer_depth: 8
+pointer_n_heads: 12
+pointer_ff_mult: 4.0
+pointer_dropout: 0.0
+pointer_flash: true
+positional_embedding: sinusoidal
+n_classes: ${model.n_classes}
+use_class_conditioning: ${model.use_class_conditioning}
+

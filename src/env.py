@@ -1,6 +1,6 @@
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 from src.vae import AutoencoderKL
 
 import lpips
@@ -35,18 +35,85 @@ class Environment():
         # N_patches = H * W / patch_size**2
         self.image_size = image_size
         self.seq_len = (image_size // patch_size) ** 2
+        self.group_size = 1
+        self.base_batch_size = None
         self.diffusion_reward = config["reward"].get("diffusion_reward", False)
         self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
         self.diffusion_reward_mode = str(
             config["reward"].get("diffusion_reward_mode", "per_step")
         ).lower()
+        self.log_prob_reward = config["reward"].get("log_prob_reward", False)
+        self.log_prob_reward_scale = config["reward"].get("log_prob_reward_scale", 1.0)
+        self.log_prob_reward_mode = str(
+            config["reward"].get("log_prob_reward_mode", "per_step")
+        ).lower()
+        self.log_prob_reward_jacfwd = bool(
+            config["reward"].get("log_prob_reward_jacfwd", True)
+        )
+        self.log_prob_reward_num_samples = int(
+            config["reward"].get("log_prob_reward_num_samples", 1)
+        )
+        if self.log_prob_reward_num_samples < 1:
+            raise ValueError("log_prob_reward_num_samples must be >= 1.")
+        self.log_prob_reward_noise_by_index = bool(
+            config["reward"].get("log_prob_reward_noise_by_index", False)
+        )
+        self.log_prob_reward_target = str(
+            config["reward"].get("log_prob_reward_target", "sample")
+        ).lower()
+        if self.log_prob_reward_target in {"gt", "ground-truth", "groundtruth"}:
+            self.log_prob_reward_target = "ground_truth"
+        elif self.log_prob_reward_target in {"sample", "model", "pred"}:
+            self.log_prob_reward_target = "sample"
+        if self.log_prob_reward_target not in {"sample", "ground_truth"}:
+            raise ValueError(
+                "log_prob_reward_target must be 'sample' or 'ground_truth'."
+            )
+        self.divergence_method = str(
+            config["reward"].get("divergence_method", "exact")
+        ).lower()
+        self.hutchinson_noise_type = str(
+            config["reward"].get("hutchinson_noise_type", "rademacher")
+        ).lower()
+        self.hutchinson_samples = int(
+            config["reward"].get("hutchinson_samples", 1)
+        )
         self.solution_set_enabled = bool(config["reward"].get("solution_set", False))
         self.solution_set_max = int(config["reward"].get("solution_set_max", 6))
         self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
         self._fixed_givens_permutation = None
         self._fixed_givens_seed = None
+        if self.log_prob_reward and self.log_prob_reward_mode != "per_step":
+            raise ValueError("log_prob_reward_mode only supports 'per_step' right now.")
     
+    def compute_validity_diagnostics(self, accumulated_log_probs: torch.Tensor, valid_bool: torch.Tensor) -> Optional[Dict[str, torch.Tensor]]:
+        """
+        Compute diagnostic information about the correlation between log_prob and validity.
+        Returns raw tensors for aggregation across batch; caller is responsible for logging.
+
+        Args:
+            accumulated_log_probs: (B,) tensor of accumulated log probabilities per episode
+            valid_bool: (B,) tensor indicating which episodes resulted in valid Sudokus
+
+        Returns:
+            Dictionary with diagnostic tensors, or None if no data available
+        """
+        if not self.log_prob_reward:
+            return None
+
+        with torch.no_grad():
+            valid_mask = valid_bool.to(torch.bool)
+
+            if valid_mask.numel() == 0:
+                return None
+
+            diagnostics = {
+                'log_probs_all': accumulated_log_probs.detach().clone(),
+                'valid_mask': valid_mask.detach().clone(),
+            }
+            return diagnostics
+
     def reset(self, given_ratio: float , group_size: int = 1):
         # given_ratio may be a scalar or per-sample tensor; values are clipped to [0, 1].
         try:
@@ -58,6 +125,8 @@ class Environment():
         gt, condition = sample
         device = self.device
         base_batch_size = gt.shape[0]
+        self.group_size = int(group_size)
+        self.base_batch_size = int(base_batch_size)
 
         if group_size > 1:
             gt = gt.repeat_interleave(group_size, dim=0)
@@ -69,9 +138,9 @@ class Environment():
         else:
             given_ratio_tensor = torch.tensor([given_ratio], device=device, dtype=torch.float32)
 
-        gt = gt.to(device)
+        gt = gt.to(device, non_blocking=True)
         if condition is not None and hasattr(condition, "to"):
-            condition = condition.to(device=device, dtype=torch.long)
+            condition = condition.to(device=device, dtype=torch.long, non_blocking=True)
         gt_digits = None
         if torch.is_tensor(condition) and condition.dim() >= 2:
             gt_digits = condition
@@ -105,6 +174,27 @@ class Environment():
             gt,
             self.generator.patch_size,
         )  # B, N_patches, dim_patch
+        log_prob_noise_by_index = None
+        if (
+            self.log_prob_reward
+            and self.log_prob_reward_target == "sample"
+            and self.log_prob_reward_noise_by_index
+        ):
+            noise_shape = (
+                self.log_prob_reward_num_samples,
+                base_batch_size,
+                self.seq_len,
+                self.generator.dim_patch,
+            )
+            base_noise = torch.randn(
+                noise_shape,
+                device=device,
+                dtype=gt_patches.dtype,
+            )
+            if group_size > 1:
+                log_prob_noise_by_index = base_noise.repeat_interleave(group_size, dim=1)
+            else:
+                log_prob_noise_by_index = base_noise
 
         num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
         permutation = None
@@ -237,10 +327,12 @@ class Environment():
                 solution_set = solution_set.repeat_interleave(group_size, dim=0)
                 solution_mask = solution_mask.repeat_interleave(group_size, dim=0)
 
-        # init kv-cache 
+        # init kv-cache
         kv_cache = self.generator.init_kv_cache()
         valid = torch.ones(batch_size, device=device)
         done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
+        # track accumulated log probs for diagnostics
+        accumulated_log_probs = torch.zeros(batch_size, device=device)
 
         self.mask = mask
         state = {
@@ -260,6 +352,8 @@ class Environment():
             'solution_mask': solution_mask,
             'valid': valid,
             'done_mask': done_mask,
+            'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_noise_by_index': log_prob_noise_by_index,
         }
         return state
 
@@ -289,6 +383,8 @@ class Environment():
         if done_mask is None:
             done_mask = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.bool)
         active_mask = ~done_mask
+        accumulated_log_probs = state.get('accumulated_log_probs', torch.zeros(mask.shape[0], device=mask.device))
+        log_prob_noise_by_index = state.get('log_prob_noise_by_index')
 
         if action.dim() == 1:
             query_idx = action.unsqueeze(1)
@@ -301,28 +397,128 @@ class Environment():
             torch.zeros_like(query_idx),
         )
 
-        # predict the next patch conditioning
-        sampled_patch, sampled_patch_latent = self.generator.generate(
-            history_latent,
-            history_idx,
-            query_idx=safe_query_idx,
-            condition=condition,
-            history_mask=history_mask,
-            cache=kv_cache,
-        )
-        # update mask: set the generated patch to 0 (only for active samples)
         batch_size = mask.shape[0]
         batch_indices = torch.arange(batch_size, device=mask.device)
         flat_query_idx = safe_query_idx.squeeze(-1)
         if flat_query_idx.ndim == 0:
             flat_query_idx = flat_query_idx.unsqueeze(0)
+        target_patches = state['gt_patches']
+        target_patch = target_patches[batch_indices, flat_query_idx]
+
+        # predict the next patch conditioning
+        log_prob = None
+        log_prob_target = None
+        if self.log_prob_reward_target == "ground_truth":
+            log_prob_target = target_patch.unsqueeze(1)
+        if self.log_prob_reward and self.log_prob_reward_mode == "per_step":
+            num_samples = int(self.log_prob_reward_num_samples)
+            decoder_out = self.generator.forward(
+                history_latent,
+                history_idx,
+                query_idx=safe_query_idx,
+                condition=condition,
+                history_mask=history_mask,
+                causal=False,
+                cache=kv_cache,
+            )
+            query_len = safe_query_idx.shape[1] if safe_query_idx.dim() > 1 else 1
+            decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
+            if log_prob_target is not None:
+                if log_prob_target.dim() == 3:
+                    if log_prob_target.shape[1] != query_len:
+                        raise ValueError("log_prob_target sequence length mismatch.")
+                    target_flat = log_prob_target.view(-1, self.generator.dim_patch)
+                elif log_prob_target.dim() == 2:
+                    target_flat = log_prob_target
+                else:
+                    raise ValueError(
+                        "log_prob_target must have shape (B, N, dim_patch) or (B*N, dim_patch)."
+                    )
+                if target_flat.shape[-1] != self.generator.dim_patch:
+                    raise ValueError("log_prob_target has an unexpected patch dimension.")
+                if target_flat.shape[0] != decoder_out_flat.shape[0]:
+                    raise ValueError("log_prob_target batch size does not match decoder output.")
+                sampled_flat = self.generator.flow_head.sample(
+                    z=decoder_out_flat,
+                    cfg=1.0,
+                )
+                log_prob_flat = self.generator.flow_head.log_prob(
+                    x=target_flat,
+                    z=decoder_out_flat,
+                    use_jacfwd=self.log_prob_reward_jacfwd,
+                    divergence_method=self.divergence_method,
+                    hutchinson_noise_type=self.hutchinson_noise_type,
+                    hutchinson_samples=self.hutchinson_samples,
+                )
+                sampled_patch = sampled_flat.view(
+                    batch_size, query_len, self.generator.dim_patch
+                )
+                sampled_patch_latent = self.generator.to_latent(sampled_patch)
+                log_prob = log_prob_flat.view(batch_size, query_len)
+            else:
+                # estimates E_x[log p(x|z)] by resampling x at the same location.
+                decoder_out_rep = decoder_out_flat.repeat(num_samples, 1)
+                noise_flat = None
+                if log_prob_noise_by_index is not None:
+                    if log_prob_noise_by_index.shape[0] != num_samples:
+                        raise ValueError("log_prob_noise_by_index num_samples mismatch.")
+                    if log_prob_noise_by_index.shape[1] != batch_size:
+                        raise ValueError("log_prob_noise_by_index batch size mismatch.")
+                    if log_prob_noise_by_index.shape[2] != self.seq_len:
+                        raise ValueError("log_prob_noise_by_index sequence length mismatch.")
+                    if log_prob_noise_by_index.shape[3] != self.generator.dim_patch:
+                        raise ValueError("log_prob_noise_by_index patch dimension mismatch.")
+                    if safe_query_idx.dim() == 1:
+                        query_idx_tensor = safe_query_idx.unsqueeze(1)
+                    else:
+                        query_idx_tensor = safe_query_idx
+                    index = query_idx_tensor.unsqueeze(0).unsqueeze(-1).expand(
+                        num_samples,
+                        batch_size,
+                        query_idx_tensor.shape[1],
+                        self.generator.dim_patch,
+                    )
+                    noise_selected = torch.gather(log_prob_noise_by_index, 2, index)
+                    noise_flat = noise_selected.reshape(-1, self.generator.dim_patch)
+                # measure runtime of sampling + log_prob
+                # start_event = torch.cuda.Event(enable_timing=True)
+                # end_event = torch.cuda.Event(enable_timing=True)
+                # start_event.record()
+                sampled_flat, log_prob_flat = self.generator.flow_head.sample_with_log_prob(
+                    z=decoder_out_rep,
+                    cfg=1.0,
+                    use_jacfwd=self.log_prob_reward_jacfwd,
+                    divergence_method=self.divergence_method,
+                    hutchinson_noise_type=self.hutchinson_noise_type,
+                    hutchinson_samples=self.hutchinson_samples,
+                    noise=noise_flat,
+                )
+                # end_event.record()
+                # torch.cuda.synchronize()
+                # elapsed_time_ms = start_event.elapsed_time(end_event)
+                # print(f"Flow head sample_with_log_prob time: {elapsed_time_ms:.2f} ms")
+                sampled_all = sampled_flat.view(
+                    num_samples, batch_size, query_len, self.generator.dim_patch
+                )
+                log_prob_all = log_prob_flat.view(num_samples, batch_size, query_len)
+                sampled_patch = sampled_all[0]
+                sampled_patch_latent = self.generator.to_latent(sampled_patch)
+                log_prob = log_prob_all.mean(dim=0)
+        else:
+            sampled_patch, sampled_patch_latent = self.generator.generate(
+                history_latent,
+                history_idx,
+                query_idx=safe_query_idx,
+                condition=condition,
+                history_mask=history_mask,
+                cache=kv_cache,
+            )
+        # update mask: set the generated patch to 0 (only for active samples)
         active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
         if active_indices.numel() > 0:
             mask[active_indices, flat_query_idx[active_indices]] = 0
 
         # per-step reward kept per sample (B,)
-        target_patches = state['gt_patches']
-        target_patch = target_patches[batch_indices, flat_query_idx]
         predicted_patch = sampled_patch.squeeze(1)
         reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
         diffusion_loss = None
@@ -345,6 +541,13 @@ class Environment():
             )
             if self.diffusion_reward:
                 reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+        if self.log_prob_reward and log_prob is not None:
+            log_prob_per_sample = log_prob.sum(dim=1)
+            reward = reward + log_prob_per_sample * self.log_prob_reward_scale
+            # accumulate log probs for diagnostics (only for active samples)
+            accumulated_log_probs = accumulated_log_probs + torch.where(
+                active_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+            )
 
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
         # match the ground truth". In "solvable" mode, validity means "the partial Sudoku is solvable".
@@ -579,6 +782,7 @@ class Environment():
             final_valid = torch.where(active_mask, final_valid, valid_bool)
             valid_bool = torch.logical_and(valid_bool, final_valid)
             valid_per_sample = valid_bool.float()
+
             # terminal reward: only accuracy bonus when enabled
             if positive_accuracy_reward:
                 reward = reward + valid_per_sample * positive_accuracy_reward
@@ -605,6 +809,8 @@ class Environment():
             'solution_mask': solution_mask,
             'valid': valid_bool,
             'done_mask': done_mask,
+            'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_noise_by_index': log_prob_noise_by_index,
         }
 
         self.mask = mask

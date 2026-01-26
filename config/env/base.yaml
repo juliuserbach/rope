@@ -3,7 +3,7 @@ patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
 teacher_forcing: false
-terminate_on_invalid: true
+terminate_on_invalid: false
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 givens:
   # "random": sample a new givens mask each reset (but shared within GRPO groups).
@@ -20,10 +20,25 @@ reward:
   lpips_weight: 0.0
   diffusion_reward: false
   diffusion_reward_scale: 0.0
+  log_prob_reward: true
+  log_prob_reward_scale: 1.0
+  log_prob_reward_mode: per_step
+  log_prob_reward_jacfwd: true
+  log_prob_reward_num_samples: 4
+  # log_prob_reward_target: "sample" uses model samples; "ground_truth" uses the GT patch.
+  log_prob_reward_target: sample
+  # Reuse fixed noise per patch index for sample_with_log_prob (shared across GRPO group members).
+  log_prob_reward_noise_by_index: true
+  # Divergence approximation method: "exact" (jacfwd/jacrev) or "hutchinson" (stochastic trace estimator)
+  divergence_method: hutchinson
+  # Noise type for Hutchinson estimator: "rademacher" or "gaussian"
+  hutchinson_noise_type: rademacher
+  # Number of samples for Hutchinson estimator (higher = lower variance, higher cost)
+  hutchinson_samples: 1
   accuracy: 0
   digit_accuracy: 0
-  positive_accuracy_reward: 1
+  positive_accuracy_reward: 0.
   positive_digit_accuracy_reward: 0
   negative_accuracy_penalty: 0
-  solution_set: true
+  solution_set: false
   solution_set_max: 10

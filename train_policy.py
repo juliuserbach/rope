@@ -14,6 +14,7 @@ import random
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 
+import matplotlib.pyplot as plt
 import hydra
 from hydra.utils import get_class, instantiate, to_absolute_path
 from omegaconf import DictConfig, OmegaConf
@@ -32,6 +33,7 @@ from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
 from src.env import Environment
 from src.policy import PointerPlanner
 from src.visualization import save_attention_heatmap
+from src.visualize_policy import visualize_sudoku_policy_heatmap
 from src.logging_utils import log_gradients_to_wandb
 from src.utils import decode, prefill_sudoku_history
 from src.vae import AutoencoderKL
@@ -201,6 +203,10 @@ def build_dataloader(
         loader_kwargs.setdefault("drop_last", True)
         loader_kwargs.setdefault("num_workers", num_workers)
         loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
+        resolved_workers = int(loader_kwargs.get("num_workers", 0))
+        if resolved_workers > 0:
+            loader_kwargs.setdefault("persistent_workers", True)
+            loader_kwargs.setdefault("prefetch_factor", 2)
         return DataLoader(dataset, **loader_kwargs)
 
     # Legacy fallback
@@ -271,6 +277,8 @@ def build_dataloader(
         num_workers=num_workers,
         drop_last=True,
         pin_memory=torch.cuda.is_available(),
+        persistent_workers=num_workers > 0,
+        prefetch_factor=2 if num_workers > 0 else None,
     )
 
 
@@ -333,6 +341,166 @@ def compute_process_advantages(
             running = normalized_rewards[t] + gamma * running
             advantages[t] = running
     return advantages
+
+
+@torch.no_grad()
+def compute_signal_noise_diagnostics(
+    env: Environment,
+    trajectory: Dict[str, Any],
+    *,
+    step_idx: int,
+    num_actions: int,
+    num_samples: int,
+    batch_size: int,
+    mode: str,
+    include_policy_action: bool,
+    share_noise_across_actions: bool,
+) -> Dict[str, float]:
+    """
+    Estimate reward signal vs sampling noise by comparing variance across actions
+    (signal) to variance across repeated samples for the same action (noise).
+    """
+    if num_actions <= 0 or num_samples <= 0 or batch_size <= 0:
+        return {}
+    histories = trajectory.get("histories")
+    history_idx_steps = trajectory.get("history_idx")
+    masks = trajectory.get("masks")
+    actions = trajectory.get("actions")
+    if not histories or not history_idx_steps or not masks or actions is None:
+        return {}
+    if step_idx < 0 or step_idx >= len(histories):
+        return {}
+    mode = str(mode).lower().strip()
+    if mode not in {"sample", "ground_truth"}:
+        raise ValueError("signal_noise mode must be 'sample' or 'ground_truth'.")
+
+    history = histories[step_idx]
+    history_idx = history_idx_steps[step_idx]
+    mask = masks[step_idx]
+    history_masks_list = trajectory.get("history_masks") or []
+    history_mask = (
+        history_masks_list[step_idx]
+        if step_idx < len(history_masks_list)
+        else None
+    )
+    actions_step = actions[step_idx]
+    conditions = trajectory.get("conditions")
+    condition_step = (
+        conditions[step_idx]
+        if conditions is not None and conditions.numel() > 0
+        else trajectory.get("condition")
+    )
+    gt_patches = None
+    if mode == "ground_truth":
+        init_state = trajectory.get("init_state", {})
+        gt_patches = init_state.get("gt_patches")
+        if gt_patches is None:
+            return {}
+
+    device = history.device
+    batch_count = min(batch_size, history.shape[0])
+    if batch_count <= 0:
+        return {}
+
+    base_generator = env.generator
+    was_training = base_generator.training
+    base_generator.eval()
+    try:
+        signal_vars: List[Tensor] = []
+        noise_vars: List[Tensor] = []
+        actions_used = 0
+        for b in range(batch_count):
+            mask_b = mask[b].to(torch.bool)
+            candidate_indices = torch.nonzero(mask_b, as_tuple=False).squeeze(-1)
+            if candidate_indices.numel() == 0:
+                continue
+            selected_actions: List[int] = []
+            if include_policy_action:
+                policy_action = int(actions_step[b].item())
+                if mask_b[policy_action]:
+                    selected_actions.append(policy_action)
+            remaining = max(0, num_actions - len(selected_actions))
+            if remaining > 0:
+                candidates = candidate_indices.tolist()
+                if selected_actions:
+                    selected_set = set(selected_actions)
+                    candidates = [idx for idx in candidates if idx not in selected_set]
+                if candidates:
+                    if remaining >= len(candidates):
+                        selected_actions.extend(candidates)
+                    else:
+                        perm = torch.randperm(len(candidates), device=device)
+                        chosen = [candidates[i] for i in perm[:remaining].tolist()]
+                        selected_actions.extend(chosen)
+            if not selected_actions:
+                continue
+
+            history_b = history[b : b + 1]
+            history_idx_b = history_idx[b : b + 1]
+            history_mask_b = history_mask[b : b + 1] if history_mask is not None else None
+            condition_b = condition_step[b : b + 1] if condition_step is not None else None
+
+            action_logs: Dict[int, List[Tensor]] = {action: [] for action in selected_actions}
+            for _ in range(num_samples):
+                log_prob_noise = None
+                if share_noise_across_actions and mode == "sample":
+                    log_prob_noise = torch.randn(
+                        1,
+                        base_generator.dim_patch,
+                        device=history_b.device,
+                        dtype=history_b.dtype,
+                    ).unsqueeze(1)
+                for action in selected_actions:
+                    log_prob_target = None
+                    if mode == "ground_truth":
+                        target_patch = gt_patches[b, action]
+                        log_prob_target = target_patch.view(1, 1, -1)
+                    _, _, log_prob = base_generator.generate(
+                        history=history_b,
+                        history_idx=history_idx_b,
+                        query_idx=history_idx_b.new_tensor([[action]]),
+                        condition=condition_b,
+                        history_mask=history_mask_b,
+                        cache=None,
+                        return_log_prob=True,
+                        log_prob_target=log_prob_target,
+                        log_prob_use_jacfwd=env.log_prob_reward_jacfwd,
+                        log_prob_noise=log_prob_noise,
+                        divergence_method=env.divergence_method,
+                        hutchinson_noise_type=env.hutchinson_noise_type,
+                        hutchinson_samples=env.hutchinson_samples,
+                    )
+                    log_prob_value = log_prob.sum(dim=1).squeeze(0)
+                    action_logs[action].append(log_prob_value)
+            action_means: List[Tensor] = []
+            action_noise_vars: List[Tensor] = []
+            for action in selected_actions:
+                log_probs_tensor = torch.stack(action_logs[action])
+                action_means.append(log_probs_tensor.mean())
+                action_noise_vars.append(log_probs_tensor.var(unbiased=False))
+            if len(action_means) < 2:
+                continue
+            action_means_tensor = torch.stack(action_means)
+            noise_tensor = torch.stack(action_noise_vars)
+            signal_vars.append(action_means_tensor.var(unbiased=False))
+            noise_vars.append(noise_tensor.mean())
+            actions_used += len(action_means)
+
+        if not signal_vars or not noise_vars:
+            return {}
+        signal_mean = torch.stack(signal_vars).mean()
+        noise_mean = torch.stack(noise_vars).mean()
+        snr = signal_mean / (noise_mean + 1e-8)
+        return {
+            f"diagnostics/signal_noise/{mode}_signal_var": signal_mean.item(),
+            f"diagnostics/signal_noise/{mode}_noise_var": noise_mean.item(),
+            f"diagnostics/signal_noise/{mode}_snr": snr.item(),
+            f"diagnostics/signal_noise/{mode}_actions_avg": float(actions_used) / max(1, len(signal_vars)),
+            f"diagnostics/signal_noise/{mode}_step": float(step_idx),
+        }
+    finally:
+        if was_training:
+            base_generator.train()
 
 
 def sample_permutations(
@@ -515,13 +683,13 @@ def evaluate_policy_metrics(
                 if batch_idx >= max_batches or processed >= num_eval_images:
                     break
                 images, labels = batch
-                images = images.to(device=device, dtype=combo.dtype)
+                images = images.to(device=device, dtype=combo.dtype, non_blocking=True)
                 batch_size = images.size(0)
                 if batch_size == 0:
                     continue
                 labels_tensor = None
                 if labels is not None and hasattr(labels, "to"):
-                    labels_tensor = labels.to(device=device, dtype=torch.long)
+                    labels_tensor = labels.to(device=device, dtype=torch.long, non_blocking=True)
 
                 initial_state, _ = build_prefill_state(
                     combo,
@@ -1055,6 +1223,9 @@ def collect_episode(
     final_valid = state.get("valid")
     if final_valid is not None:
         trajectory["final_valid"] = final_valid.detach().clone()
+    accumulated_log_probs = state.get("accumulated_log_probs")
+    if accumulated_log_probs is not None:
+        trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
     trajectory["start_t"] = start_t
     diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
     if diffusion_reward_mode == "post_episode" and (
@@ -1570,6 +1741,12 @@ def main(cfg: DictConfig) -> None:
     else:
         device = torch.device(device_str)
 
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
     set_seed(int(cfg.run.seed) + rank)
 
     checkpoint_path = Path(to_absolute_path(str(cfg.generator_checkpoint)))
@@ -1593,6 +1770,8 @@ def main(cfg: DictConfig) -> None:
 
     grid_side = int(math.isqrt(num_patches))
     log_attention_heatmaps = bool(cfg.trainer.log_attention_heatmaps)
+    log_policy_heatmaps = bool(cfg.trainer.get("log_policy_heatmaps", False))
+    policy_viz_interval = int(cfg.trainer.get("policy_viz_interval", 500))
     latent_mode = bool(cfg.env.latent)
     online_encoding = bool(cfg.trainer.online_encoding)
 
@@ -1881,8 +2060,17 @@ def main(cfg: DictConfig) -> None:
     greedy_rate_enabled = bool(greedy_cfg and greedy_cfg.get("enabled", True))
     greedy_rate_interval = int(greedy_cfg.get("interval", log_interval)) if greedy_cfg else log_interval
     greedy_rate_interval = max(1, greedy_rate_interval)
+    signal_noise_cfg = getattr(cfg.trainer, "signal_noise", None)
+    signal_noise_enabled = bool(signal_noise_cfg and signal_noise_cfg.get("enabled", False))
+    signal_noise_interval = (
+        int(signal_noise_cfg.get("interval", log_interval))
+        if signal_noise_cfg is not None
+        else log_interval
+    )
+    signal_noise_interval = max(1, signal_noise_interval)
 
     for update_idx in range(start_update, total_updates + 1):
+        policy_viz_fig = None  # Initialize visualization figure for this iteration
         if distributed and isinstance(dataloader.sampler, DistributedSampler):
             dataloader.sampler.set_epoch(update_idx)
         if device.type == "cuda":
@@ -1915,6 +2103,48 @@ def main(cfg: DictConfig) -> None:
                     init_state=init_state,
                     start_t=start_t,
                 )
+
+        # Visualize policy probabilities
+        policy_viz_fig = None
+        if log_policy_heatmaps and (update_idx % policy_viz_interval == 0 or update_idx == 1):
+            init_state = trajectory.get("init_state")
+            if init_state is not None and isinstance(init_state, dict):
+                given_mask = init_state.get("given_mask")
+                gt_digits = init_state.get("gt_digits")
+
+                if given_mask is not None and len(trajectory.get("histories", [])) > 0:
+                    try:
+                        # Get first iteration's data
+                        history = trajectory["histories"][0]
+                        history_idx = trajectory["history_idx"][0]
+                        mask = trajectory["masks"][0]
+                        condition = trajectory.get("conditions", [None])[0] if "conditions" in trajectory else None
+
+                        # Run policy forward to get probabilities
+                        with torch.no_grad():
+                            policy_module = policy.module if hasattr(policy, "module") else policy
+                            policy_out = policy_module(history, history_idx, mask, condition, cache=None)
+                            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
+                            policy_probs = dist.probs
+
+                        # Create visualization
+                        policy_viz_fig = visualize_sudoku_policy_heatmap(
+                            policy_probs=policy_probs,
+                            given_mask=given_mask,
+                            gt_digits=gt_digits,
+                            batch_idx=0,
+                            grid_size=grid_side,
+                            title=f"Policy Heatmap - Step {update_idx}",
+                            save_path=f"{cfg.run.output_dir}/policy_viz/heatmap_step_{update_idx:06d}.png" if is_rank0(rank) else None,
+                        )
+
+                        if is_rank0(rank):
+                            print(f"✓ Created policy visualization for step {update_idx}")
+
+                    except Exception as e:
+                        print(f"Warning: Failed to create policy visualization: {e}")
+                        policy_viz_fig = None
+
         batch_given = trajectory.get("given_ratio", given_ratio)
         if torch.is_tensor(batch_given):
             batch_given = batch_given.detach()
@@ -2219,7 +2449,67 @@ def main(cfg: DictConfig) -> None:
                 wandb_metrics["diagnostics/first_invalid_step"] = wandb.Histogram(
                     first_invalid_step.detach().cpu().numpy()
                 )
+
+            # Log log_prob vs validity diagnostics
+            accumulated_log_probs = trajectory.get("accumulated_log_probs")
+            final_valid = trajectory.get("final_valid")
+            if accumulated_log_probs is not None and final_valid is not None:
+                valid_mask = final_valid.to(torch.bool)
+                invalid_mask = ~valid_mask
+                n_valid = valid_mask.sum().item()
+                n_invalid = invalid_mask.sum().item()
+
+                if n_valid > 0:
+                    valid_logprobs = accumulated_log_probs[valid_mask]
+                    wandb_metrics["diagnostics/log_prob_valid_mean"] = valid_logprobs.mean().item()
+                    wandb_metrics["diagnostics/log_prob_valid_std"] = valid_logprobs.std().item()
+
+                if n_invalid > 0:
+                    invalid_logprobs = accumulated_log_probs[invalid_mask]
+                    wandb_metrics["diagnostics/log_prob_invalid_mean"] = invalid_logprobs.mean().item()
+                    wandb_metrics["diagnostics/log_prob_invalid_std"] = invalid_logprobs.std().item()
+
+                if n_valid > 0 and n_invalid > 0:
+                    separation = valid_logprobs.mean() - invalid_logprobs.mean()
+                    wandb_metrics["diagnostics/log_prob_separation"] = separation.item()
+                    # Cohen's d effect size
+                    pooled_std = torch.sqrt(
+                        ((n_valid - 1) * valid_logprobs.var() + (n_invalid - 1) * invalid_logprobs.var()) /
+                        (n_valid + n_invalid - 2)
+                    )
+                    if pooled_std > 0:
+                        wandb_metrics["diagnostics/log_prob_cohens_d"] = (separation / pooled_std).item()
+
+            if signal_noise_enabled and (
+                update_idx % signal_noise_interval == 0 or update_idx == 1
+            ):
+                signal_noise_metrics = compute_signal_noise_diagnostics(
+                    env=env,
+                    trajectory=trajectory,
+                    step_idx=int(signal_noise_cfg.get("step", 0)),
+                    num_actions=int(signal_noise_cfg.get("num_actions", 4)),
+                    num_samples=int(signal_noise_cfg.get("num_samples", 4)),
+                    batch_size=int(signal_noise_cfg.get("batch_size", 1)),
+                    mode=str(signal_noise_cfg.get("mode", "sample")),
+                    include_policy_action=bool(
+                        signal_noise_cfg.get("include_policy_action", True)
+                    ),
+                    share_noise_across_actions=bool(
+                        signal_noise_cfg.get("share_noise_across_actions", False)
+                    ),
+                )
+                if signal_noise_metrics:
+                    wandb_metrics.update(signal_noise_metrics)
+
+            # Log policy heatmap visualization
+            if policy_viz_fig is not None:
+                wandb_metrics["policy_viz/first_iteration_heatmap"] = wandb.Image(policy_viz_fig)
+
             wandb_run.log(wandb_metrics, step=update_idx)
+
+            # Close policy visualization figure to free memory
+            if policy_viz_fig is not None:
+                plt.close(policy_viz_fig)
             if eval_results:
                 wandb_run.log(
                     {f"eval/{key}": value for key, value in eval_results.items()},

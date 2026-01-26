@@ -21,5 +21,19 @@ gradient_logging:
   enabled: true
 
 greedy_success_rate:
-  enabled: true
+  enabled: false
   interval: ${grpo.log_interval}
+
+log_policy_heatmaps: true
+policy_viz_interval: 500
+
+signal_noise:
+  enabled: false
+  interval: 1
+  batch_size: 1
+  num_actions: 1
+  num_samples: 8
+  step: 0
+  mode: sample
+  include_policy_action: true
+  share_noise_across_actions: false
