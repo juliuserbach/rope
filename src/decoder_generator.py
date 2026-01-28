@@ -571,6 +571,7 @@ class ArbitraryOrderGenerator(nn.Module):
         divergence_method: str = "exact",
         hutchinson_noise_type: str = "rademacher",
         hutchinson_samples: int = 1,
+        log_prob_compile: bool = False,
     ):
         """
         Generate the next patch conditioning vectors.
@@ -588,6 +589,7 @@ class ArbitraryOrderGenerator(nn.Module):
             divergence_method: "exact" or "hutchinson" for divergence computation
             hutchinson_noise_type: "rademacher" or "gaussian" (only if divergence_method="hutchinson")
             hutchinson_samples: number of samples for Hutchinson estimator (only if divergence_method="hutchinson")
+            log_prob_compile: when True, call torch.compile'd sample_with_log_prob
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
         """
@@ -628,7 +630,12 @@ class ArbitraryOrderGenerator(nn.Module):
                         raise ValueError("log_prob_noise has an unexpected patch dimension.")
                     if noise_flat.shape[0] != decoder_out.shape[0]:
                         raise ValueError("log_prob_noise batch size does not match decoder output.")
-                sampled_patch, log_prob = self.flow_head.sample_with_log_prob(
+                sample_fn = (
+                    self.flow_head.sample_with_log_prob_compiled
+                    if log_prob_compile
+                    else self.flow_head.sample_with_log_prob
+                )
+                sampled_patch, log_prob = sample_fn(
                     z=decoder_out,
                     cfg=1.0,
                     use_jacfwd=log_prob_use_jacfwd,
@@ -654,7 +661,12 @@ class ArbitraryOrderGenerator(nn.Module):
                     z=decoder_out,
                     cfg=1.0,
                 )
-                log_prob = self.flow_head.log_prob(
+                log_prob_fn = (
+                    self.flow_head.log_prob_compiled
+                    if log_prob_compile
+                    else self.flow_head.log_prob
+                )
+                log_prob = log_prob_fn(
                     x=target_flat,
                     z=decoder_out,
                     use_jacfwd=log_prob_use_jacfwd,

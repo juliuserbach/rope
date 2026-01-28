@@ -1687,14 +1687,22 @@ def grpo_update(
             )
         logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
         entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
+        entropy_all = entropy_all.view(logits.shape[0], logits.shape[1])
+        n_valid = candidate_masks.sum(dim=-1).to(dtype=entropy_all.dtype)
+        norm = n_valid.log().clamp_min(1e-8)
+        entropy_norm = entropy_all / norm
+        entropy_mask = active_mask & (n_valid > 1)
 
         logprob = logprob_all[active_mask_flat]
-        entropy_flat = entropy_all[active_mask_flat]
 
         ratio = torch.exp(logprob - old_log)
         clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
         policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
-        entropy = entropy_flat.mean()
+        if entropy_mask.any():
+            per_seq = (entropy_norm * entropy_mask).sum(dim=0) / entropy_mask.sum(dim=0).clamp_min(1)
+            entropy = per_seq.mean()
+        else:
+            entropy = torch.zeros((), device=entropy_all.device, dtype=entropy_all.dtype)
 
         loss = policy_loss - ent_coef * entropy
 
@@ -1759,6 +1767,16 @@ def main(cfg: DictConfig) -> None:
     generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
     if not cfg.freeze_generator:
         generator.train()
+    if bool(cfg.trainer.get("compile_generator", False)):
+        if hasattr(torch, "compile"):
+            try:
+                generator = torch.compile(generator, dynamic=True)
+            except TypeError:
+                generator = torch.compile(generator)
+        else:
+            print(
+                "[Warning] torch.compile is unavailable; skipping generator compilation."
+            )
 
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
@@ -1879,7 +1897,10 @@ def main(cfg: DictConfig) -> None:
 
     if bool(cfg.trainer.compile_policy):
         if hasattr(torch, "compile"):
-            policy = torch.compile(policy)
+            try:
+                policy = torch.compile(policy, dynamic=True)
+            except TypeError:
+                policy = torch.compile(policy)
         else:
             print(
                 "[Warning] torch.compile is unavailable; skipping policy compilation."

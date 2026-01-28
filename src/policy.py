@@ -813,7 +813,11 @@ class RandomPlanner(nn.Module):
         dist = Categorical(logits=torch.where(
             candidate_mask,
             torch.zeros_like(candidate_mask, dtype=torch.float32),
-            torch.full_like(candidate_mask, float("-inf"), dtype=torch.float32),
+            torch.full_like(
+                candidate_mask,
+                torch.finfo(torch.float32).min,
+                dtype=torch.float32,
+            ),
         ))
         value = torch.zeros(B, device=device, dtype=torch.float32)
         return dist, value
@@ -839,10 +843,13 @@ class LegacyPointerPolicy(nn.Module):
 
         normed_feats = self.logit_norm(cand_feats)
         logits = self.logit_head(normed_feats).squeeze(-1)  # (B, 1, N_patches)
-        logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
+        mask_fill = torch.finfo(logits.dtype).min
+        logits = logits.masked_fill(~mask_bool.unsqueeze(1), mask_fill)
         if logits.shape[1] != 1:
             raise RuntimeError("LegacyPointerPolicy expects a single query.")
         logits = logits.squeeze(1)  # (B, N_patches)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("LegacyPointerPolicy produced non-finite logits.")
         dist = Categorical(logits=logits)
         if self.value_head is not None:
             value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
