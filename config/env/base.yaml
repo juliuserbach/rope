@@ -2,7 +2,7 @@ image_size: ${model.img_size}
 patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
-teacher_forcing: true
+teacher_forcing: false
 terminate_on_invalid: false
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 givens:

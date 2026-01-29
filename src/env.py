@@ -562,10 +562,7 @@ class Environment():
         diffusion_loss = None
 
 
-        if (
-            (self.diffusion_reward or self.generator_trainable)
-            and self.diffusion_reward_mode == "per_step"
-        ):
+        if self.diffusion_reward and self.diffusion_reward_mode == "per_step":
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
                 history_latent,
@@ -577,8 +574,7 @@ class Environment():
                 deterministic_loss=True,
                 return_per_sample=True,
             )
-            if self.diffusion_reward:
-                reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
         if self.log_prob_reward and log_prob is not None:
             log_prob_per_sample = log_prob.sum(dim=1)
             reward = reward + log_prob_per_sample * self.log_prob_reward_scale
