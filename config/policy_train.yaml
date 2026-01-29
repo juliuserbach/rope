@@ -24,6 +24,9 @@ grpo:
   minibatch_size: 128
   group_size: 8
   adv_norm_eps: 1e-5
+  outcome_coef: 1.0
+  process_coef: 0.0
+  outcome_terminal_only: false
   lr: 3e-4
   clip_coef: 0.5
   gamma: 1.

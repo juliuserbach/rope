@@ -1868,6 +1868,10 @@ def main(cfg: DictConfig) -> None:
         image_size=image_size,
         online_encode=online_encoding,
     )
+    prefill_mode = getattr(env, "prefill_mode", "sudoku")
+    given_ratio_cfg = getattr(cfg.env, "given_ratio", None)
+    if given_ratio_cfg is not None:
+        given_ratio_cfg = float(given_ratio_cfg)
 
     policy = instantiate(
         cfg.policy,
@@ -2080,9 +2084,14 @@ def main(cfg: DictConfig) -> None:
         else:
             tic = time.time()
         # sample given ratios according to a schedule from 0.8 to 0.25
-        given_ratio = (
-            0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
-        )
+        if prefill_mode != "sudoku":
+            given_ratio = 0.0
+        elif given_ratio_cfg is not None:
+            given_ratio = given_ratio_cfg
+        else:
+            given_ratio = (
+                0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
+            )
         if cfg.freeze_generator:
             with torch.no_grad():
                 trajectory = collect_episode(

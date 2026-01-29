@@ -31,6 +31,13 @@ class Environment():
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
         self.config = config
+        prefill_mode = str(config.get("prefill", "sudoku")).lower().strip()
+        if prefill_mode in {"none", "off", "false", "0", "image", "images"}:
+            prefill_mode = "none"
+        elif prefill_mode != "sudoku":
+            raise ValueError(f"Unsupported prefill mode '{prefill_mode}'.")
+        self.prefill_mode = prefill_mode
+        self.sudoku_mode = prefill_mode == "sudoku"
         # sequence length for each episode (n patches to generate)
         # N_patches = H * W / patch_size**2
         self.image_size = image_size
@@ -196,77 +203,83 @@ class Environment():
             else:
                 log_prob_noise_by_index = base_noise
 
-        num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
-        permutation = None
-        givens_cfg = self.config.get("givens", None)
-        givens_mode = "random"
-        givens_seed = 0
-        givens_history_order = "random"
-        if givens_cfg is not None:
-            givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
-            givens_seed = int(givens_cfg.get("seed", givens_seed))
-            givens_history_order = str(
-                givens_cfg.get("history_order", givens_history_order)
-            ).lower().strip()
+        if self.sudoku_mode:
+            num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
+            permutation = None
+            givens_cfg = self.config.get("givens", None)
+            givens_mode = "random"
+            givens_seed = 0
+            givens_history_order = "random"
+            if givens_cfg is not None:
+                givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
+                givens_seed = int(givens_cfg.get("seed", givens_seed))
+                givens_history_order = str(
+                    givens_cfg.get("history_order", givens_history_order)
+                ).lower().strip()
 
-        if givens_mode == "fixed":
-            needs_init = (
-                self._fixed_givens_permutation is None
-                or self._fixed_givens_seed != givens_seed
-                or (
-                    torch.is_tensor(self._fixed_givens_permutation)
-                    and self._fixed_givens_permutation.shape[-1] != self.seq_len
+            if givens_mode == "fixed":
+                needs_init = (
+                    self._fixed_givens_permutation is None
+                    or self._fixed_givens_seed != givens_seed
+                    or (
+                        torch.is_tensor(self._fixed_givens_permutation)
+                        and self._fixed_givens_permutation.shape[-1] != self.seq_len
+                    )
                 )
-            )
-            if needs_init:
-                gen = torch.Generator(device=device)
-                gen.manual_seed(givens_seed)
-                self._fixed_givens_permutation = torch.argsort(
-                    torch.rand(1, self.seq_len, device=device, generator=gen), dim=-1
+                if needs_init:
+                    gen = torch.Generator(device=device)
+                    gen.manual_seed(givens_seed)
+                    self._fixed_givens_permutation = torch.argsort(
+                        torch.rand(1, self.seq_len, device=device, generator=gen), dim=-1
+                    )
+                    self._fixed_givens_seed = givens_seed
+                base_perm = self._fixed_givens_permutation
+                if base_perm.device != device:
+                    base_perm = base_perm.to(device)
+                base_perm = base_perm.expand(base_batch_size, -1)
+                permutation = (
+                    base_perm.repeat_interleave(group_size, dim=0)
+                    if group_size > 1
+                    else base_perm
                 )
-                self._fixed_givens_seed = givens_seed
-            base_perm = self._fixed_givens_permutation
-            if base_perm.device != device:
-                base_perm = base_perm.to(device)
-            base_perm = base_perm.expand(base_batch_size, -1)
-            permutation = (
-                base_perm.repeat_interleave(group_size, dim=0)
-                if group_size > 1
-                else base_perm
+            elif group_size > 1:
+                base_perm = torch.argsort(
+                    torch.rand(base_batch_size, self.seq_len, device=device), dim=-1
+                )
+                permutation = base_perm.repeat_interleave(group_size, dim=0)
+            history, history_idx, history_mask, mask = prefill_sudoku_history(
+                patch_tokens=gt_patches,
+                num_given=num_given,
+                img_size=self.image_size,
+                patch_size=self.generator.patch_size,
+                device=device,
+                permutation=permutation,
+                require_uniform=False,
             )
-        elif group_size > 1:
-            base_perm = torch.argsort(
-                torch.rand(base_batch_size, self.seq_len, device=device), dim=-1
-            )
-            permutation = base_perm.repeat_interleave(group_size, dim=0)
-        history, history_idx, history_mask, mask = prefill_sudoku_history(
-            patch_tokens=gt_patches,
-            num_given=num_given,
-            img_size=self.image_size,
-            patch_size=self.generator.patch_size,
-            device=device,
-            permutation=permutation,
-            require_uniform=False,
-        )
-        if (
-            givens_history_order in {"sorted", "canonical"}
-            and history_idx.numel() > 0
-            and history.shape[1] > 0
-        ):
-            # Sort the prefilled givens by cell index (history_idx) to reduce order noise.
-            # Keep padded entries at the end by assigning them a large sort key.
-            num_patches = int(self.seq_len)
-            pad_key = num_patches + 1
-            sort_key = torch.where(
-                history_mask.to(torch.bool),
-                history_idx,
-                torch.full_like(history_idx, pad_key),
-            )
-            order = torch.argsort(sort_key, dim=1)
-            history_idx = torch.gather(history_idx, 1, order)
-            history_mask = torch.gather(history_mask, 1, order)
-            order_expanded = order.unsqueeze(-1).expand(-1, -1, history.shape[-1])
-            history = torch.gather(history, 1, order_expanded)
+            if (
+                givens_history_order in {"sorted", "canonical"}
+                and history_idx.numel() > 0
+                and history.shape[1] > 0
+            ):
+                # Sort the prefilled givens by cell index (history_idx) to reduce order noise.
+                # Keep padded entries at the end by assigning them a large sort key.
+                num_patches = int(self.seq_len)
+                pad_key = num_patches + 1
+                sort_key = torch.where(
+                    history_mask.to(torch.bool),
+                    history_idx,
+                    torch.full_like(history_idx, pad_key),
+                )
+                order = torch.argsort(sort_key, dim=1)
+                history_idx = torch.gather(history_idx, 1, order)
+                history_mask = torch.gather(history_mask, 1, order)
+                order_expanded = order.unsqueeze(-1).expand(-1, -1, history.shape[-1])
+                history = torch.gather(history, 1, order_expanded)
+        else:
+            history = gt_patches.new_empty((batch_size, 0, gt_patches.shape[-1]))
+            history_idx = torch.empty((batch_size, 0), device=device, dtype=torch.long)
+            history_mask = torch.empty((batch_size, 0), device=device, dtype=torch.bool)
+            mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
 
@@ -385,6 +398,7 @@ class Environment():
         active_mask = ~done_mask
         accumulated_log_probs = state.get('accumulated_log_probs', torch.zeros(mask.shape[0], device=mask.device))
         log_prob_noise_by_index = state.get('log_prob_noise_by_index')
+        sudoku_mode = self.sudoku_mode
 
         if action.dim() == 1:
             query_idx = action.unsqueeze(1)
@@ -556,9 +570,12 @@ class Environment():
         digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
         positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
 
-        solution_set_mode = bool(self.solution_set_enabled and solution_set is not None)
+        solution_set_mode = bool(self.solution_set_enabled and solution_set is not None and sudoku_mode)
         digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
         solvable_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
+        if not sudoku_mode:
+            digit_mode = False
+            solvable_reward_mode = False
         if solution_set_mode and digit_mode:
             raise ValueError(
                 "Solution-set validation cannot be combined with digit-accuracy rewards."
@@ -572,8 +589,8 @@ class Environment():
         valid_per_sample = valid_bool.float()
 
         # Lazy init evaluator when any digit classification is needed.
-        needs_digit_check = digit_mode or solution_set_mode
-        needs_solvability_check = (not digit_mode) and (not solution_set_mode) and (
+        needs_digit_check = sudoku_mode and (digit_mode or solution_set_mode)
+        needs_solvability_check = sudoku_mode and (not digit_mode) and (not solution_set_mode) and (
             self.terminate_on_invalid
             or solvable_reward_mode
         )
@@ -742,7 +759,7 @@ class Environment():
         reward = torch.where(active_mask, reward, torch.zeros_like(reward))
 
         done = bool(done_mask.all() or t == self.seq_len - 1)
-        if done:
+        if done and sudoku_mode:
             if solution_set_mode and solution_mask is not None:
                 final_valid = solution_mask.any(dim=1)
             else:

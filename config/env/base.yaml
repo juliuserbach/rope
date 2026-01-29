@@ -4,6 +4,7 @@ latent: ${data.latent}
 use_lpips: false
 teacher_forcing: false
 terminate_on_invalid: false
+prefill: sudoku
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 givens:
   # "random": sample a new givens mask each reset (but shared within GRPO groups).
@@ -24,7 +25,7 @@ reward:
   log_prob_reward_scale: 1.0
   log_prob_reward_mode: per_step
   log_prob_reward_jacfwd: true
-  log_prob_reward_num_samples: 4
+  log_prob_reward_num_samples: 2
   # log_prob_reward_target: "sample" uses model samples; "ground_truth" uses the GT patch.
   log_prob_reward_target: sample
   # Reuse fixed noise per patch index for sample_with_log_prob (shared across GRPO group members).
