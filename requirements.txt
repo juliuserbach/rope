@@ -12,3 +12,5 @@ torchvision
 tqdm
 wandb
 x-transformers
+pandas
+ema-pytorch
