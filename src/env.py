@@ -65,6 +65,9 @@ class Environment():
         self.log_prob_reward_noise_by_index = bool(
             config["reward"].get("log_prob_reward_noise_by_index", False)
         )
+        self.log_prob_reward_compile = bool(
+            config["reward"].get("log_prob_reward_compile", False)
+        )
         self.log_prob_reward_target = str(
             config["reward"].get("log_prob_reward_target", "sample")
         ).lower()
@@ -419,6 +422,21 @@ class Environment():
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
 
+        # reward-mode flags (computed early to decide if we need a sampled patch)
+        accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
+        positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
+        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
+        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        solution_set_mode = bool(self.solution_set_enabled and solution_set is not None)
+        digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
+        solvable_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
+        needs_digit_check = digit_mode or solution_set_mode
+        needs_solvability_check = (not digit_mode) and (not solution_set_mode) and (
+            self.terminate_on_invalid
+            or solvable_reward_mode
+        )
+        need_sampled_patch = (not self.config.teacher_forcing) or needs_digit_check or needs_solvability_check
+
         # predict the next patch conditioning
         log_prob = None
         log_prob_target = None
@@ -452,11 +470,12 @@ class Environment():
                     raise ValueError("log_prob_target has an unexpected patch dimension.")
                 if target_flat.shape[0] != decoder_out_flat.shape[0]:
                     raise ValueError("log_prob_target batch size does not match decoder output.")
-                sampled_flat = self.generator.flow_head.sample(
-                    z=decoder_out_flat,
-                    cfg=1.0,
+                log_prob_fn = (
+                    self.generator.flow_head.log_prob_compiled
+                    if self.log_prob_reward_compile
+                    else self.generator.flow_head.log_prob
                 )
-                log_prob_flat = self.generator.flow_head.log_prob(
+                log_prob_flat = log_prob_fn(
                     x=target_flat,
                     z=decoder_out_flat,
                     use_jacfwd=self.log_prob_reward_jacfwd,
@@ -464,10 +483,18 @@ class Environment():
                     hutchinson_noise_type=self.hutchinson_noise_type,
                     hutchinson_samples=self.hutchinson_samples,
                 )
-                sampled_patch = sampled_flat.view(
-                    batch_size, query_len, self.generator.dim_patch
-                )
-                sampled_patch_latent = self.generator.to_latent(sampled_patch)
+                if need_sampled_patch:
+                    sampled_flat = self.generator.flow_head.sample(
+                        z=decoder_out_flat,
+                        cfg=1.0,
+                    )
+                    sampled_patch = sampled_flat.view(
+                        batch_size, query_len, self.generator.dim_patch
+                    )
+                    sampled_patch_latent = self.generator.to_latent(sampled_patch)
+                else:
+                    sampled_patch = log_prob_target
+                    sampled_patch_latent = None
                 log_prob = log_prob_flat.view(batch_size, query_len)
             else:
                 # estimates E_x[log p(x|z)] by resampling x at the same location.
@@ -498,7 +525,12 @@ class Environment():
                 # start_event = torch.cuda.Event(enable_timing=True)
                 # end_event = torch.cuda.Event(enable_timing=True)
                 # start_event.record()
-                sampled_flat, log_prob_flat = self.generator.flow_head.sample_with_log_prob(
+                sample_fn = (
+                    self.generator.flow_head.sample_with_log_prob_compiled
+                    if self.log_prob_reward_compile
+                    else self.generator.flow_head.sample_with_log_prob
+                )
+                sampled_flat, log_prob_flat = sample_fn(
                     z=decoder_out_rep,
                     cfg=1.0,
                     use_jacfwd=self.log_prob_reward_jacfwd,
@@ -528,9 +560,15 @@ class Environment():
                 cache=kv_cache,
             )
         # update mask: set the generated patch to 0 (only for active samples)
-        active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
-        if active_indices.numel() > 0:
-            mask[active_indices, flat_query_idx[active_indices]] = 0
+        flat_query_idx = flat_query_idx.to(device=mask.device)
+        update_idx = flat_query_idx.unsqueeze(1)
+        current_vals = mask.gather(1, update_idx)
+        updated_vals = torch.where(
+            active_mask.unsqueeze(1),
+            torch.zeros_like(current_vals),
+            current_vals,
+        )
+        mask.scatter_(1, update_idx, updated_vals)
 
         # per-step reward kept per sample (B,)
         predicted_patch = sampled_patch.squeeze(1)
@@ -538,10 +576,7 @@ class Environment():
         diffusion_loss = None
 
 
-        if (
-            (self.diffusion_reward or self.generator_trainable)
-            and self.diffusion_reward_mode == "per_step"
-        ):
+        if self.diffusion_reward and self.diffusion_reward_mode == "per_step":
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
                 history_latent,
@@ -553,8 +588,7 @@ class Environment():
                 deterministic_loss=True,
                 return_per_sample=True,
             )
-            if self.diffusion_reward:
-                reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
         if self.log_prob_reward and log_prob is not None:
             log_prob_per_sample = log_prob.sum(dim=1)
             reward = reward + log_prob_per_sample * self.log_prob_reward_scale
@@ -565,17 +599,6 @@ class Environment():
 
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
         # match the ground truth". In "solvable" mode, validity means "the partial Sudoku is solvable".
-        accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
-        positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
-        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
-        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
-
-        solution_set_mode = bool(self.solution_set_enabled and solution_set is not None and sudoku_mode)
-        digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
-        solvable_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
-        if not sudoku_mode:
-            digit_mode = False
-            solvable_reward_mode = False
         if solution_set_mode and digit_mode:
             raise ValueError(
                 "Solution-set validation cannot be combined with digit-accuracy rewards."
@@ -587,13 +610,6 @@ class Environment():
 
         valid_bool = prev_valid
         valid_per_sample = valid_bool.float()
-
-        # Lazy init evaluator when any digit classification is needed.
-        needs_digit_check = sudoku_mode and (digit_mode or solution_set_mode)
-        needs_solvability_check = sudoku_mode and (not digit_mode) and (not solution_set_mode) and (
-            self.terminate_on_invalid
-            or solvable_reward_mode
-        )
 
         if needs_digit_check:
             if gt_digits is None:

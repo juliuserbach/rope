@@ -11,6 +11,7 @@ import time
 import os
 import math
 import random
+import inspect
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 
@@ -1228,9 +1229,7 @@ def collect_episode(
         trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
     trajectory["start_t"] = start_t
     diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
-    if diffusion_reward_mode == "post_episode" and (
-        env.diffusion_reward or env.generator_trainable
-    ):
+    if diffusion_reward_mode == "post_episode" and env.diffusion_reward:
         history_full = trajectory.get("history_full")
         history_idx_full = trajectory.get("history_idx_full")
         if history_full is not None and history_idx_full is not None:
@@ -1317,14 +1316,10 @@ def collect_episode(
                 diffusion_losses = diffusion_losses * active_mask.to(
                     device=diffusion_losses.device, dtype=diffusion_losses.dtype
                 )
-            if env.diffusion_reward:
-                trajectory["rewards"] = (
-                    trajectory["rewards"]
-                    - diffusion_losses * env.diffusion_reward_scale
-                )
-            trajectory["diffusion_losses"] = [
-                diffusion_losses[t] for t in range(diffusion_losses.shape[0])
-            ]
+            trajectory["rewards"] = (
+                trajectory["rewards"]
+                - diffusion_losses * env.diffusion_reward_scale
+            )
     return trajectory
 
 
@@ -1687,14 +1682,22 @@ def grpo_update(
             )
         logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
         entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
+        entropy_all = entropy_all.view(logits.shape[0], logits.shape[1])
+        n_valid = candidate_masks.sum(dim=-1).to(dtype=entropy_all.dtype)
+        norm = n_valid.log().clamp_min(1e-8)
+        entropy_norm = entropy_all / norm
+        entropy_mask = active_mask & (n_valid > 1)
 
         logprob = logprob_all[active_mask_flat]
-        entropy_flat = entropy_all[active_mask_flat]
 
         ratio = torch.exp(logprob - old_log)
         clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
         policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
-        entropy = entropy_flat.mean()
+        if entropy_mask.any():
+            per_seq = (entropy_norm * entropy_mask).sum(dim=0) / entropy_mask.sum(dim=0).clamp_min(1)
+            entropy = per_seq.mean()
+        else:
+            entropy = torch.zeros((), device=entropy_all.device, dtype=entropy_all.dtype)
 
         loss = policy_loss - ent_coef * entropy
 
@@ -1721,6 +1724,85 @@ def grpo_update(
         stats["clipfrac"] = clipfrac_last
         stats["grad_norm"] = grad_norm_sum / updates_done
         stats["updates"] = updates_done
+    return stats
+
+
+def _supports_deterministic_loss(generator: nn.Module) -> bool:
+    try:
+        signature = inspect.signature(generator.train_step)
+    except (TypeError, ValueError):
+        return False
+    return "deterministic_loss" in signature.parameters
+
+
+def generator_update(
+    generator: nn.Module,
+    optimiser: torch.optim.Optimizer,
+    trajectory: Dict[str, Any],
+) -> Dict[str, float]:
+    stats = {"generator_loss": 0.0, "updates": 0}
+    if optimiser is None:
+        return stats
+
+    history_full = trajectory.get("history_full")
+    history_idx_full = trajectory.get("history_idx_full")
+    if history_full is None or history_idx_full is None:
+        return stats
+
+    history_mask_full = trajectory.get("history_mask_full")
+    condition_full = trajectory.get("condition")
+    init_state = trajectory.get("init_state", {})
+    gt_patches = init_state.get("gt_patches")
+    if gt_patches is None:
+        return stats
+
+    device = history_full.device
+    gt_patches = gt_patches.to(device=device)
+    history_idx_full = history_idx_full.to(device=device)
+    safe_query_idx = history_idx_full.clamp(min=0)
+    dim_patch = gt_patches.shape[-1]
+    target = torch.gather(
+        gt_patches,
+        dim=1,
+        index=safe_query_idx.unsqueeze(-1).expand(-1, -1, dim_patch),
+    )
+
+    if history_mask_full is None:
+        loss_mask = torch.ones_like(history_idx_full, dtype=torch.bool, device=device)
+    else:
+        loss_mask = history_mask_full.to(device=device, dtype=torch.bool)
+    start_t = int(trajectory.get("start_t", 0))
+    if start_t > 0:
+        given_mask = (
+            torch.arange(loss_mask.shape[1], device=device)
+            .unsqueeze(0)
+            .lt(start_t)
+        )
+        loss_mask = loss_mask & ~given_mask
+
+    train_step_kwargs = dict(
+        history=history_full,
+        history_idx=history_idx_full,
+        query_idx=safe_query_idx,
+        condition=condition_full,
+        target=target,
+        history_mask=history_mask_full,
+        return_per_step=True,
+        loss_mask=loss_mask,
+    )
+
+    base_generator = generator.module if hasattr(generator, "module") else generator
+    if _supports_deterministic_loss(base_generator):
+        train_step_kwargs["deterministic_loss"] = True
+    loss_seq = generator.train_step(**train_step_kwargs)
+    denom = loss_mask.to(dtype=loss_seq.dtype).sum().clamp_min(1.0)
+    generator_loss = loss_seq.sum() / denom
+
+    optimiser.zero_grad()
+    generator_loss.backward()
+    optimiser.step()
+    stats["generator_loss"] = float(generator_loss.detach().item())
+    stats["updates"] = 1
     return stats
 
 
@@ -1759,6 +1841,16 @@ def main(cfg: DictConfig) -> None:
     generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
     if not cfg.freeze_generator:
         generator.train()
+    if bool(cfg.trainer.get("compile_generator", False)):
+        if hasattr(torch, "compile"):
+            try:
+                generator = torch.compile(generator, dynamic=True)
+            except TypeError:
+                generator = torch.compile(generator)
+        else:
+            print(
+                "[Warning] torch.compile is unavailable; skipping generator compilation."
+            )
 
     image_size = int(generator_cfg["img_size"])
     patch_size = int(generator_cfg["patch_size"])
@@ -1873,17 +1965,37 @@ def main(cfg: DictConfig) -> None:
     if given_ratio_cfg is not None:
         given_ratio_cfg = float(given_ratio_cfg)
 
-    policy = instantiate(
-        cfg.policy,
-        N_patches=num_patches,
-        dim_patch=dim_patch,
-        n_classes=n_classes,
-        use_class_conditioning=use_class_conditioning,
-    ).to(device)
+    policy_target = str(getattr(cfg.policy, "_target_", ""))
+    if policy_target.endswith("GreedySudokuPlanner"):
+        from src.greedy_sudoku_policy import GreedySudokuPlanner
+
+        needs_vae = bool(getattr(cfg.env, "latent", False))
+        if needs_vae and vae is None:
+            raise ValueError(
+                "GreedySudokuPlanner requires a VAE when running in latent mode."
+            )
+        policy = GreedySudokuPlanner(
+            classifier_path=str(cfg.env.classifier_path),
+            device=device,
+            patch_size=patch_size,
+            grid_size=int(round(math.sqrt(num_patches))),
+            vae=vae if needs_vae else None,
+        ).to(device)
+    else:
+        policy = instantiate(
+            cfg.policy,
+            N_patches=num_patches,
+            dim_patch=dim_patch,
+            n_classes=n_classes,
+            use_class_conditioning=use_class_conditioning,
+        ).to(device)
 
     if bool(cfg.trainer.compile_policy):
         if hasattr(torch, "compile"):
-            policy = torch.compile(policy)
+            try:
+                policy = torch.compile(policy, dynamic=True)
+            except TypeError:
+                policy = torch.compile(policy)
         else:
             print(
                 "[Warning] torch.compile is unavailable; skipping policy compilation."
@@ -1986,7 +2098,8 @@ def main(cfg: DictConfig) -> None:
 
     total_updates = int(cfg.grpo.total_updates)
     start_update = resume_step + 1
-    if start_update > total_updates:
+    eval_only = bool(getattr(cfg.trainer, "eval_only", False))
+    if start_update > total_updates and not eval_only:
         print(
             f"[Checkpoint] Resume step {resume_step} exceeds total_updates {total_updates}; nothing to do."
         )
@@ -2003,6 +2116,40 @@ def main(cfg: DictConfig) -> None:
     )
     eval_num_images = int(cfg.trainer.num_fid_eval_images)
     real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
+
+    if eval_only:
+        eval_results: Dict[str, float] = {}
+        if eval_metrics:
+            eval_results = evaluate_policy_metrics(
+                policy.module if hasattr(policy, "module") else policy,
+                generator.module if hasattr(generator, "module") else generator,
+                eval_loader=eval_loader,
+                metrics_cfg=eval_metrics,
+                device=device,
+                num_eval_images=eval_num_images,
+                sample_batch_size=eval_batch_size,
+                vae=vae,
+                vae_scale_factor=vae_scale_factor,
+                sample_mode=eval_sample_mode,
+                real_dataset_path=real_dataset_path,
+                given_sudoku_numbers=given_sudoku_numbers,
+                online_encoding=online_encoding,
+                latent_mode=latent_mode,
+                num_classes=n_classes,
+                accuracy_classifier_path=str(cfg.env.classifier_path),
+            )
+            if is_rank0(rank):
+                print(f"[Eval] Results: {eval_results}")
+                if wandb_run is not None:
+                    wandb_run.log(
+                        {f"eval/{key}": value for key, value in eval_results.items()},
+                        step=resume_step,
+                    )
+        else:
+            print("[Eval] eval_only requested but no eval_metrics configured; exiting.")
+        if wandb_run is not None:
+            wandb_run.finish()
+        return
 
     qual_cfg = cfg.qualitative
     qual_enabled = bool(qual_cfg and qual_cfg.get("enabled", True))
@@ -2308,13 +2455,9 @@ def main(cfg: DictConfig) -> None:
 
         generator_loss_value: Optional[float] = None
         if optimiser_generator is not None:
-            diffusion_losses = trajectory.get("diffusion_losses")
-            if diffusion_losses:
-                generator_loss = torch.stack(diffusion_losses).mean()
-                optimiser_generator.zero_grad()
-                generator_loss.backward()
-                optimiser_generator.step()
-                generator_loss_value = generator_loss.detach().item()
+            gen_stats = generator_update(generator, optimiser_generator, trajectory)
+            if gen_stats.get("updates", 0) > 0:
+                generator_loss_value = float(gen_stats["generator_loss"])
 
         if log_gradients_enabled and (update_idx % grad_log_interval == 0):
             log_gradients_to_wandb(
@@ -2373,7 +2516,9 @@ def main(cfg: DictConfig) -> None:
         if generator_loss_value is not None:
             metrics["generator_loss"] = generator_loss_value
         eval_results: Dict[str, float] = {}
-        if eval_interval > 0 and (update_idx % eval_interval == 0) and is_rank0(rank):
+        if eval_interval > 0 and (
+            update_idx % eval_interval == 0 or update_idx == start_update
+        ) and is_rank0(rank):
             min_eval_givens = given_ratio * env.seq_len
             eval_givens = [
                 n

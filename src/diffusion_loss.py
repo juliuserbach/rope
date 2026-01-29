@@ -1,7 +1,7 @@
 import math
 import torch
 import torch.nn as nn
-from torch.func import jacfwd, jacrev, vmap
+from torch.func import functional_call, grad as func_grad, jacfwd, jacrev, vmap
 from torch.utils.checkpoint import checkpoint
 
 
@@ -25,6 +25,8 @@ class FlowMatchLoss(nn.Module):
             grad_checkpointing=grad_checkpointing
         )
         self.num_sampling_steps = num_sampling_steps
+        self._compiled_sample_with_log_prob = {}
+        self._compiled_log_prob = {}
     
     def flow_step(self, x, t, z):
         # noise the input x
@@ -123,41 +125,35 @@ class FlowMatchLoss(nn.Module):
         Returns:
             divergence: Approximated divergence [batch_size]
         """
-        batch_size = x.shape[0]
-        divergences = []
+        if noise_type == "rademacher":
+            # Rademacher: uniform {-1, +1}
+            v = torch.randint(
+                0, 2, (num_samples, *x.shape), device=x.device, dtype=x.dtype
+            ) * 2 - 1
+        elif noise_type == "gaussian":
+            # Gaussian: N(0, I)
+            v = torch.randn((num_samples, *x.shape), device=x.device, dtype=x.dtype)
+        else:
+            raise ValueError(f"Unknown noise_type: {noise_type}. Use 'gaussian' or 'rademacher'.")
 
-        for _ in range(num_samples):
-            # Sample random vector v
-            if noise_type == "rademacher":
-                # Rademacher: uniform {-1, +1}
-                v = torch.randint_like(x, low=0, high=2).float() * 2 - 1
-            elif noise_type == "gaussian":
-                # Gaussian: N(0, I)
-                v = torch.randn_like(x)
-            else:
-                raise ValueError(f"Unknown noise_type: {noise_type}. Use 'gaussian' or 'rademacher'.")
+        x = x.detach()
+        t = t.detach()
+        z = z.detach()
 
-            # Enable gradient computation for x
-            x_copy = x.detach().requires_grad_(True)
+        params = dict(self.net.named_parameters())
+        buffers = dict(self.net.named_buffers())
+        params_and_buffers = {**params, **buffers}
 
-            # Compute velocity field v(x, t, z)
-            velocity = self.net(x_copy, t, z)
+        def net_fn(x_in, t_in, z_in):
+            return functional_call(self.net, params_and_buffers, (x_in, t_in, z_in))
 
-            # Compute v^T * velocity (element-wise multiply and sum)
-            v_dot_velocity = (v * velocity).sum()
+        def v_dot_velocity(x_in, t_in, z_in, v_in):
+            return (v_in * net_fn(x_in, t_in, z_in)).sum()
 
-            # Compute gradient of v^T * velocity w.r.t. x
-            # This gives us v^T * (dv/dx), which is the trace estimator
-            grad_outputs = torch.ones_like(v_dot_velocity)
-            vjp = torch.autograd.grad(v_dot_velocity, x_copy, grad_outputs=grad_outputs, create_graph=True)[0]
-
-            # Compute v^T * vjp to get the divergence estimate
-            div_estimate = (v * vjp).sum(dim=-1)
-            divergences.append(div_estimate)
-
-        # Average over samples
-        divergence = torch.stack(divergences).mean(dim=0)
-        return divergence
+        vjp_fn = func_grad(v_dot_velocity, argnums=0)
+        vjp = vmap(vjp_fn, in_dims=(None, None, None, 0))(x, t, z, v)
+        div_estimate = (v * vjp).sum(dim=-1)
+        return div_estimate.mean(dim=0)
 
     def sample_with_log_prob(self, z, cfg: float = 1.0, use_jacfwd: bool = True,
                             divergence_method: str = "exact", hutchinson_noise_type: str = "rademacher",
@@ -205,6 +201,81 @@ class FlowMatchLoss(nn.Module):
             x = x + dt * model_out
         return x, logp
 
+    def sample_with_log_prob_compiled(
+        self,
+        z,
+        cfg: float = 1.0,
+        use_jacfwd: bool = True,
+        divergence_method: str = "exact",
+        hutchinson_noise_type: str = "rademacher",
+        hutchinson_samples: int = 1,
+        noise: torch.Tensor | None = None,
+        *,
+        compile_mode: str = "reduce-overhead",
+        fullgraph: bool = False,
+    ):
+        """
+        Compile a specialization of sample_with_log_prob for fixed divergence settings.
+        Caches compiled variants keyed by (settings, noise_is_none, compile options).
+        """
+        noise_is_none = noise is None
+        key = (
+            cfg,
+            use_jacfwd,
+            divergence_method,
+            hutchinson_noise_type,
+            int(hutchinson_samples),
+            noise_is_none,
+            compile_mode,
+            bool(fullgraph),
+        )
+        compiled = self._compiled_sample_with_log_prob.get(key)
+        if compiled is None:
+            if not hasattr(torch, "compile"):
+                compiled = None
+            else:
+                if noise_is_none:
+                    def compiled(z_in):
+                        return self.sample_with_log_prob(
+                            z=z_in,
+                            cfg=cfg,
+                            use_jacfwd=use_jacfwd,
+                            divergence_method=divergence_method,
+                            hutchinson_noise_type=hutchinson_noise_type,
+                            hutchinson_samples=hutchinson_samples,
+                            noise=None,
+                        )
+                else:
+                    def compiled(z_in, noise_in):
+                        return self.sample_with_log_prob(
+                            z=z_in,
+                            cfg=cfg,
+                            use_jacfwd=use_jacfwd,
+                            divergence_method=divergence_method,
+                            hutchinson_noise_type=hutchinson_noise_type,
+                            hutchinson_samples=hutchinson_samples,
+                            noise=noise_in,
+                        )
+                try:
+                    compiled = torch.compile(compiled, mode=compile_mode, fullgraph=fullgraph)
+                except Exception:
+                    # Fallback to eager if compilation fails.
+                    pass
+            self._compiled_sample_with_log_prob[key] = compiled
+        if compiled is None:
+            return self.sample_with_log_prob(
+                z=z,
+                cfg=cfg,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+                noise=noise,
+            )
+        if noise_is_none:
+            return compiled(z)
+        return compiled(z, noise)
+
     def log_prob(self, x, z, use_jacfwd: bool = True,
                  divergence_method: str = "exact", hutchinson_noise_type: str = "rademacher",
                  hutchinson_samples: int = 1):
@@ -235,6 +306,61 @@ class FlowMatchLoss(nn.Module):
         log2pi = math.log(2.0 * math.pi)
         logp_noise = -0.5 * (x.pow(2).sum(dim=-1) + self.in_channels * log2pi)
         return logp_noise + logp_correction
+
+    def log_prob_compiled(
+        self,
+        x,
+        z,
+        use_jacfwd: bool = True,
+        divergence_method: str = "exact",
+        hutchinson_noise_type: str = "rademacher",
+        hutchinson_samples: int = 1,
+        *,
+        compile_mode: str = "reduce-overhead",
+        fullgraph: bool = False,
+    ):
+        """
+        Compile a specialization of log_prob for fixed divergence settings.
+        Caches compiled variants keyed by (settings, compile options).
+        """
+        key = (
+            use_jacfwd,
+            divergence_method,
+            hutchinson_noise_type,
+            int(hutchinson_samples),
+            compile_mode,
+            bool(fullgraph),
+        )
+        compiled = self._compiled_log_prob.get(key)
+        if compiled is None:
+            if not hasattr(torch, "compile"):
+                compiled = None
+            else:
+                def compiled(x_in, z_in):
+                    return self.log_prob(
+                        x=x_in,
+                        z=z_in,
+                        use_jacfwd=use_jacfwd,
+                        divergence_method=divergence_method,
+                        hutchinson_noise_type=hutchinson_noise_type,
+                        hutchinson_samples=hutchinson_samples,
+                    )
+                try:
+                    compiled = torch.compile(compiled, mode=compile_mode, fullgraph=fullgraph)
+                except Exception:
+                    # Fallback to eager if compilation fails.
+                    pass
+            self._compiled_log_prob[key] = compiled
+        if compiled is None:
+            return self.log_prob(
+                x=x,
+                z=z,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+            )
+        return compiled(x, z)
     
 def modulate(x, shift, scale):
     return x * (1 + scale) + shift

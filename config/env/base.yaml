@@ -30,12 +30,14 @@ reward:
   log_prob_reward_target: sample
   # Reuse fixed noise per patch index for sample_with_log_prob (shared across GRPO group members).
   log_prob_reward_noise_by_index: true
+  # Use torch.compile for sample_with_log_prob in log-prob reward path.
+  log_prob_reward_compile: true
   # Divergence approximation method: "exact" (jacfwd/jacrev) or "hutchinson" (stochastic trace estimator)
   divergence_method: hutchinson
   # Noise type for Hutchinson estimator: "rademacher" or "gaussian"
   hutchinson_noise_type: rademacher
   # Number of samples for Hutchinson estimator (higher = lower variance, higher cost)
-  hutchinson_samples: 1
+  hutchinson_samples: 8
   accuracy: 0
   digit_accuracy: 0
   positive_accuracy_reward: 0.

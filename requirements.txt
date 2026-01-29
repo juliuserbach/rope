@@ -14,3 +14,5 @@ wandb
 x-transformers
 pandas
 ema-pytorch
+rotary-embedding-torch
+jaxtyping
