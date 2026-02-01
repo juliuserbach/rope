@@ -5,7 +5,7 @@ latent: true
 given_numbers: 
   - [0, 26]
   - [27, 53]
-  - [49, 49]
+  - [54, 80]
 
 train:
   dataset:
@@ -32,7 +32,7 @@ val:
     mnist_resize: 28
     deterministic_eval: true
   loader:
-    batch_size: 512
+    batch_size: 64
     shuffle: false
     drop_last: false
     num_workers: ${trainer.num_workers}

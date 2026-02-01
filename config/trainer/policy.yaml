@@ -2,10 +2,12 @@ defaults:
   - base
 
 batch_size: 256
+generator_batch_size: 256
 max_steps: 0
 log_interval: 10
 compile_policy: false
 compile_generator: false
+generator_teacher_forcing: true
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -26,7 +28,10 @@ greedy_success_rate:
   interval: ${grpo.log_interval}
 
 log_policy_heatmaps: true
+log_generator_logprob_heatmaps: false
 policy_viz_interval: 500
+log_logprob_by_step: false
+log_logprob_by_step_interval: ${grpo.log_interval}
 
 signal_noise:
   enabled: false

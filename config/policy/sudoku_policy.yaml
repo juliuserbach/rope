@@ -1,4 +1,4 @@
-_target_: src.policy.LegacyPointerPlanner
+_target_: src.policy.CausalOrderPlanner
 pointer_d: 768
 pointer_depth: 12
 pointer_n_heads: 12
@@ -8,4 +8,4 @@ pointer_flash: true
 positional_embedding: sinusoidal
 output_head: linear
 n_classes: ${model.n_classes}
-use_class_conditioning: ${model.use_class_conditioning}
+use_class_conditioning: true

@@ -12,6 +12,103 @@ from typing import Optional, Tuple
 from pathlib import Path
 
 
+def _visualize_sudoku_heatmap(
+    values: Tensor,
+    given_mask: Tensor,
+    gt_digits: Optional[Tensor],
+    save_path: Optional[str],
+    title: str,
+    batch_idx: int,
+    grid_size: int,
+    figsize: Tuple[int, int],
+    cmap: str,
+    show_colorbar: bool,
+    colorbar_label: str,
+    legend_label: str,
+    vmin: Optional[float],
+    vmax: Optional[float],
+    annotate_threshold: Optional[float],
+    value_format: str,
+) -> plt.Figure:
+    values_sample = values[batch_idx].detach().cpu()  # (N_patches,)
+    given = given_mask[batch_idx].detach().cpu()  # (N_patches,)
+
+    values_grid = values_sample.view(grid_size, grid_size).numpy()
+    given_grid = given.view(grid_size, grid_size).numpy()
+
+    digits_grid = None
+    if gt_digits is not None:
+        digits = gt_digits[batch_idx].detach().cpu()
+        if digits.dim() == 1:
+            digits = digits.view(grid_size, grid_size)
+        digits_grid = digits.numpy()
+
+    fig, ax = plt.subplots(figsize=figsize)
+
+    masked_values = np.ma.masked_where(given_grid, values_grid)
+    if vmin is None:
+        vmin = float(masked_values.min()) if masked_values.count() else float(values_grid.min())
+    if vmax is None:
+        vmax = float(masked_values.max()) if masked_values.count() else float(values_grid.max())
+    if vmin == vmax:
+        vmin -= 1.0
+        vmax += 1.0
+
+    im = ax.imshow(masked_values, cmap=cmap, interpolation='nearest',
+                   norm=Normalize(vmin=vmin, vmax=vmax))
+
+    if show_colorbar:
+        cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.set_label(colorbar_label, rotation=270, labelpad=20, fontsize=12)
+
+    ax.set_xticks(np.arange(-0.5, grid_size, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, grid_size, 1), minor=True)
+    ax.grid(which='minor', color='black', linestyle='-', linewidth=1.5)
+
+    if grid_size == 9:
+        ax.set_xticks(np.arange(-0.5, grid_size, 3), minor=False)
+        ax.set_yticks(np.arange(-0.5, grid_size, 3), minor=False)
+        ax.grid(which='major', color='black', linestyle='-', linewidth=3)
+
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    for i in range(grid_size):
+        for j in range(grid_size):
+            if given_grid[i, j]:
+                digit_value = ""
+                if digits_grid is not None and digits_grid[i, j] > 0:
+                    digit_value = str(int(digits_grid[i, j]))
+                bbox_props = dict(boxstyle='round,pad=0.3', facecolor='white',
+                                 edgecolor='black', linewidth=2, alpha=0.9)
+                ax.text(j, i, digit_value, ha='center', va='center',
+                       fontsize=16, fontweight='bold', color='black',
+                       bbox=bbox_props)
+            elif annotate_threshold is not None:
+                value = values_grid[i, j]
+                if abs(value) > annotate_threshold:
+                    ax.text(j, i, value_format.format(value), ha='center', va='center',
+                           fontsize=8, color='black', alpha=0.7)
+
+    ax.set_title(title, fontsize=14, fontweight='bold', pad=20)
+
+    given_patch = mpatches.Patch(facecolor='white', edgecolor='black',
+                                  linewidth=2, label='Given cells')
+    value_patch = mpatches.Patch(facecolor=plt.cm.get_cmap(cmap)(0.7),
+                                 label=legend_label)
+    ax.legend(handles=[given_patch, value_patch], loc='upper left',
+             bbox_to_anchor=(0, -0.05), ncol=2, fontsize=10)
+
+    plt.tight_layout()
+
+    if save_path is not None:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
+        print(f"Saved heatmap to {save_path}")
+
+    return fig
+
+
 def visualize_sudoku_policy_heatmap(
     policy_probs: Tensor,
     given_mask: Tensor,
@@ -43,94 +140,65 @@ def visualize_sudoku_policy_heatmap(
     Returns:
         matplotlib Figure object
     """
-    # Extract data for the selected batch index
-    probs = policy_probs[batch_idx].detach().cpu()  # (N_patches,)
-    given = given_mask[batch_idx].detach().cpu()  # (N_patches,)
+    return _visualize_sudoku_heatmap(
+        values=policy_probs,
+        given_mask=given_mask,
+        gt_digits=gt_digits,
+        save_path=save_path,
+        title=title,
+        batch_idx=batch_idx,
+        grid_size=grid_size,
+        figsize=figsize,
+        cmap=cmap,
+        show_colorbar=show_colorbar,
+        colorbar_label="Policy Probability",
+        legend_label="Policy probabilities",
+        vmin=0.0,
+        vmax=float(policy_probs[batch_idx].detach().max().cpu()),
+        annotate_threshold=0.01,
+        value_format="{:.3f}",
+    )
 
-    # Reshape to grid
-    probs_grid = probs.view(grid_size, grid_size).numpy()
-    given_grid = given.view(grid_size, grid_size).numpy()
 
-    # Get ground truth digits if available
-    digits_grid = None
-    if gt_digits is not None:
-        digits = gt_digits[batch_idx].detach().cpu()
-        if digits.dim() == 1:  # If flat
-            digits = digits.view(grid_size, grid_size)
-        digits_grid = digits.numpy()
-
-    # Create figure
-    fig, ax = plt.subplots(figsize=figsize)
-
-    # Create masked array: mask given cells so they don't show in heatmap
-    masked_probs = np.ma.masked_where(given_grid, probs_grid)
-
-    # Plot heatmap (only for non-given cells)
-    im = ax.imshow(masked_probs, cmap=cmap, interpolation='nearest',
-                   norm=Normalize(vmin=0, vmax=probs_grid.max()))
-
-    # Add colorbar
-    if show_colorbar:
-        cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        cbar.set_label('Policy Probability', rotation=270, labelpad=20, fontsize=12)
-
-    # Draw grid lines
-    ax.set_xticks(np.arange(-0.5, grid_size, 1), minor=True)
-    ax.set_yticks(np.arange(-0.5, grid_size, 1), minor=True)
-    ax.grid(which='minor', color='black', linestyle='-', linewidth=1.5)
-
-    # Draw thicker lines for 3x3 boxes (for standard 9x9 Sudoku)
-    if grid_size == 9:
-        ax.set_xticks(np.arange(-0.5, grid_size, 3), minor=False)
-        ax.set_yticks(np.arange(-0.5, grid_size, 3), minor=False)
-        ax.grid(which='major', color='black', linestyle='-', linewidth=3)
-
-    # Remove tick labels
-    ax.set_xticks([])
-    ax.set_yticks([])
-
-    # Add digit values for given cells
-    for i in range(grid_size):
-        for j in range(grid_size):
-            if given_grid[i, j]:
-                # This is a given cell - show the digit
-                digit_value = ""
-                if digits_grid is not None and digits_grid[i, j] > 0:
-                    digit_value = str(int(digits_grid[i, j]))
-
-                # Add white background for better visibility
-                bbox_props = dict(boxstyle='round,pad=0.3', facecolor='white',
-                                 edgecolor='black', linewidth=2, alpha=0.9)
-                ax.text(j, i, digit_value, ha='center', va='center',
-                       fontsize=16, fontweight='bold', color='black',
-                       bbox=bbox_props)
-            else:
-                # Non-given cell - optionally show probability value
-                prob_val = probs_grid[i, j]
-                if prob_val > 0.01:  # Only show if probability is significant
-                    ax.text(j, i, f'{prob_val:.3f}', ha='center', va='center',
-                           fontsize=8, color='black', alpha=0.7)
-
-    # Add title
-    ax.set_title(title, fontsize=14, fontweight='bold', pad=20)
-
-    # Add legend
-    given_patch = mpatches.Patch(facecolor='white', edgecolor='black',
-                                  linewidth=2, label='Given cells')
-    prob_patch = mpatches.Patch(facecolor=plt.cm.get_cmap(cmap)(0.7),
-                                 label='Policy probabilities')
-    ax.legend(handles=[given_patch, prob_patch], loc='upper left',
-             bbox_to_anchor=(0, -0.05), ncol=2, fontsize=10)
-
-    plt.tight_layout()
-
-    # Save if path provided
-    if save_path is not None:
-        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"Saved policy heatmap to {save_path}")
-
-    return fig
+def visualize_sudoku_value_heatmap(
+    values: Tensor,
+    given_mask: Tensor,
+    gt_digits: Optional[Tensor] = None,
+    save_path: Optional[str] = None,
+    title: str = "Heatmap",
+    batch_idx: int = 0,
+    grid_size: int = 9,
+    figsize: Tuple[int, int] = (10, 10),
+    cmap: str = "YlOrRd",
+    show_colorbar: bool = True,
+    colorbar_label: str = "Value",
+    legend_label: str = "Values",
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    annotate_threshold: Optional[float] = None,
+    value_format: str = "{:.3f}",
+) -> plt.Figure:
+    """
+    Visualize a generic value heatmap on a Sudoku grid.
+    """
+    return _visualize_sudoku_heatmap(
+        values=values,
+        given_mask=given_mask,
+        gt_digits=gt_digits,
+        save_path=save_path,
+        title=title,
+        batch_idx=batch_idx,
+        grid_size=grid_size,
+        figsize=figsize,
+        cmap=cmap,
+        show_colorbar=show_colorbar,
+        colorbar_label=colorbar_label,
+        legend_label=legend_label,
+        vmin=vmin,
+        vmax=vmax,
+        annotate_threshold=annotate_threshold,
+        value_format=value_format,
+    )
 
 
 def visualize_policy_evolution(
