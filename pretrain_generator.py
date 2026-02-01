@@ -6,7 +6,7 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from contextlib import nullcontext
 import hydra
@@ -24,7 +24,7 @@ from hydra.utils import instantiate, to_absolute_path
 from x_transformers.attend import Intermediates
 from ema_pytorch import EMA
 
-from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
 from src.vae import AutoencoderKL
 from src.utils import decode, fill_sudoku_patches
 from src import fid_eval
@@ -245,8 +245,8 @@ def load_ema_state(ema_wrapper: EMA | None, state: Any) -> None:
 
 @torch.no_grad()
 def evaluate(
-    model: ArbitraryOrderGenerator,
-    loader: DataLoader,
+    model: torch.nn.Module,
+    loader: DataLoader | None,
     device: torch.device,
     *,
     num_images: int = 50000,
@@ -257,18 +257,19 @@ def evaluate(
     img_width: int = 256,
     batch_size: int = 64,
     online_encoding: bool = False,
-    given_sudoku_numbers: Optional[int] = None,
+    given_sudoku_numbers: Optional[Iterable[int | Sequence[int]]] = None,
 ) -> dict[str, float]:
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        # Skip evaluation on non-main ranks to avoid duplicated work.
+        return {}
+    metrics = metrics or {}
     model.eval()
+    model = unwrap_model(model)
     # combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
     combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
-    # print time needed for evaluation on rank 0
     metrics_dict = {}
-    if torch.distributed.is_initialized():
-        if dist.get_rank() == 0:
-            tic = torch.cuda.Event(enable_timing=True)
     if "fid" in metrics or "inception_score" in metrics:
         if metrics["fid"] or metrics["inception_score"]:
             _metrics = fid_eval.evaluate_fid_combined(
@@ -286,13 +287,26 @@ def evaluate(
             metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
             metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
     if "accuracy" in metrics:
+        if loader is None:
+            raise ValueError(
+                "Sudoku accuracy evaluation requires a validation loader. "
+                "Set cfg.data.val.loader or remove 'accuracy' from eval_metrics."
+            )
+        if given_sudoku_numbers is None:
+            raise ValueError(
+                "Sudoku accuracy evaluation requires cfg.data.given_numbers to be set."
+            )
+        if isinstance(given_sudoku_numbers, int):
+            given_numbers_list: Iterable[int | Sequence[int]] = [given_sudoku_numbers]
+        else:
+            given_numbers_list = given_sudoku_numbers
         # evaluate accuracy over different number of given sudoku numbers
         # n_given = [0, 45, 65, 75]
         # compute sudoku accuracy
         mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"], device=device)
         # iterate over loader and compute accuracy
         metrics_dict["accuracy"] = {}
-        for given_numbers in given_sudoku_numbers:
+        for given_numbers in given_numbers_list:
             valid_list = []
             print(f"Evaluating Sudoku accuracy with {given_numbers} given numbers...")
             progress_bar = tqdm(total=len(loader), desc=f"Evaluating Sudoku accuracy with {given_numbers} given numbers")
@@ -357,20 +371,13 @@ def evaluate(
             accuracy = torch.cat(valid_list, dim=0).mean().item()
             metrics_dict["accuracy"][ str(given_numbers) ] = accuracy
 
-    if torch.distributed.is_initialized():
-        if dist.get_rank() == 0:
-            toc = torch.cuda.Event(enable_timing=True)
-            toc.record()
-            torch.cuda.synchronize()
-            elapsed_time = tic.elapsed_time(toc) / 1000.0  # seconds
-            print(f"[Eval] Completed evaluation in {elapsed_time:.2f} seconds.")
     model.train()
     return metrics_dict
 
 @torch.no_grad()
 def log_eval_samples(
     global_step: int,
-    model: ArbitraryOrderGenerator,
+    model: torch.nn.Module,
     vae: AutoencoderKL | None,
     device: torch.device,
     num_patches: int,
@@ -409,6 +416,7 @@ def log_eval_samples(
 
     was_training = model.training
     model.eval()
+    model = unwrap_model(model)
     combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     grid_side = img_size // patch_size
 
@@ -445,9 +453,6 @@ def log_eval_samples(
             prefilled, perm, num_prefill = fill_result
 
     context_factory = amp_context or nullcontext
-    tic = torch.cuda.Event(enable_timing=True)
-    toc = torch.cuda.Event(enable_timing=True)
-    tic.record()
     with context_factory():
         if prefilled is not None and perm is not None:
             generated_images = torch.zeros(
@@ -502,10 +507,6 @@ def log_eval_samples(
 
     recon = generated_images
     
-    toc.record()
-    torch.cuda.synchronize()
-    generation_time = tic.elapsed_time(toc) / 1000.0  # seconds
-    print(f"[Eval] Generated {batch_size} samples in {generation_time:.2f} seconds.")
     if was_training:
         model.train()
 
@@ -632,6 +633,8 @@ def main(cfg: DictConfig) -> None:
     distributed, rank, world_size, local_rank = init_distributed()
     is_main_process = rank == 0
 
+    inject_generator_defaults(cfg.model)
+
     if is_main_process:
         print(OmegaConf.to_yaml(cfg, resolve=True))
 
@@ -675,39 +678,14 @@ def main(cfg: DictConfig) -> None:
         else:
             checkpoint_cfg = None
 
-    img_size = cfg.model.img_size
-    patch_size = cfg.model.patch_size
-    patch_area = patch_size * patch_size
-    num_patches = (img_size // patch_size) ** 2
-    cfg_dim_patch = getattr(cfg.model, "token_dim", None)
-    img_channels = getattr(cfg.model, "img_chs", None)
-
-    if img_channels is None and cfg_dim_patch is None:
-        raise ValueError("cfg.model must define either 'img_chs' or 'token_dim'.")
-
-    inferred_dim_patch = None
-    if img_channels is not None:
-        inferred_dim_patch = patch_area * img_channels
-    if cfg_dim_patch is not None:
-        if inferred_dim_patch is None:
-            inferred_dim_patch = cfg_dim_patch
-            img_channels = cfg_dim_patch // patch_area
-        elif cfg_dim_patch != inferred_dim_patch:
-            raise ValueError(
-                f"token_dim ({cfg_dim_patch}) disagrees with patch_size^2 * img_chs ({inferred_dim_patch}). "
-                "Please remove the redundant field or make them consistent."
-            )
-
-    if inferred_dim_patch is None:
-        raise ValueError("Unable to infer patch embedding dimension.")
-
-    dim_patch = inferred_dim_patch
-    dim_latent = cfg.model.dim_latent
-
-    if dim_patch % patch_area != 0:
-        raise ValueError("Patch embedding dimension must be divisible by patch_size^2.")
-    img_channels = dim_patch // patch_area
-    use_class_conditioning = bool(getattr(cfg.model, "use_class_conditioning", True))
+    meta = resolve_model_meta(cfg.model)
+    img_size = meta["img_size"]
+    patch_size = meta["patch_size"]
+    num_patches = meta["num_patches"]
+    dim_patch = meta["dim_patch"]
+    dim_latent = meta["dim_latent"]
+    img_channels = meta["img_channels"]
+    use_class_conditioning = meta["use_class_conditioning"]
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
     sudoku_evaluator: mnist_sudoku_evaluation.MNISTSudokuEvaluation | None = None
@@ -736,29 +714,7 @@ def main(cfg: DictConfig) -> None:
             log_img_interval = None
     log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=cfg.model.decoder_depth,
-        heads=cfg.model.decoder_num_heads,
-        ff_mult=cfg.model.mlp_ratio,
-        dropout=getattr(cfg.model, "dropout", 0.0),
-        flash=getattr(cfg.model, "flash_attention", True),
-    )
-    model = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=cfg.model.n_classes,
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
-        num_diffusion_steps=cfg.model.num_diffusion_steps,
-        diffusion_depth=cfg.model.diffusion_depth,
-        diffusion_width=cfg.model.diffusion_width,
-        diffusion_batch_mul=cfg.model.diffusion_batch_mul,
-        use_class_conditioning=use_class_conditioning,
-        n_buffer_tokens=cfg.model.n_buffer_tokens,
-    ).to(device)
+    model, _ = build_generator_from_cfg(cfg.model, device=device)
 
     ema_model = EMA(
         model,
@@ -1166,7 +1122,7 @@ def main(cfg: DictConfig) -> None:
                         num_images=num_eval_images,
                         batch_size=4,
                         batch=batch,
-                        num_classes=model.n_classes,
+                        num_classes=unwrap_model(model).n_classes,
                         amp_context=amp_context,
                         wandb_run=wandb_run,
                         latent_mode=latent_mode,
@@ -1234,7 +1190,7 @@ def main(cfg: DictConfig) -> None:
                     num_images=num_eval_images,
                     batch_size=4,
                     batch=batch,
-                    num_classes=model.n_classes,
+                    num_classes=int(meta["n_classes"]),
                     amp_context=amp_context,
                     wandb_run=wandb_run,
                     latent_mode=latent_mode,

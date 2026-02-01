@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from src.policy import PointerPlanner
-from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache
+from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache, GeneratorKVCache
 from src.visualization import build_attention_heatmaps
 
 
@@ -22,19 +22,37 @@ from src.visualization import build_attention_heatmaps
 #   'condition'      -> optional class labels tensor (B,)
 
 
+def _unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying module for common wrappers like DDP/DataParallel/torch.compile."""
+    unwrapped = module
+    while True:
+        if isinstance(
+            unwrapped,
+            (torch.nn.parallel.DistributedDataParallel, torch.nn.parallel.DataParallel),
+        ):
+            unwrapped = unwrapped.module
+            continue
+        orig_mod = getattr(unwrapped, "_orig_mod", None)
+        if isinstance(orig_mod, torch.nn.Module):
+            unwrapped = orig_mod
+            continue
+        break
+    return unwrapped
+
+
 
 class CombinedGenerator(torch.nn.Module):
     """Wraps a planner and generator to provide high-level sampling helpers."""
 
     def __init__(self, planner: PointerPlanner, generator: ArbitraryOrderGenerator, vae: Optional[torch.nn.Module] = None):
         super().__init__()
-        self.planner = planner
-        self.generator = generator
+        self.planner = _unwrap_module(planner)
+        self.generator = _unwrap_module(generator)
         self.vae = vae
-        self.num_patches = int(generator.N_patches)
-        self.dim_patch = int(generator.dim_patch)
-        self.dim_latent = int(generator.dim_latent)
-        self.patch_size = int(generator.patch_size)
+        self.num_patches = int(self.generator.N_patches)
+        self.dim_patch = int(self.generator.dim_patch)
+        self.dim_latent = int(self.generator.dim_latent)
+        self.patch_size = int(self.generator.patch_size)
 
         patch_area = self.patch_size * self.patch_size
         if self.dim_patch % patch_area != 0:
@@ -125,7 +143,20 @@ class CombinedGenerator(torch.nn.Module):
         generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
         policy_n_cond_tokens = getattr(self.planner, "n_prefix_tokens", 0)
         if getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None:
-            policy_n_cond_tokens += getattr(self.planner, "n_condition_tokens", 1)
+            cond_tokens = getattr(self.planner, "n_condition_tokens", 1)
+            cond = state[-1]
+            if torch.is_tensor(cond) and cond.dim() >= 2:
+                if cond.dim() == 2 and cond.size(-1) == 2:
+                    cond_tokens = 1
+                elif cond.dim() == 3 and cond.size(-1) == 2:
+                    valid = cond[..., 0] >= 0
+                    if valid.numel() > 0:
+                        cond_tokens = int(valid.sum(dim=1).max().item())
+                    else:
+                        cond_tokens = cond.shape[1]
+                else:
+                    cond_tokens = cond.shape[1]
+            policy_n_cond_tokens += cond_tokens
 
         for _ in range(self.num_patches):
             _, _, _, mask, _ = state
@@ -183,7 +214,7 @@ class CombinedGenerator(torch.nn.Module):
         state: Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]],
         *,
         greedy: bool = False,
-        kv_cache_generator: Optional[DecoderKVCache] = None,
+        kv_cache_generator: Optional[GeneratorKVCache] = None,
         kv_cache_planner: Optional[DecoderKVCache] = None,
         log_attention: bool = False,
     ) -> Tuple[
@@ -322,7 +353,12 @@ class CombinedGenerator(torch.nn.Module):
         if isinstance(condition, int):
             cond_tensor = torch.full((batch_size,), condition, device=self.device, dtype=torch.long)
         elif torch.is_tensor(condition):
-            cond_tensor = condition.to(device=self.device, dtype=torch.long)
+            cond_tensor = condition.to(device=self.device)
+            if cond_tensor.dim() >= 2:
+                if cond_tensor.size(0) != batch_size:
+                    raise ValueError("Condition batch size must match batch size.")
+                return cond_tensor
+            cond_tensor = cond_tensor.to(dtype=torch.long)
         else:
             if isinstance(condition, Sequence) and not isinstance(condition, str):
                 cond_tensor = torch.tensor(list(condition), device=self.device, dtype=torch.long)

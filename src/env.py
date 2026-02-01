@@ -124,6 +124,47 @@ class Environment():
             }
             return diagnostics
 
+    def _build_givens_condition_tokens(
+        self,
+        gt_digits: torch.Tensor,
+        given_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Build (B, L, 2) condition tokens from givens: [pos_idx, digit].
+        Padding uses pos_idx = -1.
+        """
+        if gt_digits is None:
+            raise ValueError("gt_digits is required for givens token conditioning.")
+        if given_mask.dim() != 2:
+            raise ValueError("given_mask must be (B, N_patches).")
+
+        batch_size, num_patches = given_mask.shape
+        digits = gt_digits
+        if digits.dim() >= 3:
+            digits = digits.view(batch_size, -1)
+        if digits.shape[0] != batch_size or digits.shape[1] != num_patches:
+            raise ValueError("gt_digits shape does not match given_mask.")
+
+        digits = digits.to(device=given_mask.device, dtype=torch.long)
+        given_mask = given_mask.to(dtype=torch.bool)
+        num_givens = given_mask.sum(dim=1)
+        max_givens = int(num_givens.max().item()) if num_givens.numel() > 0 else 0
+        tokens = torch.full(
+            (batch_size, max_givens, 2),
+            -1,
+            device=given_mask.device,
+            dtype=torch.long,
+        )
+        if max_givens == 0:
+            return tokens
+        for b in range(batch_size):
+            idx = torch.nonzero(given_mask[b], as_tuple=False).view(-1)
+            if idx.numel() == 0:
+                continue
+            tokens[b, : idx.numel(), 0] = idx
+            tokens[b, : idx.numel(), 1] = digits[b, idx]
+        return tokens
+
     def reset(self, given_ratio: float , group_size: int = 1):
         # given_ratio may be a scalar or per-sample tensor; values are clipped to [0, 1].
         try:
@@ -205,6 +246,7 @@ class Environment():
                 log_prob_noise_by_index = base_noise.repeat_interleave(group_size, dim=1)
             else:
                 log_prob_noise_by_index = base_noise
+            # log_prob_noise_by_index = log_prob_noise_by_index.repeat_interleave(self.seq_len, dim=2)
 
         if self.sudoku_mode:
             num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
@@ -285,6 +327,15 @@ class Environment():
             mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
+        condition_mode = str(self.config.get("condition_mode", "labels")).lower()
+        if condition_mode in {"givens_tokens", "givens"}:
+            if gt_digits is None:
+                raise ValueError("givens_tokens conditioning requires gt_digits from the dataset.")
+            if getattr(self.generator, "use_class_conditioning", False):
+                raise ValueError(
+                    "givens_tokens conditioning is policy-only for now; disable generator class conditioning."
+                )
+            condition = self._build_givens_condition_tokens(gt_digits, given_mask)
 
         solution_set = None
         solution_mask = None
@@ -374,7 +425,7 @@ class Environment():
         return state
 
 
-    def step(self, state, action, t):
+    def step(self, state, action, t, *, fast_rollout: bool = False):
         """
         Take a step in the environment by applying the action (which patch to generate)
         at time step t to the canvas.
@@ -422,6 +473,75 @@ class Environment():
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
 
+        if fast_rollout:
+            # Fast teacher-forced rollout: skip generator/log-prob/reward computation.
+            flat_query_idx = flat_query_idx.to(device=mask.device)
+            update_idx = flat_query_idx.unsqueeze(1)
+            current_vals = mask.gather(1, update_idx)
+            updated_vals = torch.where(
+                active_mask.unsqueeze(1),
+                torch.zeros_like(current_vals),
+                current_vals,
+            )
+            mask.scatter_(1, update_idx, updated_vals)
+
+            new_patch = target_patch.unsqueeze(1)
+            target_latent_patch = self.generator.to_latent(new_patch)
+            active_patch_mask = active_mask.view(batch_size, 1, 1)
+            new_patch = torch.where(
+                active_patch_mask, new_patch, torch.zeros_like(new_patch)
+            )
+            target_latent_patch = torch.where(
+                active_patch_mask,
+                target_latent_patch,
+                torch.zeros_like(target_latent_patch),
+            )
+            history = torch.cat([history, new_patch], dim=1)
+            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+            appended_idx = torch.where(
+                active_mask.view(batch_size, 1),
+                safe_query_idx,
+                torch.full_like(safe_query_idx, -1),
+            )
+            history_idx = torch.cat([history_idx, appended_idx], dim=1)
+            if history_mask is None:
+                history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+            history_mask = torch.cat(
+                [history_mask, active_mask.view(batch_size, 1)], dim=1
+            )
+
+            done_by_horizon = mask.sum(dim=1) == 0
+            done_mask = torch.logical_or(done_mask, done_by_horizon)
+            valid_bool = prev_valid
+            reward = torch.zeros(
+                batch_size, device=mask.device, dtype=target_patch.dtype
+            )
+            done = bool(done_mask.all() or t == self.seq_len - 1)
+            next_state = {
+                'history': history,
+                'history_latent': history_latent,
+                'history_idx': history_idx,
+                'history_mask': history_mask,
+                'mask': mask,
+                'gt_image': state['gt_image'],
+                'gt': state['gt_image'],
+                'gt_patches': state['gt_patches'],
+                'condition': condition,
+                'gt_digits': gt_digits,
+                'given_mask': given_mask,
+                'kv_cache': kv_cache,
+                'solution_set': solution_set,
+                'solution_mask': solution_mask,
+                'valid': valid_bool,
+                'done_mask': done_mask,
+                'accumulated_log_probs': accumulated_log_probs,
+                'log_prob_noise_by_index': log_prob_noise_by_index,
+                'log_prob_sample_var': None,
+                'log_prob_mean_var': None,
+            }
+            self.mask = mask
+            return next_state, reward, done, None
+
         # reward-mode flags (computed early to decide if we need a sampled patch)
         accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
         positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
@@ -440,6 +560,8 @@ class Environment():
         # predict the next patch conditioning
         log_prob = None
         log_prob_target = None
+        log_prob_sample_var = None
+        log_prob_mean_var = None
         if self.log_prob_reward_target == "ground_truth":
             log_prob_target = target_patch.unsqueeze(1)
         if self.log_prob_reward and self.log_prob_reward_mode == "per_step":
@@ -547,6 +669,12 @@ class Environment():
                     num_samples, batch_size, query_len, self.generator.dim_patch
                 )
                 log_prob_all = log_prob_flat.view(num_samples, batch_size, query_len)
+                if num_samples > 1:
+                    log_prob_step_samples = log_prob_all.sum(dim=2)
+                    log_prob_sample_var = log_prob_step_samples.var(
+                        dim=0, unbiased=False
+                    )
+                    log_prob_mean_var = log_prob_sample_var / float(num_samples)
                 sampled_patch = sampled_all[0]
                 sampled_patch_latent = self.generator.to_latent(sampled_patch)
                 log_prob = log_prob_all.mean(dim=0)
@@ -844,6 +972,8 @@ class Environment():
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
             'log_prob_noise_by_index': log_prob_noise_by_index,
+            'log_prob_sample_var': log_prob_sample_var,
+            'log_prob_mean_var': log_prob_mean_var,
         }
 
         self.mask = mask

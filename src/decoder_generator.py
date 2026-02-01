@@ -21,11 +21,30 @@ class DecoderKVCache:
     """
     layer_states: list[Intermediates | None]
     cached_len: int = 0
+    last_hidden: Tensor | None = None
+    key_padding_mask: Tensor | None = None
 
     def clone(self) -> "DecoderKVCache":
         return DecoderKVCache(
             layer_states=list(self.layer_states),
             cached_len=self.cached_len,
+            last_hidden=self.last_hidden,
+            key_padding_mask=self.key_padding_mask,
+        )
+
+
+@dataclass
+class GeneratorKVCache:
+    """
+    KV caches for generators that optionally use a history encoder.
+    """
+    history: DecoderKVCache | None = None
+    decoder: DecoderKVCache | None = None
+
+    def clone(self) -> "GeneratorKVCache":
+        return GeneratorKVCache(
+            history=self.history.clone() if self.history is not None else None,
+            decoder=self.decoder.clone() if self.decoder is not None else None,
         )
 
 class ArbitraryOrderDecoder(nn.Module):
@@ -208,6 +227,188 @@ class _DecoderBlock(nn.Module):
         return queries, attn_info, cache_out
 
         
+class _SelfAttnBlock(nn.Module):
+    """
+    Self-attention block used by the causal-sequence generator.
+    """
+    def __init__(
+        self,
+        *,
+        dim: int,
+        heads: int,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        flash: bool = False,
+        causal: bool = False,
+    ) -> None:
+        super().__init__()
+        self.attn = Attention(
+            dim=dim,
+            dim_head=dim // heads,
+            heads=heads,
+            causal=causal,
+            dropout=dropout,
+            flash=flash,
+        )
+        self.ff = FeedForward(
+            dim=dim,
+            mult=mlp_ratio,
+            dropout=dropout,
+        )
+        self.attn_dropout = nn.Dropout(dropout)
+        self.norm_attn = nn.LayerNorm(dim)
+        self.norm_ff = nn.LayerNorm(dim)
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        attn_mask: Optional[Tensor],
+        mask: Optional[Tensor],
+        record_attn: bool = False,
+        cache: Intermediates | None = None,
+        need_cache: bool = False,
+        rotary_pos_emb=None,
+    ) -> Tuple[Tensor, Optional[Intermediates], Intermediates | None]:
+        attn_inputs = dict(
+            mask=mask,
+            attn_mask=attn_mask,
+        )
+        if cache is not None:
+            attn_inputs["cache"] = cache
+        return_intermediates = record_attn or need_cache
+        attn_inputs["return_intermediates"] = return_intermediates
+        attend_module = getattr(self.attn, "attend", None)
+        original_flash = getattr(attend_module, "flash", False) if attend_module is not None else False
+        disable_flash = record_attn and original_flash
+        if disable_flash and attend_module is not None:
+            attend_module.flash = False
+        try:
+            attn_result = self.attn(
+                self.norm_attn(x),
+                rotary_pos_emb=rotary_pos_emb,
+                **attn_inputs,
+            )
+        finally:
+            if disable_flash and attend_module is not None:
+                attend_module.flash = original_flash
+        if return_intermediates:
+            attn_out, intermediates = attn_result
+        else:
+            attn_out, intermediates = attn_result, None
+        x = x + self.attn_dropout(attn_out)
+        ff_out = self.ff(self.norm_ff(x))
+        x = x + ff_out
+
+        attn_info = intermediates if record_attn else None
+        cache_out = intermediates if need_cache else None
+        return x, attn_info, cache_out
+
+
+class CausalSequenceDecoder(nn.Module):
+    """
+    Self-attention decoder for causal-sequence generation.
+    """
+    def __init__(
+        self,
+        dim_latent: int,
+        depth: int,
+        heads: int,
+        ff_mult: int = 4,
+        dropout: float = 0.0,
+        flash: bool = False,
+        causal: bool = False,
+    ):
+        super().__init__()
+        self.layers = nn.ModuleList()
+        for _ in range(depth):
+            self.layers.append(_SelfAttnBlock(
+                dim=dim_latent,
+                heads=heads,
+                mlp_ratio=ff_mult,
+                dropout=dropout,
+                flash=flash,
+                causal=causal,
+            ))
+
+    def init_cache(self) -> DecoderKVCache:
+        """Create an empty cache matching the decoder depth."""
+        return DecoderKVCache(layer_states=[None] * len(self.layers))
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        attn_mask: Optional[Tensor] = None,
+        mask: Optional[Tensor] = None,
+        return_attn: bool = False,
+        cache: DecoderKVCache | None = None,
+    ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
+        use_cache = cache is not None
+        if use_cache and len(cache.layer_states) != len(self.layers):
+            raise ValueError("DecoderKVCache has mismatched number of layers.")
+
+        if return_attn and use_cache:
+            # Attention intermediates are easiest to reason about without cache reuse.
+            use_cache = False
+            cache = None
+
+        attn_intermediates: List[Intermediates] | None = [] if return_attn else None
+
+        total_len = x.size(1)
+        cached_len = cache.cached_len if use_cache else 0
+        if cached_len > total_len:
+            raise ValueError("Cached length exceeds provided sequence length.")
+
+        if use_cache and cached_len > 0:
+            if cache.last_hidden is None:
+                cached_len = 0
+            elif cached_len == total_len:
+                return cache.last_hidden, None
+
+        if use_cache and cached_len > 0:
+            new_x = x[:, cached_len:, :]
+            new_mask = None if mask is None else mask[:, cached_len:]
+            new_attn_mask = None
+            if attn_mask is not None:
+                new_attn_mask = attn_mask[..., cached_len:, :total_len]
+            for idx, layer in enumerate(self.layers):
+                layer_cache = cache.layer_states[idx]
+                new_x, layer_intermediates, cache_update = layer(
+                    new_x,
+                    attn_mask=new_attn_mask,
+                    mask=new_mask,
+                    record_attn=return_attn,
+                    cache=layer_cache,
+                    need_cache=True,
+                )
+                if return_attn:
+                    attn_intermediates.append(layer_intermediates)
+                cache.layer_states[idx] = cache_update if cache_update is not None else layer_cache
+            x = torch.cat([cache.last_hidden, new_x], dim=1)
+        else:
+            for idx, layer in enumerate(self.layers):
+                layer_cache = cache.layer_states[idx] if use_cache else None
+                x, layer_intermediates, cache_update = layer(
+                    x,
+                    attn_mask=attn_mask,
+                    mask=mask,
+                    record_attn=return_attn,
+                    cache=layer_cache,
+                    need_cache=use_cache,
+                )
+                if return_attn:
+                    attn_intermediates.append(layer_intermediates)
+                if use_cache:
+                    cache.layer_states[idx] = cache_update if cache_update is not None else layer_cache
+
+        if use_cache:
+            cache.cached_len = total_len
+            cache.last_hidden = x
+            cache.key_padding_mask = mask
+
+        return (x, attn_intermediates) if return_attn else (x, None)
+
 class ArbitraryOrderGenerator(nn.Module):
     SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal", "rope"}
 
@@ -226,9 +427,11 @@ class ArbitraryOrderGenerator(nn.Module):
         diffusion_batch_mul: int = 4,
         use_class_conditioning: bool = True,
         n_buffer_tokens: int = 0,
+        history_encoder: CausalSequenceDecoder | None = None,
     ):
         super().__init__()
         self.decoder = decoder
+        self.history_encoder = history_encoder
         self.dim_latent = dim_latent
         self.dim_patch = dim_patch
         self.patch_size = patch_size
@@ -284,9 +487,11 @@ class ArbitraryOrderGenerator(nn.Module):
         self.latent_mode = False
         self._vae_device = None
 
-    def init_kv_cache(self) -> DecoderKVCache:
-        """Return an empty decoder KV cache compatible with this generator."""
-        return self.decoder.init_cache()
+    def init_kv_cache(self) -> GeneratorKVCache:
+        """Return KV caches compatible with this generator."""
+        history_cache = self.history_encoder.init_cache() if self.history_encoder is not None else None
+        decoder_cache = self.decoder.init_cache()
+        return GeneratorKVCache(history=history_cache, decoder=decoder_cache)
 
     @staticmethod
     def _build_sinusoidal_embeddings(num_positions: int, dim: int) -> torch.Tensor:
@@ -386,7 +591,7 @@ class ArbitraryOrderGenerator(nn.Module):
         condition,
         history_mask: Optional[Tensor] = None,
         causal=True,
-        cache: DecoderKVCache | None = None,
+        cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
     ):
         """
@@ -431,6 +636,14 @@ class ArbitraryOrderGenerator(nn.Module):
         # mask out padded history entries when provided
         history = torch.where(history_mask.unsqueeze(-1), history, torch.zeros_like(history))
         query_pos_embeddings = self._positional_lookup(query_idx)
+        history_cache = None
+        decoder_cache = None
+        if isinstance(cache, GeneratorKVCache):
+            history_cache = cache.history
+            decoder_cache = cache.decoder
+        else:
+            decoder_cache = cache
+
         # add class conditioning if enabled
         B = history.shape[0]
         if condition is not None and self.use_class_conditioning:
@@ -453,7 +666,15 @@ class ArbitraryOrderGenerator(nn.Module):
             n_buffer = self.buffer_tokens.shape[0]
             buffer_tokens = self.buffer_tokens.unsqueeze(0).expand(B, -1, -1)  # (B, n_buffer, dim_latent)
             query_pos_embeddings = torch.cat([buffer_tokens, query_pos_embeddings], dim=1)  # (B, N_patches + n_buffer, dim_latent)
-            n_cond -= n_buffer  # adjust n_cond for buffer tokens
+        if self.history_encoder is not None and history.shape[1] > 0:
+            history, _ = self.history_encoder(
+                x=history,
+                attn_mask=None,
+                mask=context_mask,
+                return_attn=False,
+                cache=history_cache,
+            )
+
         # prepare query embeddings (x)
         query_embeddings = query_pos_embeddings  # (B, N_patches, dim_latent)
         # build permutation-causal mask to block self-attends
@@ -461,10 +682,42 @@ class ArbitraryOrderGenerator(nn.Module):
         context_len = history.shape[1]
         device = history.device
         if causal:
-            query_positions = torch.arange(q_len, device=device).unsqueeze(-1)  # (q_len, 1)
-            context_positions = torch.arange(context_len, device=device).unsqueeze(0)  # (1, context_len)
-            base_mask = context_positions < (n_cond + query_positions)  # (q_len, context_len)
-            attn_mask = base_mask.unsqueeze(0).unsqueeze(0).expand(B, -1, -1, -1)  # (B, 1, q, k)
+            num_patches = int(self.N_patches)
+            sentinel = num_patches
+            valid_history = history_mask if history_mask is not None else history_idx >= 0
+            safe_history_idx = history_idx.clamp(min=0, max=num_patches - 1)
+            safe_history_idx = torch.where(
+                valid_history,
+                safe_history_idx,
+                torch.full_like(safe_history_idx, sentinel),
+            )
+            rank_table = history_idx.new_full((B, num_patches + 1), history_len)
+            if history_len > 0:
+                history_positions = torch.arange(history_len, device=device).unsqueeze(0).expand(B, -1)
+                rank_table.scatter_(1, safe_history_idx, history_positions)
+            rank_table[:, sentinel] = history_len
+
+            query_valid = query_idx >= 0
+            safe_query_idx = query_idx.clamp(min=0, max=num_patches - 1)
+            safe_query_idx = torch.where(
+                query_valid,
+                safe_query_idx,
+                torch.full_like(safe_query_idx, sentinel),
+            )
+            query_rank = rank_table.gather(1, safe_query_idx)
+            if self.buffer_tokens is not None:
+                buffer_rank = query_rank.new_full((B, n_buffer), history_len)
+                query_rank = torch.cat([buffer_rank, query_rank], dim=1)
+
+            if n_cond > 0:
+                cond_ranks = query_rank.new_full((n_cond,), -1)
+                hist_ranks = torch.arange(history_len, device=device, dtype=query_rank.dtype)
+                context_ranks = torch.cat([cond_ranks, hist_ranks], dim=0)
+            else:
+                context_ranks = torch.arange(history_len, device=device, dtype=query_rank.dtype)
+
+            base_mask = context_ranks.unsqueeze(0).unsqueeze(0) < query_rank.unsqueeze(-1)
+            attn_mask = base_mask.unsqueeze(1)  # (B, 1, q, k)
         else:
             attn_mask = None
         # decode
@@ -474,7 +727,7 @@ class ArbitraryOrderGenerator(nn.Module):
             attn_mask=attn_mask,
             context_mask=context_mask,
             return_attn=return_attn,
-            cache=cache,
+            cache=decoder_cache,
         )  # (B, N_patches, dim_latent)
         # remove buffer tokens from output if present
         if self.buffer_tokens is not None:
@@ -519,22 +772,31 @@ class ArbitraryOrderGenerator(nn.Module):
             causal=causal
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
-        target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
-        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         # compute diffusion loss with optional micro-batching over diffusion_batch_mul
         reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
         batch_mul = int(self.diffusion_batch_mul)
-        loss = None
-        for _ in range(batch_mul):
-            chunk = self.flow_head(
+        if batch_mul <= 1:
+            loss = self.flow_head(
                 target=target,
                 z=decoder_out,
                 loss_weight=None,
                 deterministic=deterministic_loss,
                 reduction=reduction,
             )
-            loss = chunk if loss is None else (loss + chunk)
-        loss = loss / float(batch_mul)
+        else:
+            target_rep = target.repeat(batch_mul, 1)
+            z_rep = decoder_out.repeat(batch_mul, 1)
+            loss = self.flow_head(
+                target=target_rep,
+                z=z_rep,
+                loss_weight=None,
+                deterministic=deterministic_loss,
+                reduction=reduction,
+            )
+            if reduction == "none":
+                loss = loss.view(batch_mul, -1).mean(dim=0)
         if not (return_per_sample or return_per_step or loss_mask is not None):
             return loss
         batch_size = history.shape[0]
@@ -562,7 +824,7 @@ class ArbitraryOrderGenerator(nn.Module):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
-        cache: DecoderKVCache | None = None,
+        cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_log_prob: bool = False,
         log_prob_target: Optional[Tensor] = None,
@@ -609,7 +871,7 @@ class ArbitraryOrderGenerator(nn.Module):
             decoder_out = decoder_forward
             attn_intermediates = None
         # diffusion sampling
-        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         if log_prob_target is not None and not return_log_prob:
             raise ValueError("log_prob_target requires return_log_prob=True.")
         if return_log_prob:
@@ -692,6 +954,307 @@ class ArbitraryOrderGenerator(nn.Module):
         return sampled_patch, sampled_patch_latent
 
     
+class CausalSequenceGenerator(ArbitraryOrderGenerator):
+    """
+    Generator that models history-history interactions with a causal self-attention sequence.
+
+    Tokens are ordered as: [class token?][history tokens][buffer tokens?][query tokens].
+    """
+
+    def init_kv_cache(self) -> None:
+        """CausalSequenceGenerator does not currently use KV caching."""
+        return None
+
+    def forward(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        history_mask: Optional[Tensor] = None,
+        causal: bool = True,
+        cache: DecoderKVCache | None = None,
+        return_attn: bool = False,
+    ):
+        """
+        Args:
+            history: (B, L, dim_patch) current history of generated patches or
+                     (B, L, dim_latent) when latents are provided directly.
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, Q) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+            return_attn: when True, also return attention intermediates for analysis.
+        """
+        if history_mask is None:
+            history_mask = torch.ones(history.shape[0], history.shape[1], device=history.device, dtype=torch.bool)
+        else:
+            history_mask = history_mask.to(device=history.device, dtype=torch.bool)
+
+        if query_idx.dim() == 1:
+            query_idx = query_idx.unsqueeze(1)
+
+        # encode history to latent space
+        history_len = history.size(1)
+        if history_len == 0:
+            history_latents = history.new_empty(history.size(0), 0, self.dim_latent)
+        else:
+            feat_dim = history.size(-1)
+            if feat_dim == self.dim_latent:
+                history_latents = history
+            elif feat_dim == self.dim_patch:
+                history_latents = self.to_latent(history)
+            else:
+                raise ValueError(
+                    f"Unsupported history feature dimension {feat_dim}. "
+                    f"Expected dim_patch={self.dim_patch} or dim_latent={self.dim_latent}."
+                )
+        # add positional embeddings to history
+        if history_idx.shape[1] != history_latents.shape[1]:
+            raise ValueError("history_idx length must match history sequence length.")
+
+        safe_history_idx = history_idx.clamp(min=0)
+        if safe_history_idx.numel():
+            history_pos_embeddings = self._positional_lookup(safe_history_idx)
+            history_tokens = history_latents + history_pos_embeddings
+        else:
+            history_tokens = history_latents
+        history_tokens = torch.where(history_mask.unsqueeze(-1), history_tokens, torch.zeros_like(history_tokens))
+
+        # build query embeddings (positional only)
+        query_mask = query_idx >= 0
+        safe_query_idx = query_idx.clamp(min=0)
+        query_pos_embeddings = self._positional_lookup(safe_query_idx)
+        query_tokens = torch.where(query_mask.unsqueeze(-1), query_pos_embeddings, torch.zeros_like(query_pos_embeddings))
+
+        # class conditioning token
+        tokens = []
+        token_mask = []
+        B = history.shape[0]
+        n_cond = 0
+        if condition is not None and self.use_class_conditioning:
+            class_token = self.class_token(condition)  # (B, dim_latent)
+            tokens.append(class_token.unsqueeze(1))
+            token_mask.append(torch.ones(B, 1, device=history.device, dtype=torch.bool))
+            n_cond = 1
+
+        tokens.append(history_tokens)
+        token_mask.append(history_mask)
+
+        # buffer tokens (optional)
+        n_buffer = 0
+        if self.buffer_tokens is not None:
+            n_buffer = self.buffer_tokens.shape[0]
+            buffer_tokens = self.buffer_tokens.unsqueeze(0).expand(B, -1, -1)
+            tokens.append(buffer_tokens)
+            token_mask.append(torch.ones(B, n_buffer, device=history.device, dtype=torch.bool))
+
+        tokens.append(query_tokens)
+        token_mask.append(query_mask)
+
+        tokens_cat = torch.cat(tokens, dim=1)
+        token_mask_cat = torch.cat(token_mask, dim=1)
+
+        attn_mask = None
+        if causal:
+            seq_len = tokens_cat.size(1)
+            allowed = torch.tril(torch.ones(seq_len, seq_len, device=history.device, dtype=torch.bool))
+            attn_mask = allowed.unsqueeze(0).unsqueeze(0).expand(B, -1, -1, -1)
+
+        decoder_out, attn_info = self.decoder(
+            x=tokens_cat,
+            attn_mask=attn_mask,
+            mask=token_mask_cat,
+            return_attn=return_attn,
+        )
+
+        # slice out query outputs (exclude buffer tokens)
+        query_start = n_cond + history_len + n_buffer
+        query_end = query_start + query_tokens.shape[1]
+        decoder_out = decoder_out[:, query_start:query_end, :]
+
+        return (decoder_out, attn_info) if return_attn else decoder_out
+
+    def train_step(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        target,
+        deterministic_loss=False,
+        history_mask: Optional[Tensor] = None,
+        return_per_sample: bool = False,
+        return_per_step: bool = False,
+        loss_mask: Optional[Tensor] = None,
+    ):
+        """
+        Compute the diffusion loss for the given inputs.
+        Args:
+            history: (B, L, dim_patch) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, L) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+        Returns:
+            loss: diffusion loss
+        """
+        decoder_out = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            history_mask=history_mask,
+            causal=True,
+        )  # (B, N_patches, dim_latent)
+        # put sequence in batch dimension for diffusion loss
+        target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        # compute diffusion loss with optional micro-batching over diffusion_batch_mul
+        reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
+        batch_mul = int(self.diffusion_batch_mul)
+        if batch_mul <= 1:
+            loss = self.flow_head(
+                target=target,
+                z=decoder_out,
+                loss_weight=None,
+                deterministic=deterministic_loss,
+                reduction=reduction,
+            )
+        else:
+            target_rep = target.repeat(batch_mul, 1)
+            z_rep = decoder_out.repeat(batch_mul, 1)
+            loss = self.flow_head(
+                target=target_rep,
+                z=z_rep,
+                loss_weight=None,
+                deterministic=deterministic_loss,
+                reduction=reduction,
+            )
+            if reduction == "none":
+                loss = loss.view(batch_mul, -1).mean(dim=0)
+        if not (return_per_sample or return_per_step or loss_mask is not None):
+            return loss
+        batch_size = history.shape[0]
+        if query_idx.dim() > 1:
+            query_len = query_idx.shape[1]
+        else:
+            query_len = 1
+        loss = loss.view(batch_size, query_len)
+        if loss_mask is not None:
+            mask = loss_mask.to(device=loss.device)
+            if mask.dtype != loss.dtype:
+                mask = mask.to(dtype=loss.dtype)
+            loss = loss * mask
+        if return_per_step:
+            return loss
+        if loss_mask is None:
+            return loss.mean(dim=1)
+        denom = mask.sum(dim=1).clamp_min(1.0)
+        return loss.sum(dim=1) / denom
+
+    def generate(
+        self,
+        history,
+        history_idx,
+        query_idx,
+        condition,
+        history_mask: Optional[Tensor] = None,
+        cache: DecoderKVCache | GeneratorKVCache | None = None,
+        return_attn: bool = False,
+        return_log_prob: bool = False,
+        log_prob_target: Optional[Tensor] = None,
+        log_prob_use_jacfwd: bool = True,
+        log_prob_noise: Optional[Tensor] = None,
+        divergence_method: str = "exact",
+        hutchinson_noise_type: str = "rademacher",
+        hutchinson_samples: int = 1,
+        log_prob_compile: bool = False,
+    ):
+        """
+        Generate the next patch conditioning vectors.
+        Args:
+            history: (B, L, dim_patch) current history of generated patches
+            history_idx:   (B, L) position idxes of known patches
+            query_idx:     (B, 1) position idxes of patches to generate
+            condition: optional class labels (ignored if classifier-free)
+            cache: optional decoder KV cache for incremental generation.
+            return_attn: when True, also return attention intermediates from the decoder.
+            return_log_prob: when True, also return log probabilities
+            log_prob_target: optional target patches (B, N, dim_patch) for log_prob evaluation
+            log_prob_use_jacfwd: use jacfwd for exact divergence (only if divergence_method="exact")
+            log_prob_noise: optional noise tensor for sampling (B, N, dim_patch) or (B*N, dim_patch)
+            divergence_method: "exact" or "hutchinson" for divergence computation
+            hutchinson_noise_type: "rademacher" or "gaussian" (only if divergence_method="hutchinson")
+            hutchinson_samples: number of samples for Hutchinson estimator (only if divergence_method="hutchinson")
+            log_prob_compile: when True, call torch.compile'd sample_with_log_prob
+        Returns:
+            sampled_patch: (B, N_patches, dim_patch) generated patches
+        """
+        decoder_forward = self.forward(
+            history,
+            history_idx,
+            query_idx,
+            condition,
+            history_mask=history_mask,
+            causal=True,
+            cache=cache,
+            return_attn=return_attn,
+        )
+        if return_attn:
+            decoder_out, attn_intermediates = decoder_forward
+        else:
+            decoder_out = decoder_forward
+            attn_intermediates = None
+        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        if return_log_prob or log_prob_target is not None:
+            if log_prob_target is None:
+                raise ValueError("log_prob_target must be provided when return_log_prob is True.")
+            if log_prob_target.dim() == 3:
+                if log_prob_target.shape[1] != query_idx.shape[1]:
+                    raise ValueError("log_prob_target sequence length mismatch.")
+                target_flat = log_prob_target.view(-1, self.dim_patch)
+            elif log_prob_target.dim() == 2:
+                target_flat = log_prob_target
+            else:
+                raise ValueError("log_prob_target must have shape (B, N, dim_patch) or (B*N, dim_patch).")
+            if target_flat.shape[-1] != self.dim_patch:
+                raise ValueError("log_prob_target has an unexpected patch dimension.")
+            if target_flat.shape[0] != decoder_out.shape[0]:
+                raise ValueError("log_prob_target batch size does not match decoder output.")
+            sampled_patch = self.flow_head.sample(
+                z=decoder_out,
+                cfg=1.0,
+            )
+            log_prob_fn = (
+                self.flow_head.log_prob_compiled
+                if log_prob_compile
+                else self.flow_head.log_prob
+            )
+            log_prob = log_prob_fn(
+                x=target_flat,
+                z=decoder_out,
+                use_jacfwd=log_prob_use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+            )
+        else:
+            sampled_patch = self.flow_head.sample(
+                z=decoder_out,
+                cfg=1.0,
+            )  # (B * N_patches, dim_patch)
+        sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
+        sampled_patch_latent = self.to_latent(sampled_patch)  # (B, N_patches, dim_latent)
+        if return_attn:
+            if return_log_prob:
+                log_prob = log_prob.view(-1, query_idx.shape[1])
+                return sampled_patch, sampled_patch_latent, log_prob, attn_intermediates
+            return sampled_patch, sampled_patch_latent, attn_intermediates
+        if return_log_prob:
+            log_prob = log_prob.view(-1, query_idx.shape[1])
+            return sampled_patch, sampled_patch_latent, log_prob
+        return sampled_patch, sampled_patch_latent
+
+
 class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
     """
     An arbitrary order decoder which generates discrete VAE tokens.
@@ -760,8 +1323,8 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             causal=True
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
-        target = target.view(-1, self.dim_patch)  # (B * N_patches, dim_patch)
-        decoder_out = decoder_out.view(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         # compute cross entropy loss
         logits = self.to_logits(decoder_out)  # (B * N_patches, n_discrete_tokens)
         reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
@@ -793,7 +1356,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
-        cache: DecoderKVCache | None = None,
+        cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_log_prob: bool = False,
         log_prob_target: Optional[Tensor] = None,
