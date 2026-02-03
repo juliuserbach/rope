@@ -1,0 +1,53 @@
+image_size: ${model.img_size}
+patch_size: ${model.patch_size}
+latent: ${data.latent}
+use_lpips: false
+teacher_forcing: false
+terminate_on_invalid: false
+classifier_path: pretrained_models/classifiers/mnist_classifier.pth
+condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
+givens:
+  # "random": sample a new givens mask each reset (but shared within GRPO groups).
+  # "fixed": use the same givens mask every reset (useful for single-instance overfit).
+  mode: random
+  seed: 0
+  # Order of the prefilled givens *within the history sequence*.
+  # "random": keep the sampled permutation order (default).
+  # "sorted": sort the prefilled history by cell index (history_idx), reducing order noise.
+  history_order: random
+reward:
+  diffusion_reward_mode: per_step
+  mse_weight: 0
+  lpips_weight: 0.0
+  diffusion_reward: false
+  diffusion_reward_scale: 0.0
+  log_prob_reward: false
+  log_prob_reward_scale: 1.0
+  log_prob_reward_mode: per_step
+  log_prob_reward_jacfwd: true
+  log_prob_reward_num_samples: 2
+  # Precision for log-prob/divergence block:
+  # - "fp32": force full precision (recommended for stability)
+  # - "match": use current autocast/model precision (faster, can be noisier)
+  log_prob_reward_precision: fp32
+  # log_prob_reward_target: "sample" uses model samples; "ground_truth" uses the GT patch.
+  log_prob_reward_target: sample
+  # Reuse fixed noise per patch index for sample_with_log_prob (shared across GRPO group members).
+  log_prob_reward_noise_by_index: true
+  # Use torch.compile for sample_with_log_prob in log-prob reward path.
+  log_prob_reward_compile: true
+  # Divergence approximation method: "exact" (jacfwd/jacrev) or "hutchinson" (stochastic trace estimator)
+  divergence_method: hutchinson
+  # Noise type for Hutchinson estimator: "rademacher" or "gaussian"
+  hutchinson_noise_type: rademacher
+  # Number of samples for Hutchinson estimator (higher = lower variance, higher cost)
+  hutchinson_samples: 2
+  accuracy: 0.001
+  # "solvable": expensive backtracking check; "local": fast row/col/box consistency only.
+  validity_mode: local
+  digit_accuracy: 0
+  positive_accuracy_reward: 1
+  positive_digit_accuracy_reward: 0.
+  negative_accuracy_penalty: 0
+  solution_set: false
+  solution_set_max: 25

@@ -143,20 +143,7 @@ class CombinedGenerator(torch.nn.Module):
         generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
         policy_n_cond_tokens = getattr(self.planner, "n_prefix_tokens", 0)
         if getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None:
-            cond_tokens = getattr(self.planner, "n_condition_tokens", 1)
-            cond = state[-1]
-            if torch.is_tensor(cond) and cond.dim() >= 2:
-                if cond.dim() == 2 and cond.size(-1) == 2:
-                    cond_tokens = 1
-                elif cond.dim() == 3 and cond.size(-1) == 2:
-                    valid = cond[..., 0] >= 0
-                    if valid.numel() > 0:
-                        cond_tokens = int(valid.sum(dim=1).max().item())
-                    else:
-                        cond_tokens = cond.shape[1]
-                else:
-                    cond_tokens = cond.shape[1]
-            policy_n_cond_tokens += cond_tokens
+            policy_n_cond_tokens += getattr(self.planner, "n_condition_tokens", 1)
 
         for _ in range(self.num_patches):
             _, _, _, mask, _ = state

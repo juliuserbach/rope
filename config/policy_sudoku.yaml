@@ -1,6 +1,6 @@
 defaults:
   - trainer: policy
-  - model: sudoku_generator
+  - model: sudoku_generator_causal
   - data: mnist_sudoku
   - optim: adamw
   - logging: wandb
@@ -15,7 +15,8 @@ run:
   output_dir: ${hydra:run.dir}
 
 model:
-  diffusion_batch_mul: 1
+  generator:
+    diffusion_batch_mul: 1
 
 generator_checkpoint: ??? #outputs/2025-11-07/00-08-21/checkpoints/checkpoint_step_250000.pt
 freeze_generator: true
@@ -28,9 +29,13 @@ logging:
 trainer:
   batch_size: 6
   eval_batch_size: 384
+  precision: fp32
+  policy_precision: bf16
+  generator_precision: bf16
   compile_policy: false
   online_encoding: true
   eval_interval: 500
+  log_generator_logprob_heatmaps: false
   eval_metrics: 
     accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
     fid: false
@@ -40,7 +45,7 @@ grpo:
   total_updates: 50000
   grpo_epochs: 1
   minibatch_size: 384 
-  group_size: 32
+  group_size: 48
   adv_norm_eps: 1e-5
   outcome_coef: 1.
   process_coef: 0.
@@ -48,7 +53,7 @@ grpo:
   lr: 1e-5
   clip_coef: 0.2
   gamma: 1.
-  entropy_coef: 0.02
+  entropy_coef: 0.005
   max_grad_norm: 100
   log_interval: 10
   debug_cache_compare: false
@@ -61,10 +66,14 @@ dataloader:
 
 qualitative:
   enabled: true
-  interval: ${grpo.log_interval}
+  interval: 500
   num_samples: 1
   sample_mode: greedy
   fps: 4.0
+  log_policy_sequence: true
+  log_policy_sequence_table: true
+  highlight_rule_violations: true
+  policy_sequence_max_steps: 0
   dir: ${run.output_dir}/qualitative
 
 # expose frequently used fields
@@ -73,7 +82,7 @@ image_size: ${env.image_size}
 patch_size: ${env.patch_size}
 dim_latent: ${model.dim_latent}
 n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.num_diffusion_steps}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
 img_chs: ${model.img_chs}
 batch_size: ${trainer.batch_size}
 device: ${run.device}

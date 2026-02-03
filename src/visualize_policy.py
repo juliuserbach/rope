@@ -15,6 +15,7 @@ from pathlib import Path
 def _visualize_sudoku_heatmap(
     values: Tensor,
     given_mask: Tensor,
+    unavailable_mask: Optional[Tensor],
     gt_digits: Optional[Tensor],
     save_path: Optional[str],
     title: str,
@@ -31,10 +32,16 @@ def _visualize_sudoku_heatmap(
     value_format: str,
 ) -> plt.Figure:
     values_sample = values[batch_idx].detach().cpu()  # (N_patches,)
-    given = given_mask[batch_idx].detach().cpu()  # (N_patches,)
+    given = given_mask[batch_idx].detach().cpu().to(torch.bool)  # (N_patches,)
+    unavailable = (
+        unavailable_mask[batch_idx].detach().cpu().to(torch.bool)
+        if unavailable_mask is not None
+        else given
+    )
 
     values_grid = values_sample.view(grid_size, grid_size).numpy()
     given_grid = given.view(grid_size, grid_size).numpy()
+    unavailable_grid = unavailable.view(grid_size, grid_size).numpy()
 
     digits_grid = None
     if gt_digits is not None:
@@ -45,7 +52,7 @@ def _visualize_sudoku_heatmap(
 
     fig, ax = plt.subplots(figsize=figsize)
 
-    masked_values = np.ma.masked_where(given_grid, values_grid)
+    masked_values = np.ma.masked_where(unavailable_grid, values_grid)
     if vmin is None:
         vmin = float(masked_values.min()) if masked_values.count() else float(values_grid.min())
     if vmax is None:
@@ -54,7 +61,9 @@ def _visualize_sudoku_heatmap(
         vmin -= 1.0
         vmax += 1.0
 
-    im = ax.imshow(masked_values, cmap=cmap, interpolation='nearest',
+    cmap_obj = plt.cm.get_cmap(cmap).copy()
+    cmap_obj.set_bad(color="lightgray")
+    im = ax.imshow(masked_values, cmap=cmap_obj, interpolation='nearest',
                    norm=Normalize(vmin=vmin, vmax=vmax))
 
     if show_colorbar:
@@ -92,12 +101,30 @@ def _visualize_sudoku_heatmap(
 
     ax.set_title(title, fontsize=14, fontweight='bold', pad=20)
 
-    given_patch = mpatches.Patch(facecolor='white', edgecolor='black',
-                                  linewidth=2, label='Given cells')
-    value_patch = mpatches.Patch(facecolor=plt.cm.get_cmap(cmap)(0.7),
-                                 label=legend_label)
-    ax.legend(handles=[given_patch, value_patch], loc='upper left',
-             bbox_to_anchor=(0, -0.05), ncol=2, fontsize=10)
+    given_patch = mpatches.Patch(
+        facecolor='white', edgecolor='black', linewidth=2, label='Given cells'
+    )
+    value_patch = mpatches.Patch(
+        facecolor=plt.cm.get_cmap(cmap)(0.7), label=legend_label
+    )
+    legend_handles = [given_patch, value_patch]
+    has_extra_unavailable = bool(
+        np.any(np.logical_and(unavailable_grid, np.logical_not(given_grid)))
+    )
+    if has_extra_unavailable:
+        unavailable_patch = mpatches.Patch(
+            facecolor='lightgray',
+            edgecolor='none',
+            label='Unavailable cells',
+        )
+        legend_handles.insert(1, unavailable_patch)
+    ax.legend(
+        handles=legend_handles,
+        loc='upper left',
+        bbox_to_anchor=(0, -0.05),
+        ncol=len(legend_handles),
+        fontsize=10,
+    )
 
     plt.tight_layout()
 
@@ -112,6 +139,7 @@ def _visualize_sudoku_heatmap(
 def visualize_sudoku_policy_heatmap(
     policy_probs: Tensor,
     given_mask: Tensor,
+    unavailable_mask: Optional[Tensor] = None,
     gt_digits: Optional[Tensor] = None,
     save_path: Optional[str] = None,
     title: str = "Policy Probability Heatmap (First Iteration)",
@@ -127,6 +155,8 @@ def visualize_sudoku_policy_heatmap(
     Args:
         policy_probs: Policy action probabilities (B, N_patches) where N_patches = grid_size^2
         given_mask: Boolean mask indicating which cells are givens (B, N_patches)
+        unavailable_mask: Optional mask for cells that should be hidden from the heatmap
+                         (e.g. givens + already-filled cells at a sampled timestep)
         gt_digits: Optional ground truth digits (B, grid_size, grid_size) or (B, N_patches)
                    Values should be 1-9 for digits, 0 for empty
         save_path: Optional path to save the figure
@@ -143,6 +173,7 @@ def visualize_sudoku_policy_heatmap(
     return _visualize_sudoku_heatmap(
         values=policy_probs,
         given_mask=given_mask,
+        unavailable_mask=unavailable_mask,
         gt_digits=gt_digits,
         save_path=save_path,
         title=title,
@@ -163,6 +194,7 @@ def visualize_sudoku_policy_heatmap(
 def visualize_sudoku_value_heatmap(
     values: Tensor,
     given_mask: Tensor,
+    unavailable_mask: Optional[Tensor] = None,
     gt_digits: Optional[Tensor] = None,
     save_path: Optional[str] = None,
     title: str = "Heatmap",
@@ -184,6 +216,7 @@ def visualize_sudoku_value_heatmap(
     return _visualize_sudoku_heatmap(
         values=values,
         given_mask=given_mask,
+        unavailable_mask=unavailable_mask,
         gt_digits=gt_digits,
         save_path=save_path,
         title=title,
