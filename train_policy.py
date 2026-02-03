@@ -42,7 +42,7 @@ from src.visualize_policy import (
     visualize_sudoku_value_heatmap,
 )
 from src.logging_utils import log_gradients_to_wandb
-from src.utils import decode, prefill_sudoku_history
+from src.utils import decode, get_vae_scale_factor, prefill_sudoku_history
 from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
 from data.dataset_wrappers import OverfitSingleSampleDataset
@@ -142,6 +142,7 @@ def build_dataloader(
 
     if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
         dataset = instantiate(split_cfg.dataset)
+        is_iterable_dataset = isinstance(dataset, torch.utils.data.IterableDataset)
         if overfit_enabled and split in overfit_splits:
             min_length = batch_size
             if distributed and split == "train":
@@ -173,7 +174,7 @@ def build_dataloader(
             loader_kwargs["collate_fn"] = collate_fn
 
         loader_kwargs.setdefault("batch_size", batch_size)
-        if distributed and split == "train":
+        if distributed and split == "train" and not is_iterable_dataset:
             sampler = DistributedSampler(
                 dataset,
                 num_replicas=world_size,
@@ -184,7 +185,10 @@ def build_dataloader(
             loader_kwargs["sampler"] = sampler
             loader_kwargs["shuffle"] = False
         else:
-            loader_kwargs.setdefault("shuffle", not (overfit_enabled and split in overfit_splits))
+            if not is_iterable_dataset:
+                loader_kwargs.setdefault("shuffle", not (overfit_enabled and split in overfit_splits))
+            else:
+                loader_kwargs.pop("shuffle", None)
         loader_kwargs.setdefault("drop_last", True)
         loader_kwargs.setdefault("num_workers", num_workers)
         loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
@@ -192,6 +196,8 @@ def build_dataloader(
         if resolved_workers > 0:
             loader_kwargs.setdefault("persistent_workers", True)
             loader_kwargs.setdefault("prefetch_factor", 2)
+        if is_iterable_dataset and "sampler" in loader_kwargs:
+            raise ValueError("IterableDataset does not support an external sampler.")
         return DataLoader(dataset, **loader_kwargs)
 
     # Legacy fallback
@@ -2550,7 +2556,7 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        vae_scale_factor = vae.scale_factor
+        vae_scale_factor = get_vae_scale_factor(vae, default=1.0)
     # Pass the Hydra environment config directly to Environment. This keeps
     # the original config structure (with OmegaConf features) and avoids
     # constructing an ad-hoc SimpleNamespace which caused confusion.
@@ -2566,18 +2572,10 @@ def main(cfg: DictConfig) -> None:
         image_size=image_size,
         online_encode=online_encoding,
     )
-    generator_env = env
-    if generator_dataloader is not dataloader:
-        generator_env = Environment(
-            generator=generator,
-            dataloader=generator_dataloader,
-            vae=vae,
-            config=env_config,
-            device=device,
-            patch_size=patch_size,
-            image_size=image_size,
-            online_encode=online_encoding,
-        )
+    prefill_mode = getattr(env, "prefill_mode", "sudoku")
+    given_ratio_cfg = getattr(cfg.env, "given_ratio", None)
+    if given_ratio_cfg is not None:
+        given_ratio_cfg = float(given_ratio_cfg)
 
     policy_target = str(getattr(cfg.policy, "_target_", ""))
     if policy_target.endswith("GreedySudokuPlanner"):
@@ -2888,6 +2886,14 @@ def main(cfg: DictConfig) -> None:
         else:
             tic = time.time()
         # sample given ratios according to a schedule from 0.8 to 0.25
+        if prefill_mode != "sudoku":
+            given_ratio = 0.0
+        elif given_ratio_cfg is not None:
+            given_ratio = given_ratio_cfg
+        else:
+            given_ratio = (
+                0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
+            )
         given_ratio = (
             0.0  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
         )

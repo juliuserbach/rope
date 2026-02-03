@@ -1,11 +1,12 @@
 defaults:
   - trainer: policy
-  - model: generator
-  - data: mnist
+  - model: ffhq256
+  - data: ffhq256_wds
   - optim: adamw
   - logging: wandb
   - env: base
-  - policy: decoder
+  - policy: ffhq_policy
+  - vae: kl16
   - _self_
 
 run:
@@ -18,16 +19,29 @@ freeze_generator: true
 
 save_policy: 
 
+trainer:
+  batch_size: 8
+  eval_batch_size: 128
+  compile_policy: false
+  online_encoding: false
+  eval_interval: 500
+  eval_metrics: 
+    fid: true
+    inception_score: true
+
 grpo:
-  total_updates: 1000
-  grpo_epochs: 4
+  total_updates: 100000
+  grpo_epochs: 1
   minibatch_size: 128
-  group_size: 8
+  group_size: 16
   adv_norm_eps: 1e-5
-  lr: 3e-4
+  outcome_coef: 1.0
+  process_coef: 0.0
+  outcome_terminal_only: false
+  lr: 1e-5
   clip_coef: 0.5
   gamma: 1.
-  entropy_coef: 0.01
+  entropy_coef: 0.02
   max_grad_norm: 0.5
   log_interval: 10
 

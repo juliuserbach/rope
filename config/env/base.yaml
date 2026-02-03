@@ -2,8 +2,10 @@ image_size: ${model.img_size}
 patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
+pointer_d: 64
 teacher_forcing: false
 terminate_on_invalid: false
+prefill: sudoku
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
 givens:

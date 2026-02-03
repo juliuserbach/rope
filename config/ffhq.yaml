@@ -1,7 +1,7 @@
 defaults:
   - trainer: base
   - model: ffhq256
-  - data: ffhq256
+  - data: ffhq256_wds
   - optim: adamw
   - logging: wandb
   - env: base
@@ -23,6 +23,9 @@ eval_metrics:
 
 logging:
   name: ffhq
+
+env:
+  prefill: none
 
 # expose frequently used fields at the root for legacy modules
 img_size: ${model.img_size}
