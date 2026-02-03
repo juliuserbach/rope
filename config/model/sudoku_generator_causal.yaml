@@ -34,7 +34,7 @@ generator:
   dim_latent: ${..dim_latent}
   dim_patch: ???
   positional_embedding: sinusoidal
-  num_diffusion_steps: 10
+  num_diffusion_steps: 12
   diffusion_width: 1024
   diffusion_depth: 3
   diffusion_batch_mul: 4

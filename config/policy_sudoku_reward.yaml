@@ -1,0 +1,91 @@
+defaults:
+  - trainer: policy
+  - model: sudoku_generator_causal
+  - data: mnist_sudoku
+  - optim: adamw
+  - logging: wandb
+  - env: sudoku_reward
+  - policy: sudoku_policy
+  - vae: sudoku_vae
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+model:
+  generator:
+    diffusion_batch_mul: 1
+
+generator_checkpoint: ??? #outputs/2025-11-07/00-08-21/checkpoints/checkpoint_step_250000.pt
+freeze_generator: true
+
+save_policy: 
+
+logging:
+  name: sudoku_policy_run
+
+trainer:
+  batch_size: 6
+  eval_batch_size: 384
+  precision: fp32
+  policy_precision: bf16
+  generator_precision: bf16
+  compile_policy: false
+  online_encoding: true
+  eval_interval: 100
+  log_generator_logprob_heatmaps: false
+  eval_metrics: 
+    accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+    fid: false
+    inception_score: false
+
+grpo:
+  total_updates: 50000
+  grpo_epochs: 1
+  minibatch_size: 384 
+  group_size: 48
+  adv_norm_eps: 1e-5
+  outcome_coef: 0.
+  process_coef: 1.
+  outcome_terminal_only: false
+  lr: 1e-5
+  clip_coef: 0.2
+  gamma: 1.
+  entropy_coef: 0.005
+  max_grad_norm: 100
+  log_interval: 10
+  debug_cache_compare: false
+
+# env:
+#   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+
+dataloader:
+  num_workers: ${trainer.num_workers}
+
+qualitative:
+  enabled: true
+  interval: 100
+  num_samples: 1
+  sample_mode: greedy
+  fps: 4.0
+  log_policy_sequence: true
+  log_policy_sequence_table: true
+  highlight_rule_violations: true
+  policy_sequence_max_steps: 0
+  dir: ${run.output_dir}/qualitative
+
+# expose frequently used fields
+img_size: ${model.img_size}
+image_size: ${env.image_size}
+patch_size: ${env.patch_size}
+dim_latent: ${model.dim_latent}
+n_classes: ${model.n_classes}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
+img_chs: ${model.img_chs}
+batch_size: ${trainer.batch_size}
+device: ${run.device}
+latent: ${env.latent}
+use_lpips: ${env.use_lpips}
+pointer_d: ${policy.pointer_d}

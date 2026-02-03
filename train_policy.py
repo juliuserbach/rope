@@ -12,11 +12,13 @@ import os
 import math
 import random
 import inspect
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize
+from matplotlib.patches import Rectangle
 import hydra
 from hydra.utils import get_class, instantiate, to_absolute_path
 from omegaconf import DictConfig, OmegaConf
@@ -54,6 +56,13 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
+    precision = (precision or "fp32").lower()
+    if device.type == "cuda" and precision in {"bf16", "bfloat16"}:
+        return lambda: torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return nullcontext
 
 
 def setup_distributed() -> Tuple[bool, int, int, int]:
@@ -795,7 +804,12 @@ def render_policy_rollout(
     online_encoding: bool = False,
     given_sudoku_numbers: Optional[int] = None,
     givens_batch: Optional[Tuple[Tensor, Optional[Tensor]]] = None,
-) -> Tuple[Tensor, Optional[Tensor], Optional[Dict[str, Dict[str, Any]]]]:
+) -> Tuple[
+    Tensor,
+    Optional[Tensor],
+    Optional[Dict[str, Dict[str, Any]]],
+    Optional[Dict[str, Tensor]],
+]:
     combo = CombinedGenerator(planner=policy, generator=generator)
     device = combo.device
     labels = labels.to(device=device, dtype=torch.long)
@@ -844,6 +858,20 @@ def render_policy_rollout(
         )
 
     prefill_state, prefill_canvas = _prepare_prefill_state()
+    rollout_given_mask: Optional[Tensor] = None
+    rollout_solution_digits: Optional[Tensor] = None
+    if prefill_state is not None:
+        rollout_given_mask = prefill_state[3].logical_not()
+    if givens_batch is not None:
+        _, givens_digits = givens_batch
+        if torch.is_tensor(givens_digits) and givens_digits.dim() >= 2:
+            digits_src = givens_digits
+            if digits_src.size(0) < batch_size:
+                repeats = math.ceil(batch_size / max(digits_src.size(0), 1))
+                digits_src = digits_src.repeat(repeats, *([1] * (digits_src.dim() - 1)))
+            rollout_solution_digits = digits_src[:batch_size].to(
+                device=device, dtype=torch.long
+            )
 
     with torch.no_grad():
         images, _, steps, attention_records = combo.sample(
@@ -862,6 +890,7 @@ def render_policy_rollout(
         generator.train()
 
     frame_stack: Optional[Tensor] = None
+    rollout_viz: Optional[Dict[str, Tensor]] = None
     if steps:
         if prefill_canvas is not None:
             generated_patches = prefill_canvas.clone()
@@ -876,11 +905,37 @@ def render_policy_rollout(
                 )
                 * 0.5
             )
+        if prefill_state is not None:
+            available_mask = prefill_state[3].to(device=device, dtype=torch.bool).clone()
+        else:
+            available_mask = torch.ones(
+                batch_size,
+                combo.num_patches,
+                device=device,
+                dtype=torch.bool,
+            )
         frames: List[Tensor] = []
+        rollout_frames: List[Tensor] = []
+        rollout_probs: List[Tensor] = []
+        rollout_available_masks: List[Tensor] = []
+        rollout_actions: List[Tensor] = []
         batch_indices = torch.arange(batch_size, device=device)
-        for indices, patches, _ in steps:
+        for indices, patches, dist in steps:
+            rollout_canvas = combo.generator.unpatchify(
+                generated_patches,
+                combo.patch_size,
+                combo.height,
+                combo.width,
+            )
+            rollout_vis_frame = _convert_for_display(rollout_canvas)
+            rollout_frames.append(rollout_vis_frame.detach().cpu())
+            rollout_probs.append(dist.probs.detach().cpu())
+            rollout_available_masks.append(available_mask.detach().cpu())
+            rollout_actions.append(indices.squeeze(-1).detach().cpu())
+
             flat_idx = indices.squeeze(-1)
             generated_patches[batch_indices, flat_idx] = patches.squeeze(1)
+            available_mask[batch_indices, flat_idx] = False
             frame = combo.generator.unpatchify(
                 generated_patches,
                 combo.patch_size,
@@ -891,9 +946,20 @@ def render_policy_rollout(
             frames.append(vis_frame.detach().cpu())
         if frames:
             frame_stack = torch.stack(frames, dim=0)
+        if rollout_frames:
+            rollout_viz = {
+                "partial_frames": torch.stack(rollout_frames, dim=0),
+                "policy_probs": torch.stack(rollout_probs, dim=0),
+                "available_masks": torch.stack(rollout_available_masks, dim=0),
+                "actions": torch.stack(rollout_actions, dim=0),
+            }
+            if rollout_given_mask is not None:
+                rollout_viz["given_mask"] = rollout_given_mask.detach().cpu()
+            if rollout_solution_digits is not None:
+                rollout_viz["solution_digits"] = rollout_solution_digits.detach().cpu()
 
     images = _convert_for_display(images).detach().cpu()
-    return images, frame_stack, attention_records
+    return images, frame_stack, attention_records, rollout_viz
 
 
 def save_animation(frames: Tensor, path: Path, fps: float) -> None:
@@ -912,6 +978,280 @@ def save_animation(frames: Tensor, path: Path, fps: float) -> None:
         duration=duration_ms,
         loop=0,
     )
+
+
+def _figure_to_image_tensor(fig: plt.Figure) -> Tensor:
+    fig.canvas.draw()
+    width, height = fig.canvas.get_width_height()
+    rgba = np.frombuffer(fig.canvas.buffer_rgba(), dtype=np.uint8).reshape(
+        height, width, 4
+    )
+    rgb = torch.from_numpy(rgba[..., :3].copy()).permute(2, 0, 1).to(torch.float32)
+    return rgb / 255.0
+
+
+def _draw_sudoku_axes_grid(
+    ax: Any,
+    grid_side: int,
+    *,
+    image_height: int,
+    image_width: int,
+) -> None:
+    cell_h = float(image_height) / float(grid_side)
+    cell_w = float(image_width) / float(grid_side)
+
+    minor_x = -0.5 + np.arange(grid_side + 1, dtype=np.float32) * cell_w
+    minor_y = -0.5 + np.arange(grid_side + 1, dtype=np.float32) * cell_h
+    ax.set_xticks(minor_x, minor=True)
+    ax.set_yticks(minor_y, minor=True)
+    ax.grid(which="minor", color="black", linestyle="-", linewidth=1.0)
+    if grid_side % 3 == 0:
+        major_step = 3 if grid_side == 9 else max(1, grid_side // 3)
+        major_cells = np.arange(0, grid_side + 1, major_step, dtype=np.float32)
+        ax.set_xticks(-0.5 + major_cells * cell_w, minor=False)
+        ax.set_yticks(-0.5 + major_cells * cell_h, minor=False)
+        ax.grid(which="major", color="black", linestyle="-", linewidth=2.0)
+    ax.set_xlim(-0.5, image_width - 0.5)
+    ax.set_ylim(image_height - 0.5, -0.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+
+def _build_rollout_composite_frame(
+    partial_frame: Tensor,
+    policy_probs: Tensor,
+    available_mask: Tensor,
+    *,
+    action_idx: int,
+    step_idx: int,
+    grid_side: int,
+    given_mask: Optional[Tensor] = None,
+    solution_digits: Optional[Tensor] = None,
+    sudoku_evaluator: Optional[Any] = None,
+) -> Tensor:
+    def _get_sudoku_evaluator_device(evaluator: Any) -> torch.device:
+        if getattr(evaluator, "uses_latent_classifier", False):
+            if getattr(evaluator, "latent_vae", None) is not None:
+                return next(evaluator.latent_vae.parameters()).device
+            if getattr(evaluator, "latent_classifier", None) is not None:
+                return next(evaluator.latent_classifier.parameters()).device
+        if getattr(evaluator, "classifier", None) is not None:
+            return next(evaluator.classifier.parameters()).device
+        return torch.device("cpu")
+
+    def _compute_violation_highlight_mask() -> Optional[Tensor]:
+        if sudoku_evaluator is None:
+            return None
+        try:
+            sample = frame[:1].unsqueeze(0).to(torch.float32).clamp(0.0, 1.0)
+            eval_device = _get_sudoku_evaluator_device(sudoku_evaluator)
+            pred_digits = sudoku_evaluator.classify_digits(sample.to(eval_device)).to(
+                "cpu", dtype=torch.long
+            )
+            observed_mask = (~available).view(1, grid_side, grid_side)
+            highlight = torch.zeros(
+                grid_side, grid_side, dtype=torch.bool, device=pred_digits.device
+            )
+            distance_fn = getattr(sudoku_evaluator, "_sudoku_distance_and_mask", None)
+            if callable(distance_fn):
+                _, invalid_mask, _ = distance_fn(
+                    pred_digits - 1, pred_mask=observed_mask.to(pred_digits.device)
+                )
+                highlight = invalid_mask.squeeze(0).to(torch.bool)
+
+            if given_mask is not None and solution_digits is not None:
+                given_grid = given_mask.detach().cpu().view(grid_side, grid_side).to(torch.bool)
+                pred_grid = pred_digits.squeeze(0).detach().cpu()
+                solution_grid = solution_digits.detach().cpu()
+                if solution_grid.ndim == 1:
+                    solution_grid = solution_grid.view(grid_side, grid_side)
+                wrong_given = given_grid & (pred_grid != solution_grid.to(pred_grid.dtype))
+                highlight = highlight.to("cpu") | wrong_given
+            return highlight.to("cpu")
+        except Exception:
+            return None
+
+    frame = partial_frame.detach().cpu().to(torch.float32).clamp(0.0, 1.0)
+    if frame.ndim != 3:
+        raise ValueError("Expected partial_frame with shape (C, H, W).")
+    if frame.shape[0] == 1:
+        frame_rgb = frame.repeat(3, 1, 1)
+    else:
+        frame_rgb = frame[:3]
+    frame_np = frame_rgb.permute(1, 2, 0).numpy()
+    img_h, img_w = int(frame_np.shape[0]), int(frame_np.shape[1])
+    cell_h = float(img_h) / float(grid_side)
+    cell_w = float(img_w) / float(grid_side)
+
+    probs = policy_probs.detach().cpu().to(torch.float32)
+    available = available_mask.detach().cpu().to(torch.bool)
+    if probs.ndim != 1 or available.ndim != 1:
+        raise ValueError("Expected per-step policy probs/mask with shape (N,).")
+    if probs.numel() != available.numel():
+        raise ValueError("Policy probs and available mask size mismatch.")
+
+    probs_grid = probs.view(grid_side, grid_side).numpy()
+    available_grid = available.view(grid_side, grid_side).numpy()
+    vmax = float(probs.max().item()) if probs.numel() > 0 else 1.0
+    if available.any():
+        vmax = float(probs[available].max().item())
+    vmax = max(vmax, 1e-8)
+
+    cmap_obj = plt.cm.get_cmap("YlOrRd")
+    norm = Normalize(vmin=0.0, vmax=vmax)
+    fig, ax = plt.subplots(1, 1, figsize=(4.6, 4.6), dpi=140)
+    ax.imshow(frame_np, interpolation="nearest")
+    ax.set_facecolor("white")
+
+    # Overlay policy probabilities only on not-yet-generated cells so decoded noise is hidden.
+    for row in range(grid_side):
+        for col in range(grid_side):
+            if not available_grid[row, col]:
+                continue
+            value = float(probs_grid[row, col])
+            color = cmap_obj(norm(value))
+            ax.add_patch(
+                Rectangle(
+                    (col * cell_w - 0.5, row * cell_h - 0.5),
+                    cell_w,
+                    cell_h,
+                    facecolor=color,
+                    edgecolor="none",
+                    alpha=0.95,
+                )
+            )
+
+    generated_count = int((~available).sum().item())
+    total_count = int(available.numel())
+    _draw_sudoku_axes_grid(
+        ax,
+        grid_side=grid_side,
+        image_height=img_h,
+        image_width=img_w,
+    )
+
+    violation_mask = _compute_violation_highlight_mask()
+    if violation_mask is not None:
+        rows, cols = torch.nonzero(violation_mask, as_tuple=True)
+        for row, col in zip(rows.tolist(), cols.tolist()):
+            ax.add_patch(
+                Rectangle(
+                    (col * cell_w - 0.5, row * cell_h - 0.5),
+                    cell_w,
+                    cell_h,
+                    fill=False,
+                    edgecolor="red",
+                    linewidth=2.4,
+                )
+            )
+
+    row = int(action_idx // grid_side)
+    col = int(action_idx % grid_side)
+    ax.add_patch(
+        Rectangle(
+            (col * cell_w - 0.5, row * cell_h - 0.5),
+            cell_w,
+            cell_h,
+            fill=False,
+            edgecolor="deepskyblue",
+            linewidth=2.5,
+        )
+    )
+    ax.set_title(
+        (
+            f"Step {step_idx:02d} | generated {generated_count}/{total_count} | "
+            f"action ({row}, {col})"
+        ),
+        fontsize=10,
+    )
+
+    sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap_obj)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, fraction=0.046, pad=0.04)
+    cbar.ax.tick_params(labelsize=8)
+    cbar.set_label("Policy prob (unfilled cells)", fontsize=8)
+
+    fig.tight_layout()
+    composite = _figure_to_image_tensor(fig)
+    plt.close(fig)
+    return composite
+
+
+def build_rollout_policy_sequence_artifacts(
+    rollout_viz: Optional[Dict[str, Tensor]],
+    *,
+    sample_idx: int,
+    grid_side: int,
+    max_steps: int = 0,
+    include_table: bool = True,
+    sudoku_evaluator: Optional[Any] = None,
+    highlight_rule_violations: bool = False,
+) -> Tuple[Optional[Tensor], Optional[Any]]:
+    if rollout_viz is None:
+        return None, None
+
+    partial_frames = rollout_viz.get("partial_frames")
+    policy_probs = rollout_viz.get("policy_probs")
+    available_masks = rollout_viz.get("available_masks")
+    actions = rollout_viz.get("actions")
+    given_masks = rollout_viz.get("given_mask")
+    solution_digits_all = rollout_viz.get("solution_digits")
+    if (
+        partial_frames is None
+        or policy_probs is None
+        or available_masks is None
+        or actions is None
+    ):
+        return None, None
+    if partial_frames.shape[0] == 0 or sample_idx >= partial_frames.shape[1]:
+        return None, None
+
+    total_steps = int(partial_frames.shape[0])
+    if max_steps > 0:
+        total_steps = min(total_steps, int(max_steps))
+
+    table = (
+        wandb.Table(columns=["step", "chosen_cell", "composite"])
+        if include_table
+        else None
+    )
+    composite_frames: List[Tensor] = []
+    for step_idx in range(total_steps):
+        action_idx = int(actions[step_idx, sample_idx].item())
+        given_mask_sample = (
+            given_masks[sample_idx]
+            if given_masks is not None and sample_idx < given_masks.shape[0]
+            else None
+        )
+        solution_digits_sample = (
+            solution_digits_all[sample_idx]
+            if solution_digits_all is not None and sample_idx < solution_digits_all.shape[0]
+            else None
+        )
+        frame = _build_rollout_composite_frame(
+            partial_frame=partial_frames[step_idx, sample_idx],
+            policy_probs=policy_probs[step_idx, sample_idx],
+            available_mask=available_masks[step_idx, sample_idx],
+            action_idx=action_idx,
+            step_idx=step_idx,
+            grid_side=grid_side,
+            given_mask=given_mask_sample,
+            solution_digits=solution_digits_sample,
+            sudoku_evaluator=sudoku_evaluator if highlight_rule_violations else None,
+        )
+        composite_frames.append(frame)
+        if table is not None:
+            row = int(action_idx // grid_side)
+            col = int(action_idx % grid_side)
+            table.add_data(
+                step_idx,
+                f"({row}, {col})",
+                wandb.Image(frame, caption=f"step {step_idx:02d}"),
+            )
+
+    if not composite_frames:
+        return None, table
+    return torch.stack(composite_frames, dim=0), table
 
 
 def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
@@ -1076,6 +1416,10 @@ def collect_episode(
     device: torch.device,
     given_ratio: float = 0.0,
     group_size: int = 1,
+    *,
+    policy_amp_context: Callable[[], Any] | None = None,
+    generator_amp_context: Callable[[], Any] | None = None,
+    store_step_states: bool = True,
 ) -> Dict[str, Any]:
 
     # Reset environment
@@ -1112,6 +1456,8 @@ def collect_episode(
     init_cache = getattr(policy, "init_kv_cache", None)
     if callable(init_cache):
         policy_cache = init_cache()
+    policy_context_factory = policy_amp_context or nullcontext
+    generator_context_factory = generator_amp_context or nullcontext
 
     # trajectory storage
     histories: List[Tensor] = []
@@ -1144,22 +1490,24 @@ def collect_episode(
         active_mask = ~done_mask
 
         # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
-        histories.append(history.detach().clone())
-        history_indices.append(history_idx.detach().clone())
+        if store_step_states:
+            histories.append(history.detach().clone())
+            history_indices.append(history_idx.detach().clone())
         masks.append(mask.detach().clone())
         active_masks.append(active_mask.detach().clone())
-        if history_mask is not None:
+        if store_step_states and history_mask is not None:
             history_masks.append(history_mask.detach().clone())
-        if condition is not None:
+        if store_step_states and condition is not None:
             conditions.append(condition.detach().clone())
 
-        policy_out = policy(
-            history,
-            history_idx,
-            mask,
-            condition,
-            cache=policy_cache,
-        )
+        with policy_context_factory():
+            policy_out = policy(
+                history,
+                history_idx,
+                mask,
+                condition,
+                cache=policy_cache,
+            )
 
         if isinstance(policy_out, tuple):
             dist = policy_out[0]
@@ -1167,8 +1515,9 @@ def collect_episode(
             dist = policy_out
         action = dist.sample()  # (B, dim_patch)
         log_prob = dist.log_prob(action)  # (B,)
-        
-        next_state, reward, done, _ = env.step(state, action, t)
+
+        with generator_context_factory():
+            next_state, reward, done, _ = env.step(state, action, t)
         step_log_prob_sample_var = next_state.get("log_prob_sample_var")
         if step_log_prob_sample_var is not None:
             log_prob_sample_vars.append(step_log_prob_sample_var.detach())
@@ -1185,9 +1534,6 @@ def collect_episode(
         state = next_state
 
     trajectory = {
-        "histories": histories,
-        "history_idx": history_indices,
-        "history_masks": history_masks,
         "masks": masks,
         "active": torch.stack(active_masks),  # (T, B) active before each action
         "actions": torch.stack(actions),  # (T, B)
@@ -1197,11 +1543,15 @@ def collect_episode(
         "valids": torch.stack(valids),  # (T, B) validity after each action
         "init_state": init_state,
     }
+    if store_step_states:
+        trajectory["histories"] = histories
+        trajectory["history_idx"] = history_indices
+        trajectory["history_masks"] = history_masks
     if log_prob_sample_vars:
         trajectory["log_prob_sample_var"] = torch.stack(log_prob_sample_vars)
     if log_prob_mean_vars:
         trajectory["log_prob_mean_var"] = torch.stack(log_prob_mean_vars)
-    if conditions:
+    if store_step_states and conditions:
         trajectory["conditions"] = torch.stack(conditions)
     final_history = state.get("history")
     final_history_idx = state.get("history_idx")
@@ -1396,6 +1746,9 @@ def collect_teacher_forced_trajectory(
     env: Environment,
     policy: PointerPlanner,
     trajectory: Dict[str, Any],
+    *,
+    policy_amp_context: Callable[[], Any] | None = None,
+    generator_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, Any]:
     init_state = trajectory.get("init_state", {})
     if not init_state:
@@ -1408,6 +1761,8 @@ def collect_teacher_forced_trajectory(
     init_cache = getattr(policy, "init_kv_cache", None)
     if callable(init_cache):
         policy_cache = init_cache()
+    policy_context_factory = policy_amp_context or nullcontext
+    generator_context_factory = generator_amp_context or nullcontext
 
     with torch.no_grad():
         for t in range(start_t, env.seq_len):
@@ -1417,17 +1772,19 @@ def collect_teacher_forced_trajectory(
             condition = state.get("condition")
             history_mask = state.get("history_mask")
 
-            policy_out = policy(
-                history,
-                history_idx,
-                mask,
-                condition,
-                cache=policy_cache,
-                history_mask=history_mask,
-            )
+            with policy_context_factory():
+                policy_out = policy(
+                    history,
+                    history_idx,
+                    mask,
+                    condition,
+                    cache=policy_cache,
+                    history_mask=history_mask,
+                )
             dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
             action = dist.sample()
-            next_state, _, _, _ = env.step(state, action, t, fast_rollout=True)
+            with generator_context_factory():
+                next_state, _, _, _ = env.step(state, action, t, fast_rollout=True)
             state = next_state
 
     tf_trajectory: Dict[str, Any] = {
@@ -1449,6 +1806,8 @@ def greedy_success_rate(
     *,
     init_state: Dict[str, Any],
     start_t: int,
+    policy_amp_context: Callable[[], Any] | None = None,
+    generator_amp_context: Callable[[], Any] | None = None,
 ) -> float:
     state: Dict[str, Any] = {
         "history": init_state["history"].detach().clone(),
@@ -1483,6 +1842,8 @@ def greedy_success_rate(
     init_cache = getattr(policy, "init_kv_cache", None)
     if callable(init_cache):
         policy_cache = init_cache()
+    policy_context_factory = policy_amp_context or nullcontext
+    generator_context_factory = generator_amp_context or nullcontext
 
     was_training = policy.training
     policy.eval()
@@ -1494,17 +1855,19 @@ def greedy_success_rate(
             condition = state.get("condition")
             history_mask = state.get("history_mask")
 
-            policy_out = policy(
-                history,
-                history_idx,
-                mask,
-                condition,
-                cache=policy_cache,
-                history_mask=history_mask,
-            )
+            with policy_context_factory():
+                policy_out = policy(
+                    history,
+                    history_idx,
+                    mask,
+                    condition,
+                    cache=policy_cache,
+                    history_mask=history_mask,
+                )
             dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
             action = torch.argmax(dist.logits, dim=-1)
-            next_state, _, _, _ = env.step(state, action, t)
+            with generator_context_factory():
+                next_state, _, _, _ = env.step(state, action, t)
             state = next_state
     finally:
         if was_training:
@@ -1633,6 +1996,8 @@ def grpo_update(
     advantages: Tensor,
     grpo_cfg: DictConfig,
     dim_patch: int,
+    *,
+    policy_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, float]:
     actions: Tensor = trajectory["actions"]  # (T, B)
     old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
@@ -1710,12 +2075,24 @@ def grpo_update(
 
     def compute_logits() -> Tensor:
         if hasattr(base_policy, "sequence_logits"):
-            logits_seq = base_policy.sequence_logits(
-                history_full,
-                history_idx_full,
-                condition,
-                history_mask=history_mask_full,
-            )
+            try:
+                logits_seq = policy(
+                    history_full,
+                    history_idx_full,
+                    candidate_masks[-1],
+                    condition,
+                    history_mask=history_mask_full,
+                    return_sequence_logits=True,
+                )
+            except TypeError as exc:
+                if "return_sequence_logits" not in str(exc):
+                    raise
+                logits_seq = base_policy.sequence_logits(
+                    history_full,
+                    history_idx_full,
+                    condition,
+                    history_mask=history_mask_full,
+                )
             if logits_seq.ndim != 3:
                 raise ValueError("sequence_logits must return (B, T, N) logits.")
             if logits_seq.shape[1] < T:
@@ -1742,7 +2119,7 @@ def grpo_update(
             if conditions_steps is not None and conditions_steps.numel() > 0:
                 condition_t = conditions_steps[t].to(device=device, dtype=torch.long)
 
-            policy_out = base_policy(
+            policy_out = policy(
                 history_t,
                 history_idx_t,
                 cand_mask_t,
@@ -1774,9 +2151,12 @@ def grpo_update(
     approx_kl_last = 0.0
     clipfrac_last = 0.0
     updates_done = 0
+    context_factory = policy_amp_context or nullcontext
 
     for step_idx in range(num_grpo_steps):
-        logits = compute_logits()
+        with context_factory():
+            logits = compute_logits()
+        logits = logits.float()
         if logits.shape[0] != candidate_masks.shape[0]:
             raise ValueError("Candidate masks do not align with sequence logits.")
 
@@ -1870,6 +2250,8 @@ def generator_update(
     policy: Optional[PointerPlanner] = None,
     use_teacher_forcing: bool = False,
     max_grad_norm: Optional[float] = None,
+    policy_amp_context: Callable[[], Any] | None = None,
+    generator_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, float]:
     stats = {"generator_loss": 0.0, "updates": 0}
     if optimiser is None:
@@ -1879,7 +2261,13 @@ def generator_update(
         if env is None or policy is None:
             return stats
         with _temporary_teacher_forcing(env, True):
-            tf_trajectory = collect_teacher_forced_trajectory(env, policy, trajectory)
+            tf_trajectory = collect_teacher_forced_trajectory(
+                env,
+                policy,
+                trajectory,
+                policy_amp_context=policy_amp_context,
+                generator_amp_context=generator_amp_context,
+            )
         if tf_trajectory:
             trajectory = tf_trajectory
 
@@ -1959,7 +2347,17 @@ def generator_update(
     base_generator = generator.module if hasattr(generator, "module") else generator
     if _supports_deterministic_loss(base_generator):
         train_step_kwargs["deterministic_loss"] = False
-    loss_seq = base_generator.train_step(**train_step_kwargs)
+    context_factory = generator_amp_context or nullcontext
+    forward_train_kwargs = dict(train_step_kwargs)
+    forward_train_kwargs["return_train_loss"] = True
+    with context_factory():
+        try:
+            loss_seq = generator(**forward_train_kwargs)
+        except TypeError as exc:
+            if "return_train_loss" not in str(exc):
+                raise
+            loss_seq = base_generator.train_step(**train_step_kwargs)
+    loss_seq = loss_seq.float()
     if not torch.isfinite(loss_seq).all():
         print("[Warning] Generator loss sequence is non-finite; skipping update.")
         return stats
@@ -2006,6 +2404,20 @@ def main(cfg: DictConfig) -> None:
         torch.backends.cudnn.allow_tf32 = True
         if hasattr(torch, "set_float32_matmul_precision"):
             torch.set_float32_matmul_precision("high")
+    default_precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
+    policy_precision = str(
+        getattr(cfg.trainer, "policy_precision", default_precision)
+    ).lower()
+    generator_precision = str(
+        getattr(cfg.trainer, "generator_precision", default_precision)
+    ).lower()
+    policy_amp_context = make_amp_context(device, policy_precision)
+    generator_amp_context = make_amp_context(device, generator_precision)
+    if is_rank0(rank):
+        print(
+            f"[Precision] policy={policy_precision}, generator={generator_precision} "
+            f"(default={default_precision}) on device={device.type}."
+        )
 
     set_seed(int(cfg.run.seed) + rank)
 
@@ -2353,22 +2765,51 @@ def main(cfg: DictConfig) -> None:
 
     qual_cfg = cfg.qualitative
     qual_enabled = bool(qual_cfg and qual_cfg.get("enabled", True))
+    qual_sudoku_evaluator: Optional[Any] = None
     if qual_enabled:
         qual_interval = max(1, int(qual_cfg.get("interval", log_interval)))
         qual_num = max(1, int(qual_cfg.get("num_samples", 1)))
         qual_mode = str(qual_cfg.get("sample_mode", "greedy"))
         qual_fps = float(qual_cfg.get("fps", 4.0))
+        qual_log_policy_sequence = bool(qual_cfg.get("log_policy_sequence", False))
+        qual_log_policy_sequence_table = bool(
+            qual_cfg.get("log_policy_sequence_table", True)
+        )
+        qual_policy_sequence_max_steps = max(
+            0, int(qual_cfg.get("policy_sequence_max_steps", 0))
+        )
+        qual_highlight_rule_violations = bool(
+            qual_cfg.get("highlight_rule_violations", True)
+        )
         qual_dir = Path(
             to_absolute_path(
                 str(qual_cfg.get("dir", Path(cfg.run.output_dir) / "qualitative"))
             )
         )
         qual_dir.mkdir(parents=True, exist_ok=True)
+        if qual_highlight_rule_violations:
+            classifier_path = getattr(cfg.env, "classifier_path", None)
+            if classifier_path:
+                try:
+                    qual_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+                        str(classifier_path),
+                        device=device,
+                    )
+                except Exception as exc:
+                    print(
+                        "[Qualitative] Failed to initialize Sudoku evaluator for rule "
+                        f"highlights: {exc}"
+                    )
+                    qual_sudoku_evaluator = None
     else:
         qual_interval = 0
         qual_num = 0
         qual_mode = "greedy"
         qual_fps = 4.0
+        qual_log_policy_sequence = False
+        qual_log_policy_sequence_table = False
+        qual_policy_sequence_max_steps = 0
+        qual_highlight_rule_violations = False
         qual_dir = None
 
     grad_logging_cfg = cfg.trainer.gradient_logging
@@ -2425,6 +2866,8 @@ def main(cfg: DictConfig) -> None:
         if log_logprob_by_step
         else 0
     )
+    policy_module = policy.module if hasattr(policy, "module") else policy
+    policy_has_sequence_logits = hasattr(policy_module, "sequence_logits")
 
     for update_idx in range(start_update, total_updates + 1):
         policy_viz_fig = None  # Initialize visualization figure for this iteration
@@ -2452,11 +2895,37 @@ def main(cfg: DictConfig) -> None:
                 0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
             )
         given_ratio = (
-            0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
+            0.0  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
+        )
+        want_policy_viz = bool(
+            log_policy_heatmaps
+            and (update_idx % policy_viz_interval == 0 or update_idx == 1)
+        )
+        want_generator_viz = bool(
+            log_generator_logprob_heatmaps
+            and (update_idx % policy_viz_interval == 0 or update_idx == 1)
+        )
+        want_signal_noise = bool(
+            signal_noise_enabled
+            and (update_idx % signal_noise_interval == 0 or update_idx == 1)
+        )
+        need_step_states = (
+            (not policy_has_sequence_logits)
+            or bool(getattr(cfg.grpo, "debug_cache_compare", False))
+            or want_policy_viz
+            or want_generator_viz
+            or want_signal_noise
         )
         with torch.no_grad():
             trajectory = collect_episode(
-                env, policy, device, given_ratio, group_size=grpo_group_size
+                env,
+                policy,
+                device,
+                given_ratio,
+                group_size=grpo_group_size,
+                policy_amp_context=policy_amp_context,
+                generator_amp_context=generator_amp_context,
+                store_step_states=need_step_states,
             )
         greedy_rate_value = None
         if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
@@ -2468,24 +2937,35 @@ def main(cfg: DictConfig) -> None:
                     policy.module if hasattr(policy, "module") else policy,
                     init_state=init_state,
                     start_t=start_t,
+                    policy_amp_context=policy_amp_context,
+                    generator_amp_context=generator_amp_context,
                 )
 
         # Visualize policy probabilities
         policy_viz_fig = None
         generator_logprob_viz_fig = None
-        if log_policy_heatmaps and (update_idx % policy_viz_interval == 0 or update_idx == 1):
+        viz_step_idx = None
+        if (want_policy_viz or want_generator_viz) and len(trajectory.get("histories", [])) > 0:
+            viz_step_idx = torch.randint(0, len(trajectory["histories"]), (1,)).item()
+        if want_policy_viz:
             init_state = trajectory.get("init_state")
             if init_state is not None and isinstance(init_state, dict):
                 given_mask = init_state.get("given_mask")
                 gt_digits = init_state.get("gt_digits")
 
-                if given_mask is not None and len(trajectory.get("histories", [])) > 0:
+                if given_mask is not None and viz_step_idx is not None:
                     try:
-                        # Get first iteration's data
-                        history = trajectory["histories"][0]
-                        history_idx = trajectory["history_idx"][0]
-                        mask = trajectory["masks"][0]
-                        condition = trajectory.get("conditions", [None])[0] if "conditions" in trajectory else None
+                        # Use the shared sampled step across policy and generator visualizations.
+                        history = trajectory["histories"][viz_step_idx]
+                        history_idx = trajectory["history_idx"][viz_step_idx]
+                        mask = trajectory["masks"][viz_step_idx]
+                        unavailable_mask = mask.logical_not()
+                        condition_steps = trajectory.get("conditions")
+                        condition = (
+                            condition_steps[viz_step_idx]
+                            if condition_steps is not None
+                            else trajectory.get("condition")
+                        )
 
                         # Run policy forward to get probabilities
                         with torch.no_grad():
@@ -2498,6 +2978,7 @@ def main(cfg: DictConfig) -> None:
                         policy_viz_fig = visualize_sudoku_policy_heatmap(
                             policy_probs=policy_probs,
                             given_mask=given_mask,
+                            unavailable_mask=unavailable_mask,
                             gt_digits=gt_digits,
                             batch_idx=0,
                             grid_size=grid_side,
@@ -2511,7 +2992,7 @@ def main(cfg: DictConfig) -> None:
                     except Exception as e:
                         print(f"Warning: Failed to create policy visualization: {e}")
                         policy_viz_fig = None
-        if log_generator_logprob_heatmaps and (update_idx % policy_viz_interval == 0 or update_idx == 1):
+        if want_generator_viz:
             init_state = trajectory.get("init_state")
             if init_state is not None and isinstance(init_state, dict):
                 given_mask = init_state.get("given_mask")
@@ -2519,21 +3000,24 @@ def main(cfg: DictConfig) -> None:
 
                 if (
                     given_mask is not None
-                    and len(trajectory.get("histories", [])) > 0
+                    and viz_step_idx is not None
                     and len(trajectory.get("actions", [])) > 0
                 ):
                     try:
-                        history = trajectory["histories"][0][:1]
-                        history_idx = trajectory["history_idx"][0][:1]
+                        history = trajectory["histories"][viz_step_idx][:1]
+                        history_idx = trajectory["history_idx"][viz_step_idx][:1]
+                        mask = trajectory["masks"][viz_step_idx]
+                        unavailable_mask = mask.logical_not()
                         history_mask = None
                         if trajectory.get("history_masks"):
-                            history_mask = trajectory["history_masks"][0][:1]
+                            history_mask = trajectory["history_masks"][viz_step_idx][:1]
                         elif history_idx is not None:
                             history_mask = history_idx >= 0
+                        condition_steps = trajectory.get("conditions")
                         condition = (
-                            trajectory.get("conditions", [None])[0]
-                            if "conditions" in trajectory
-                            else None
+                            condition_steps[viz_step_idx]
+                            if condition_steps is not None
+                            else trajectory.get("condition")
                         )
                         if condition is not None:
                             condition = condition[:1]
@@ -2560,6 +3044,7 @@ def main(cfg: DictConfig) -> None:
                         generator_logprob_viz_fig = visualize_sudoku_value_heatmap(
                             values=log_prob_grid,
                             given_mask=given_mask,
+                            unavailable_mask=unavailable_mask,
                             gt_digits=gt_digits,
                             batch_idx=0,
                             grid_size=grid_side,
@@ -2780,7 +3265,13 @@ def main(cfg: DictConfig) -> None:
         else:
             tic = time.time()
         stats = grpo_update(
-            policy, optimiser, trajectory, advantages, cfg.grpo, dim_patch
+            policy,
+            optimiser,
+            trajectory,
+            advantages,
+            cfg.grpo,
+            dim_patch,
+            policy_amp_context=policy_amp_context,
         )
         if device.type == "cuda":
             toc.record()
@@ -2799,6 +3290,9 @@ def main(cfg: DictConfig) -> None:
                     device,
                     given_ratio,
                     group_size=1,
+                    policy_amp_context=policy_amp_context,
+                    generator_amp_context=generator_amp_context,
+                    store_step_states=False,
                 )
             # time to update generator
             start_event = torch.cuda.Event(enable_timing=True)
@@ -2813,6 +3307,8 @@ def main(cfg: DictConfig) -> None:
                 policy=policy,
                 use_teacher_forcing=use_tf_rollout,
                 max_grad_norm=float(cfg.grpo.max_grad_norm),
+                policy_amp_context=policy_amp_context,
+                generator_amp_context=generator_amp_context,
             )
             end_event.record()
             torch.cuda.synchronize()
@@ -2901,7 +3397,7 @@ def main(cfg: DictConfig) -> None:
             eval_givens = [
                 n
                 for n in given_sudoku_numbers
-                if (n[0] if isinstance(n, (list, tuple)) else n) > min_eval_givens
+                if (n[0] if isinstance(n, (list, tuple)) else n) >= min_eval_givens
             ]
             eval_results = evaluate_policy_metrics(
                 policy.module if hasattr(policy, "module") else policy,
@@ -3120,108 +3616,162 @@ def main(cfg: DictConfig) -> None:
                     f"{greedy_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
-            render_conditions = trajectory.get("conditions")
+            render_conditions = trajectory.get("condition")
+            policy_mod = policy.module if hasattr(policy, "module") else policy
+            generator_mod = generator.module if hasattr(generator, "module") else generator
+            needs_class_labels = bool(
+                getattr(policy_mod, "use_class_conditioning", False)
+                or getattr(generator_mod, "use_class_conditioning", False)
+            )
             if render_conditions is None:
-                print(
-                    f"[Qualitative] Skipping rollout at update {update_idx}: no class labels available."
-                )
-            else:
-                render_labels = render_conditions[0][:qual_num].cpu()
-                givens_batch = next_givens_batch(qual_num)
-                images_render, frame_stack, attention_records = render_policy_rollout(
-                    policy,
-                    generator,
-                    render_labels,
-                    sample_mode=qual_mode,
-                    log_attention=log_attention_heatmaps,
-                    latent=latent_mode,
-                    vae=vae,
-                    vae_scale_factor=vae_scale_factor,
-                    online_encoding=online_encoding,
-                    given_sudoku_numbers=35,
-                    givens_batch=givens_batch,
-                )
-                if frame_stack is not None and qual_dir is not None:
-                    for sample_idx in range(min(qual_num, frame_stack.shape[1])):
-                        frames = frame_stack[:, sample_idx]
-                        gif_path = (
-                            qual_dir
-                            / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
-                        )
-                        save_animation(frames, gif_path, qual_fps)
-                        if wandb_run is not None and sample_idx == 0:
-                            wandb_run.log(
-                                {
-                                    "qualitative/animation": wandb.Video(
-                                        str(gif_path),
-                                        format="gif",
-                                    )
-                                },
-                                step=update_idx,
-                            )
-                    png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
-                    save_image(
-                        images_render,
-                        png_path,
-                        nrow=min(images_render.shape[0], qual_num),
-                        normalize=True,
-                        value_range=(0, 1),
+                if needs_class_labels:
+                    print(
+                        f"[Qualitative] Skipping rollout at update {update_idx}: class-conditioned model has no labels."
                     )
-                    if wandb_run is not None:
+                    continue
+                # For non-class-conditioned setups (e.g. Sudoku givens-only), use
+                # placeholder labels so qualitative rendering still runs.
+                render_labels = torch.zeros(qual_num, dtype=torch.long)
+            else:
+                render_labels = render_conditions[:qual_num].cpu()
+
+            givens_batch = next_givens_batch(qual_num)
+            images_render, frame_stack, attention_records, rollout_viz = render_policy_rollout(
+                policy,
+                generator,
+                render_labels,
+                sample_mode=qual_mode,
+                log_attention=log_attention_heatmaps,
+                latent=latent_mode,
+                vae=vae,
+                vae_scale_factor=vae_scale_factor,
+                online_encoding=online_encoding,
+                given_sudoku_numbers=0,
+                givens_batch=givens_batch,
+            )
+            if frame_stack is not None and qual_dir is not None:
+                policy_sequence_logged = False
+                for sample_idx in range(min(qual_num, frame_stack.shape[1])):
+                    frames = frame_stack[:, sample_idx]
+                    gif_path = (
+                        qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
+                    )
+                    save_animation(frames, gif_path, qual_fps)
+                    if wandb_run is not None and sample_idx == 0:
                         wandb_run.log(
-                            {"qualitative/grid": wandb.Image(str(png_path))},
+                            {
+                                "qualitative/animation": wandb.Video(
+                                    str(gif_path),
+                                    format="gif",
+                                )
+                            },
                             step=update_idx,
                         )
-                    if log_attention_heatmaps and attention_records:
-                        attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
-                        attn_dir.mkdir(parents=True, exist_ok=True)
-                        for source, record in attention_records.items():
-                            heatmaps = record.get("heatmaps") or []
-                            query_indices = record.get("query_indices")
-                            valid_mask = record.get("valid_mask", None)
-                            title_prefix = record.get("title_prefix", source.title())
-                            max_samples = min(len(heatmaps), qual_num)
-                            for sample_idx in range(max_samples):
-                                if valid_mask is not None and sample_idx < len(
-                                    valid_mask
-                                ):
-                                    if not bool(valid_mask[sample_idx].item()):
-                                        continue
-                                heatmap = heatmaps[sample_idx]
-                                query_idx_val = None
-                                if query_indices is not None and sample_idx < len(
-                                    query_indices
-                                ):
-                                    query_idx_val = int(
-                                        query_indices[sample_idx].item()
-                                    )
-                                rowinfo = ""
-                                if query_idx_val is not None:
-                                    row = query_idx_val // grid_side
-                                    col = query_idx_val % grid_side
-                                    rowinfo = f" | patch {query_idx_val} ({row}, {col})"
-                                title = (
-                                    f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
-                                )
-                                heatmap_path = (
-                                    attn_dir / f"{source}_sample_{sample_idx:02d}.png"
-                                )
-                                save_attention_heatmap(
-                                    heatmap,
-                                    heatmap_path,
-                                    title,
+                    if (
+                        not policy_sequence_logged
+                        and qual_log_policy_sequence
+                        and rollout_viz is not None
+                        and sample_idx == 0
+                    ):
+                        try:
+                            sequence_frames, sequence_table = (
+                                build_rollout_policy_sequence_artifacts(
+                                    rollout_viz,
+                                    sample_idx=sample_idx,
                                     grid_side=grid_side,
-                                    query_idx=query_idx_val,
+                                    max_steps=qual_policy_sequence_max_steps,
+                                    include_table=qual_log_policy_sequence_table,
+                                    sudoku_evaluator=qual_sudoku_evaluator,
+                                    highlight_rule_violations=qual_highlight_rule_violations,
                                 )
-                                if wandb_run is not None and sample_idx == 0:
+                            )
+                            if sequence_frames is not None:
+                                sequence_path = (
+                                    qual_dir
+                                    / f"update_{update_idx:05d}_sample_{sample_idx:02d}_policy_rollout.gif"
+                                )
+                                save_animation(sequence_frames, sequence_path, qual_fps)
+                                if wandb_run is not None:
+                                    wandb_payload: Dict[str, Any] = {
+                                        "qualitative/policy_rollout_sequence": wandb.Video(
+                                            str(sequence_path),
+                                            format="gif",
+                                        )
+                                    }
+                                    if sequence_table is not None:
+                                        wandb_payload[
+                                            "qualitative/policy_rollout_steps"
+                                        ] = sequence_table
                                     wandb_run.log(
-                                        {
-                                            f"attention/{source}": wandb.Image(
-                                                str(heatmap_path), caption=title
-                                            )
-                                        },
+                                        wandb_payload,
                                         step=update_idx,
                                     )
+                        except Exception as exc:
+                            print(
+                                "[Qualitative] Failed to build policy rollout sequence "
+                                f"at update {update_idx}: {exc}"
+                            )
+                        finally:
+                            policy_sequence_logged = True
+                png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
+                save_image(
+                    images_render,
+                    png_path,
+                    nrow=min(images_render.shape[0], qual_num),
+                    normalize=True,
+                    value_range=(0, 1),
+                )
+                if wandb_run is not None:
+                    wandb_run.log(
+                        {"qualitative/grid": wandb.Image(str(png_path))},
+                        step=update_idx,
+                    )
+                if log_attention_heatmaps and attention_records:
+                    attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
+                    attn_dir.mkdir(parents=True, exist_ok=True)
+                    for source, record in attention_records.items():
+                        heatmaps = record.get("heatmaps") or []
+                        query_indices = record.get("query_indices")
+                        valid_mask = record.get("valid_mask", None)
+                        title_prefix = record.get("title_prefix", source.title())
+                        max_samples = min(len(heatmaps), qual_num)
+                        for sample_idx in range(max_samples):
+                            if valid_mask is not None and sample_idx < len(valid_mask):
+                                if not bool(valid_mask[sample_idx].item()):
+                                    continue
+                            heatmap = heatmaps[sample_idx]
+                            query_idx_val = None
+                            if query_indices is not None and sample_idx < len(
+                                query_indices
+                            ):
+                                query_idx_val = int(query_indices[sample_idx].item())
+                            rowinfo = ""
+                            if query_idx_val is not None:
+                                row = query_idx_val // grid_side
+                                col = query_idx_val % grid_side
+                                rowinfo = f" | patch {query_idx_val} ({row}, {col})"
+                            title = (
+                                f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
+                            )
+                            heatmap_path = (
+                                attn_dir / f"{source}_sample_{sample_idx:02d}.png"
+                            )
+                            save_attention_heatmap(
+                                heatmap,
+                                heatmap_path,
+                                title,
+                                grid_side=grid_side,
+                                query_idx=query_idx_val,
+                            )
+                            if wandb_run is not None and sample_idx == 0:
+                                wandb_run.log(
+                                    {
+                                        f"attention/{source}": wandb.Image(
+                                            str(heatmap_path), caption=title
+                                        )
+                                    },
+                                    step=update_idx,
+                                )
         last_metrics = metrics
         last_step = update_idx
 

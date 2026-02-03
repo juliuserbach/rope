@@ -593,6 +593,12 @@ class ArbitraryOrderGenerator(nn.Module):
         causal=True,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
+        return_train_loss: bool = False,
+        target: Optional[Tensor] = None,
+        deterministic_loss: bool = False,
+        return_per_sample: bool = False,
+        return_per_step: bool = False,
+        loss_mask: Optional[Tensor] = None,
     ):
         """
         Args:
@@ -607,6 +613,25 @@ class ArbitraryOrderGenerator(nn.Module):
             history_mask = torch.ones(history.shape[0], history.shape[1], device=history.device, dtype=torch.bool)
         else:
             history_mask = history_mask.to(device=history.device, dtype=torch.bool)
+        if return_train_loss:
+            if return_attn:
+                raise ValueError(
+                    "return_attn is not supported when return_train_loss=True."
+                )
+            if target is None:
+                raise ValueError("target must be provided when return_train_loss=True.")
+            return self.train_step(
+                history=history,
+                history_idx=history_idx,
+                query_idx=query_idx,
+                condition=condition,
+                target=target,
+                deterministic_loss=deterministic_loss,
+                history_mask=history_mask,
+                return_per_sample=return_per_sample,
+                return_per_step=return_per_step,
+                loss_mask=loss_mask,
+            )
 
         # encode history to latent space
         history_len = history.size(1)
@@ -975,6 +1000,12 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         causal: bool = True,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
+        return_train_loss: bool = False,
+        target: Optional[Tensor] = None,
+        deterministic_loss: bool = False,
+        return_per_sample: bool = False,
+        return_per_step: bool = False,
+        loss_mask: Optional[Tensor] = None,
     ):
         """
         Args:
@@ -989,6 +1020,25 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             history_mask = torch.ones(history.shape[0], history.shape[1], device=history.device, dtype=torch.bool)
         else:
             history_mask = history_mask.to(device=history.device, dtype=torch.bool)
+        if return_train_loss:
+            if return_attn:
+                raise ValueError(
+                    "return_attn is not supported when return_train_loss=True."
+                )
+            if target is None:
+                raise ValueError("target must be provided when return_train_loss=True.")
+            return self.train_step(
+                history=history,
+                history_idx=history_idx,
+                query_idx=query_idx,
+                condition=condition,
+                target=target,
+                deterministic_loss=deterministic_loss,
+                history_mask=history_mask,
+                return_per_sample=return_per_sample,
+                return_per_step=return_per_step,
+                loss_mask=loss_mask,
+            )
 
         if query_idx.dim() == 1:
             query_idx = query_idx.unsqueeze(1)

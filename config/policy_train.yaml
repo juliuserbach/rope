@@ -62,7 +62,7 @@ image_size: ${env.image_size}
 patch_size: ${env.patch_size}
 dim_latent: ${model.dim_latent}
 n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.num_diffusion_steps}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
 img_chs: ${model.img_chs}
 batch_size: ${trainer.batch_size}
 device: ${run.device}
