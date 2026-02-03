@@ -7,6 +7,7 @@ n_classes: 0
 use_class_conditioning: false
 label_drop_prob: 0.1
 grad_checkpointing: false
+num_diffusion_steps: ${.generator.num_diffusion_steps}
 generator:
   _target_: src.decoder_generator.ArbitraryOrderGenerator
   decoder:

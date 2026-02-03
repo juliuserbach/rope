@@ -6,7 +6,7 @@ from src.vae import AutoencoderKL
 import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
-from src.utils import prefill_sudoku_history
+from src.utils import get_vae_scale_factor, prefill_sudoku_history
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
@@ -219,7 +219,7 @@ class Environment():
         if self.vae is not None and self.online_encode:
             # encode ground-truth images to latent space
             with torch.no_grad():
-                gt = self.vae.encode(gt).sample() * self.vae.scale_factor
+                gt = self.vae.encode(gt).sample() * get_vae_scale_factor(self.vae, default=1.0)
             
         gt_patches = self.generator.patchify(
             gt,

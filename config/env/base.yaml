@@ -2,6 +2,7 @@ image_size: ${model.img_size}
 patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
+pointer_d: 64
 teacher_forcing: false
 terminate_on_invalid: false
 prefill: sudoku

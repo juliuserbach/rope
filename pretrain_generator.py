@@ -26,7 +26,7 @@ from ema_pytorch import EMA
 
 from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
 from src.vae import AutoencoderKL
-from src.utils import decode, fill_sudoku_patches
+from src.utils import decode, fill_sudoku_patches, get_vae_scale_factor
 from src import fid_eval
 from src.policy import RandomPlanner
 from src.greedy_sudoku_policy import GreedySudokuPlanner
@@ -324,7 +324,7 @@ def evaluate(
                     given_numbers_value = given_numbers
                 if online_encoding and vae is not None:
                     with torch.no_grad():
-                        images = vae.encode(images).sample() * vae.scale_factor
+                        images = vae.encode(images).sample() * vae_scale_factor
                 perm = sample_permutations(batch_size, model.N_patches, device)
                 prefilled, perm, num_prefill = fill_sudoku_patches(
                     patch_tokens=model.patchify(images.contiguous(), 1),
@@ -748,7 +748,7 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        vae_scale_factor = vae.scale_factor
+        vae_scale_factor = get_vae_scale_factor(vae, default=0.2325)
     if latent_mode and vae is None:
         raise ValueError("Latent mode enabled but no VAE configured.")
     # check how many parameters the models has and how many are trainable
@@ -783,6 +783,7 @@ def main(cfg: DictConfig) -> None:
         default_drop_last: bool,
         sampler: Optional[torch.utils.data.Sampler] = None,
     ) -> DataLoader:
+        is_iterable_dataset = isinstance(dataset, torch.utils.data.IterableDataset)
         cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
         batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
         shuffle = cfg_dict.pop("shuffle", default_shuffle)
@@ -796,9 +797,22 @@ def main(cfg: DictConfig) -> None:
             collate_fn = collate_cfg
         if collate_fn is not None:
             cfg_dict["collate_fn"] = collate_fn
+        if is_iterable_dataset and "sampler" in cfg_dict:
+            raise ValueError("IterableDataset does not support an external sampler.")
         if sampler is not None:
+            if is_iterable_dataset:
+                raise ValueError("IterableDataset does not support an external sampler.")
             shuffle = False
             cfg_dict["sampler"] = sampler
+        if is_iterable_dataset:
+            return DataLoader(
+                dataset,
+                batch_size=batch_size,
+                drop_last=drop_last,
+                num_workers=num_workers,
+                pin_memory=pin_memory,
+                **cfg_dict,
+            )
         return DataLoader(
             dataset,
             batch_size=batch_size,
@@ -811,7 +825,7 @@ def main(cfg: DictConfig) -> None:
 
     train_loader_cfg = OmegaConf.select(cfg.data, "train.loader", default=None)
     train_sampler = None
-    if distributed:
+    if distributed and not isinstance(train_dataset, torch.utils.data.IterableDataset):
         train_sampler = DistributedSampler(
             train_dataset,
             num_replicas=world_size,
@@ -1074,7 +1088,8 @@ def main(cfg: DictConfig) -> None:
                 img_width=img_size,
                 batch_size=cfg.trainer.get("eval_batch_size", 64),
                 online_encoding=online_encoding,
-                given_sudoku_numbers=OmegaConf.to_object(cfg.data.given_numbers),
+                vae_scale_factor=vae_scale_factor,
+                given_sudoku_numbers=OmegaConf.to_object(cfg.data.get("given_numbers", None)),
             )
             fid = metrics.get("fid", None)
             inception_score_mean = metrics.get("inception_score_mean", None)
