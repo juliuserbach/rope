@@ -1021,8 +1021,6 @@ def main(cfg: DictConfig) -> None:
         elif use_class_conditioning:
             raise ValueError("Class conditioning enabled but training dataset did not provide labels.")
 
-        module_ref = unwrap_model(model)
-
         with amp_context():
             # images are B,C,H,W; pass directly
             canvas = images.contiguous()
@@ -1031,17 +1029,28 @@ def main(cfg: DictConfig) -> None:
                 with torch.no_grad():
                     # ugly hack to adapt to MNIST vae with unit input range
                     canvas = vae.encode(images).sample() * vae_scale_factor
+            module_ref = unwrap_model(model)
             patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
             perm = sample_permutations(images.size(0), num_patches, device)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
-            loss = module_ref.train_step(
+            train_step_kwargs = dict(
                 history=ordered_tokens,
                 history_idx=perm,
                 query_idx=perm,
                 condition=labels,
                 target=ordered_tokens,
             )
+            forward_train_kwargs = dict(train_step_kwargs)
+            forward_train_kwargs["return_train_loss"] = True
+            try:
+                # Route the gradient-producing pass through the wrapped DDP module.
+                loss = model(**forward_train_kwargs)
+            except TypeError as exc:
+                # Backward-compatible fallback for generator variants without forward dispatch.
+                if "return_train_loss" not in str(exc):
+                    raise
+                loss = module_ref.train_step(**train_step_kwargs)
 
         optimizer.zero_grad(set_to_none=True)
         loss = loss.float()
