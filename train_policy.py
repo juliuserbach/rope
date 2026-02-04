@@ -671,6 +671,7 @@ def evaluate_policy_metrics(
 
     if accuracy_ckpt and eval_loader is not None and given_sudoku_numbers:
         results["accuracy"] = {}
+        results["accuracy_l1"] = {}
         for given_numbers in given_sudoku_numbers:
             evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
                 classifier_path=str(accuracy_ckpt),
@@ -684,6 +685,7 @@ def evaluate_policy_metrics(
 
             processed = 0
             valid_scores: list[torch.Tensor] = []
+            l1_scores: list[torch.Tensor] = []
             max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
             for batch_idx, batch in enumerate(eval_loader):
                 if batch_idx >= max_batches or processed >= num_eval_images:
@@ -726,8 +728,10 @@ def evaluate_policy_metrics(
                     decoded = vae.decode(latents)
                     decoded = decoded.add(1).div(2).clamp(0, 1)
                     pred_digits = evaluator.classify_digits(decoded)
-                valid = evaluator.is_valid_sudoku(pred_digits).float()
+                valid, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
+                valid = valid.float()
                 valid_scores.append(valid)
+                l1_scores.append(l1.to(dtype=torch.float32))
                 processed += batch_size
                 if processed >= num_eval_images:
                     break
@@ -737,6 +741,9 @@ def evaluate_policy_metrics(
                     torch.cat(valid_scores, dim=0)[:num_eval_images].mean().item()
                 )
                 results["accuracy"][str(given_numbers)] = accuracy
+            if l1_scores:
+                l1_mean = torch.cat(l1_scores, dim=0)[:num_eval_images].mean().item()
+                results["accuracy_l1"][str(given_numbers)] = l1_mean
 
         if was_policy_train:
             policy.train()
@@ -1269,6 +1276,79 @@ def build_rollout_policy_sequence_artifacts(
     return torch.stack(composite_frames, dim=0), table
 
 
+def _cohens_d(sample_a: Tensor, sample_b: Tensor) -> Optional[float]:
+    a = sample_a.reshape(-1).to(dtype=torch.float32)
+    b = sample_b.reshape(-1).to(dtype=torch.float32)
+    n_a = int(a.numel())
+    n_b = int(b.numel())
+    if n_a < 2 or n_b < 2:
+        return None
+
+    mean_diff = a.mean() - b.mean()
+    pooled_var = (
+        (n_a - 1) * a.var(unbiased=True) + (n_b - 1) * b.var(unbiased=True)
+    ) / float(n_a + n_b - 2)
+    if (not torch.isfinite(pooled_var)) or pooled_var <= 0:
+        return None
+
+    return float((mean_diff / pooled_var.sqrt()).item())
+
+
+@torch.no_grad()
+def _compute_final_sudoku_l1(
+    trajectory: Dict[str, Any],
+    env: Environment,
+) -> Optional[Tensor]:
+    if not getattr(env, "sudoku_mode", False):
+        return None
+
+    history = trajectory.get("history_full")
+    history_idx = trajectory.get("history_idx_full")
+    if history is None or history_idx is None:
+        return None
+    history_mask = trajectory.get("history_mask_full")
+
+    canvas = env.generator.scatter_to_canonical(
+        history,
+        history_idx,
+        mask=history_mask,
+    )
+    canvas = env.generator.unpatchify(
+        canvas,
+        env.generator.patch_size,
+        env.image_size,
+        env.image_size,
+    )
+
+    evaluator = getattr(env, "sudoku_evaluator", None)
+    if evaluator is None:
+        classifier_path = env.config.get(
+            "classifier_path",
+            "pretrained_models/classifiers/mnist_classifier.pth",
+        )
+        evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+            classifier_path,
+            device=env.device,
+        )
+        env.sudoku_evaluator = evaluator
+
+    if getattr(evaluator, "uses_latent_classifier", False):
+        pred_digits = evaluator.classify_latents(canvas)
+    else:
+        if env.vae is None:
+            return None
+        latents = canvas
+        scale = getattr(env.vae, "scale_factor", None)
+        if scale is not None:
+            latents = latents / scale
+        decoded = env.vae.decode(latents)
+        decoded = decoded.add(1).div(2).clamp(0, 1)
+        pred_digits = evaluator.classify_digits(decoded)
+
+    _, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
+    return l1.detach()
+
+
 def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
     normalized: Dict[str, float] = {}
     for key, value in metrics.items():
@@ -1583,6 +1663,9 @@ def collect_episode(
     final_valid = state.get("valid")
     if final_valid is not None:
         trajectory["final_valid"] = final_valid.detach().clone()
+    final_l1 = state.get("final_l1")
+    if final_l1 is not None:
+        trajectory["final_l1"] = final_l1.detach().clone()
     accumulated_log_probs = state.get("accumulated_log_probs")
     if accumulated_log_probs is not None:
         trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
@@ -2883,12 +2966,19 @@ def main(cfg: DictConfig) -> None:
         else log_interval
     )
     signal_noise_interval = max(1, signal_noise_interval)
-    log_logprob_by_step = bool(cfg.trainer.get("log_logprob_by_step", False))
+    log_prob_logging_enabled = bool(getattr(env, "log_prob_reward", False))
+    log_logprob_by_step = log_prob_logging_enabled and bool(
+        cfg.trainer.get("log_logprob_by_step", False)
+    )
     log_logprob_by_step_interval = (
         max(1, int(cfg.trainer.get("log_logprob_by_step_interval", log_interval)))
         if log_logprob_by_step
         else 0
     )
+    if bool(cfg.trainer.get("log_logprob_by_step", False)) and not log_prob_logging_enabled:
+        print(
+            "[Logging] Disabled log-prob diagnostics because env.reward.log_prob_reward is false."
+        )
     policy_module = policy.module if hasattr(policy, "module") else policy
     policy_has_sequence_logits = hasattr(policy_module, "sequence_logits")
 
@@ -3412,6 +3502,86 @@ def main(cfg: DictConfig) -> None:
             metrics["generator_loss"] = generator_loss_value
         if log_prob_step_metrics:
             metrics.update(log_prob_step_metrics)
+        diagnostics_metrics: Dict[str, float] = {}
+        final_valid = trajectory.get("final_valid")
+        final_l1 = trajectory.get("final_l1")
+        if final_l1 is None:
+            final_l1 = _compute_final_sudoku_l1(trajectory, env)
+        accumulated_log_probs = trajectory.get("accumulated_log_probs")
+        log_prob_l1_effect_rows: List[Tuple[int, float, float, float, float]] = [
+            (k, float("nan"), 0.0, 0.0, 0.0) for k in range(1, 7)
+        ]
+
+        if final_l1 is not None and final_l1.numel() > 0:
+            l1_values = final_l1.to(dtype=torch.float32)
+            diagnostics_metrics["L1_mean"] = float(l1_values.mean().item())
+
+        if (
+            log_prob_logging_enabled
+            and accumulated_log_probs is not None
+            and final_valid is not None
+        ):
+            log_probs = accumulated_log_probs.to(dtype=torch.float32)
+            valid_mask = final_valid.to(torch.bool)
+            invalid_mask = ~valid_mask
+
+            n_valid = int(valid_mask.sum().item())
+            n_invalid = int(invalid_mask.sum().item())
+            diagnostics_metrics["log_prob_valid_count"] = float(n_valid)
+            diagnostics_metrics["log_prob_invalid_count"] = float(n_invalid)
+
+            valid_logprobs: Optional[Tensor] = None
+            invalid_logprobs: Optional[Tensor] = None
+            if n_valid > 0:
+                valid_logprobs = log_probs[valid_mask]
+                diagnostics_metrics["log_prob_valid_mean"] = float(
+                    valid_logprobs.mean().item()
+                )
+                diagnostics_metrics["log_prob_valid_std"] = float(
+                    valid_logprobs.std(unbiased=False).item()
+                )
+
+            if n_invalid > 0:
+                invalid_logprobs = log_probs[invalid_mask]
+                diagnostics_metrics["log_prob_invalid_mean"] = float(
+                    invalid_logprobs.mean().item()
+                )
+                diagnostics_metrics["log_prob_invalid_std"] = float(
+                    invalid_logprobs.std(unbiased=False).item()
+                )
+
+            if valid_logprobs is not None and invalid_logprobs is not None:
+                separation = valid_logprobs.mean() - invalid_logprobs.mean()
+                diagnostics_metrics["log_prob_separation"] = float(separation.item())
+                cohens_d = _cohens_d(valid_logprobs, invalid_logprobs)
+                if cohens_d is not None:
+                    diagnostics_metrics["log_prob_cohens_d"] = cohens_d
+            if final_l1 is not None and final_l1.shape[0] == log_probs.shape[0]:
+                correct_mask = final_l1 == 0
+                n_correct = int(correct_mask.sum().item())
+                if n_correct > 0:
+                    correct_logprobs = log_probs[correct_mask]
+                    effect_rows: List[Tuple[int, float, float, float, float]] = []
+                    for l1_bucket in range(1, 7):
+                        bucket_mask = final_l1 == l1_bucket
+                        n_bucket = int(bucket_mask.sum().item())
+                        cohens_d = None
+                        if n_bucket > 0:
+                            bucket_logprobs = log_probs[bucket_mask]
+                            cohens_d = _cohens_d(correct_logprobs, bucket_logprobs)
+                        effect_rows.append(
+                            (
+                                l1_bucket,
+                                float(cohens_d) if cohens_d is not None else float("nan"),
+                                float(cohens_d) if cohens_d is not None else 0.0,
+                                float(n_bucket),
+                                1.0 if cohens_d is not None else 0.0,
+                            )
+                        )
+                    log_prob_l1_effect_rows = effect_rows
+
+        if diagnostics_metrics:
+            metrics.update(diagnostics_metrics)
         eval_results: Dict[str, float] = {}
         if eval_interval > 0 and (
             update_idx % eval_interval == 0 or update_idx == start_update
@@ -3520,38 +3690,26 @@ def main(cfg: DictConfig) -> None:
                 wandb_metrics["diagnostics/first_invalid_step"] = wandb.Histogram(
                     first_invalid_step.detach().cpu().numpy()
                 )
-
-            # Log log_prob vs validity diagnostics
-            accumulated_log_probs = trajectory.get("accumulated_log_probs")
-            final_valid = trajectory.get("final_valid")
-            if accumulated_log_probs is not None and final_valid is not None:
-                valid_mask = final_valid.to(torch.bool)
-                invalid_mask = ~valid_mask
-                n_valid = valid_mask.sum().item()
-                n_invalid = invalid_mask.sum().item()
-
-                if n_valid > 0:
-                    valid_logprobs = accumulated_log_probs[valid_mask]
-                    wandb_metrics["diagnostics/log_prob_valid_mean"] = valid_logprobs.mean().item()
-                    wandb_metrics["diagnostics/log_prob_valid_std"] = valid_logprobs.std().item()
-
-                if n_invalid > 0:
-                    invalid_logprobs = accumulated_log_probs[invalid_mask]
-                    wandb_metrics["diagnostics/log_prob_invalid_mean"] = invalid_logprobs.mean().item()
-                    wandb_metrics["diagnostics/log_prob_invalid_std"] = invalid_logprobs.std().item()
-
-                if n_valid > 0 and n_invalid > 0:
-                    separation = valid_logprobs.mean() - invalid_logprobs.mean()
-                    wandb_metrics["diagnostics/log_prob_separation"] = separation.item()
-                    # Cohen's d effect size
-                    pooled_std = torch.sqrt(
-                        ((n_valid - 1) * valid_logprobs.var() + (n_invalid - 1) * invalid_logprobs.var()) /
-                        (n_valid + n_invalid - 2)
-                    )
-                    if pooled_std > 0:
-                        wandb_metrics["diagnostics/log_prob_cohens_d"] = (separation / pooled_std).item()
+            if diagnostics_metrics:
+                for key, value in diagnostics_metrics.items():
+                    wandb_metrics[f"diagnostics/{key}"] = value
+            if log_prob_logging_enabled:
+                effect_table = wandb.Table(
+                    columns=["L1_bucket", "cohens_d", "cohens_d_display", "count", "has_effect"]
+                )
+                for row in log_prob_l1_effect_rows:
+                    effect_table.add_data(*row)
+                wandb_metrics["diagnostics/log_prob_L1_cohens_d_table"] = effect_table
+                wandb_metrics["diagnostics/log_prob_L1_cohens_d_bar"] = wandb.plot.bar(
+                    effect_table,
+                    "L1_bucket",
+                    "cohens_d_display",
+                    title="Cohen's d: log-prob (L1=0 vs L1=k)",
+                )
 
             if (
+                log_prob_logging_enabled
+                and
                 log_prob_step_table_data is not None
                 and log_logprob_by_step_interval > 0
                 and (update_idx % log_logprob_by_step_interval == 0 or update_idx == 1)
@@ -3568,12 +3726,6 @@ def main(cfg: DictConfig) -> None:
                 ):
                     table.add_data(int(step_idx), float(mean_val), float(std_val))
                 wandb_metrics["diagnostics/log_prob_by_step_table"] = table
-                wandb_metrics["diagnostics/log_prob_by_step"] = wandb.plot.line(
-                    table,
-                    "step",
-                    "log_prob_mean",
-                    title="Policy log-prob by step",
-                )
 
             if signal_noise_enabled and (
                 update_idx % signal_noise_interval == 0 or update_idx == 1
