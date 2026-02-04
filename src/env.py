@@ -410,6 +410,7 @@ class Environment():
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
             'log_prob_noise_by_index': log_prob_noise_by_index,
+            'final_l1': None,
         }
         return state
 
@@ -441,6 +442,7 @@ class Environment():
         active_mask = ~done_mask
         accumulated_log_probs = state.get('accumulated_log_probs', torch.zeros(mask.shape[0], device=mask.device))
         log_prob_noise_by_index = state.get('log_prob_noise_by_index')
+        final_l1 = state.get('final_l1')
         sudoku_mode = self.sudoku_mode
 
         if action.dim() == 1:
@@ -527,6 +529,7 @@ class Environment():
                 'log_prob_noise_by_index': log_prob_noise_by_index,
                 'log_prob_sample_var': None,
                 'log_prob_mean_var': None,
+                'final_l1': final_l1,
             }
             self.mask = mask
             return next_state, reward, done, None
@@ -950,7 +953,9 @@ class Environment():
                     decoded = self.vae.decode(latents)
                     decoded = decoded.add(1).div(2).clamp(0, 1)
                     pred_digits = self.sudoku_evaluator.classify_digits(decoded)
-                final_valid = self.sudoku_evaluator.is_valid_sudoku(pred_digits)
+                final_valid, _, final_l1 = self.sudoku_evaluator.is_valid_sudoku_with_mask(
+                    pred_digits
+                )
             final_valid = torch.where(active_mask, final_valid, valid_bool)
             valid_bool = torch.logical_and(valid_bool, final_valid)
             valid_per_sample = valid_bool.float()
@@ -985,6 +990,7 @@ class Environment():
             'log_prob_noise_by_index': log_prob_noise_by_index,
             'log_prob_sample_var': log_prob_sample_var,
             'log_prob_mean_var': log_prob_mean_var,
+            'final_l1': final_l1,
         }
 
         self.mask = mask
