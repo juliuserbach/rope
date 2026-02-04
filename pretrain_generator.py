@@ -5,6 +5,7 @@ Uses Hydra to compose hierarchical configuration files under the config/ tree.
 import math
 import os
 import time
+import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -37,7 +38,7 @@ from src.visualization import build_attention_heatmaps, save_attention_heatmap
 WandbRun = Any
 
 
-def init_distributed() -> tuple[bool, int, int, int]:
+def init_distributed(timeout_seconds: Optional[int] = None) -> tuple[bool, int, int, int]:
     """
     Initialise torch.distributed if the launch environment defines a multi-process world.
 
@@ -59,7 +60,10 @@ def init_distributed() -> tuple[bool, int, int, int]:
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
     backend = "nccl" if torch.cuda.is_available() else "gloo"
-    dist.init_process_group(backend=backend)
+    init_kwargs: dict[str, Any] = {"backend": backend}
+    if timeout_seconds is not None and int(timeout_seconds) > 0:
+        init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
+    dist.init_process_group(**init_kwargs)
     return True, rank, world_size, local_rank
 
 
@@ -99,6 +103,7 @@ def setup_wandb(
         return None
 
     init_kwargs: dict[str, Any] = {}
+    init_kwargs["settings"] = {"init_timeout": 240}
     for field in ("project", "entity", "mode", "group", "job_type", "name"):
         value = getattr(logging_cfg, field, None)
         if value:
@@ -257,12 +262,26 @@ def evaluate(
     img_width: int = 256,
     batch_size: int = 64,
     online_encoding: bool = False,
+    vae_scale_factor: float = 1.0,
+    fid_tmp_dir: Optional[str | Path] = None,
+    fid_cache_root: Optional[str | Path] = None,
+    fid_real_cache_name: Optional[str] = None,
+    fid_samples_find_deep: bool = False,
+    fid_distributed: bool = True,
     given_sudoku_numbers: Optional[Iterable[int | Sequence[int]]] = None,
 ) -> dict[str, float]:
-    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
-        # Skip evaluation on non-main ranks to avoid duplicated work.
-        return {}
     metrics = metrics or {}
+    distributed_eval = (
+        dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    )
+    rank = dist.get_rank() if distributed_eval else 0
+    want_fid_metrics = bool(metrics.get("fid", False)) or bool(
+        metrics.get("inception_score", False)
+    )
+    run_distributed_fid = distributed_eval and bool(fid_distributed) and want_fid_metrics
+    if distributed_eval and rank != 0 and not run_distributed_fid:
+        # Skip non-main ranks when there is no distributed FID/IS work.
+        return {}
     model.eval()
     model = unwrap_model(model)
     # combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
@@ -280,12 +299,22 @@ def evaluate(
                 num_images=num_images,
                 batch_size=batch_size,
                 num_classes=model.n_classes,
-                tmp_dir="fid_eval_tmp",
+                tmp_dir=fid_tmp_dir,
                 real_dataset_path=real_dataset_path,
+                want_fid=bool(metrics["fid"]),
+                want_inception_score=bool(metrics["inception_score"]),
+                cache_root=fid_cache_root,
+                real_cache_name=fid_real_cache_name,
+                samples_find_deep=bool(fid_samples_find_deep),
+                distributed_mode=bool(run_distributed_fid),
             )
             metrics_dict["fid"] = _metrics.get("frechet_inception_distance", float("nan"))
             metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
             metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
+    if distributed_eval and rank != 0:
+        # FID/IS metrics are synchronized inside fid_eval; keep non-main ranks
+        # out of rank-0-only evaluation work below.
+        return metrics_dict
     if "accuracy" in metrics:
         if loader is None:
             raise ValueError(
@@ -630,7 +659,10 @@ def log_eval_samples(
 @hydra.main(config_path="config", config_name="default", version_base=None)
 def main(cfg: DictConfig) -> None:
     # Display the fully-resolved configuration for quick inspection.
-    distributed, rank, world_size, local_rank = init_distributed()
+    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+    distributed, rank, world_size, local_rank = init_distributed(
+        timeout_seconds=dist_timeout_seconds
+    )
     is_main_process = rank == 0
 
     inject_generator_defaults(cfg.model)
@@ -967,25 +999,13 @@ def main(cfg: DictConfig) -> None:
         steps_per_epoch = None
 
     current_epoch = 0
-    steps_into_epoch = 0
     if steps_per_epoch is not None and steps_per_epoch > 0:
         current_epoch = start_step // steps_per_epoch
-        steps_into_epoch = start_step % steps_per_epoch
 
     if isinstance(train_sampler, DistributedSampler):
         train_sampler.set_epoch(current_epoch)
 
     train_iter = iter(train_loader)
-
-    if steps_into_epoch:
-        for _ in range(steps_into_epoch):
-            try:
-                next(train_iter)
-            except StopIteration:
-                current_epoch += 1
-                if isinstance(train_sampler, DistributedSampler):
-                    train_sampler.set_epoch(current_epoch)
-                train_iter = iter(train_loader)
 
     if start_step >= cfg.trainer.max_steps and is_main_process:
         print(
@@ -1085,6 +1105,13 @@ def main(cfg: DictConfig) -> None:
             logged_images_this_step = True
             local_val_loss: Optional[float] = None
             ema_eval_model = select_model_for_eval(model, ema_model)
+            data_cfg = cfg.get("data", None)
+            given_numbers_cfg = data_cfg.get("given_numbers", None) if data_cfg is not None else None
+            given_sudoku_numbers = (
+                OmegaConf.to_object(given_numbers_cfg)
+                if OmegaConf.is_config(given_numbers_cfg)
+                else given_numbers_cfg
+            )
             metrics = evaluate(
                 ema_eval_model,
                 val_loader,
@@ -1098,7 +1125,12 @@ def main(cfg: DictConfig) -> None:
                 batch_size=cfg.trainer.get("eval_batch_size", 64),
                 online_encoding=online_encoding,
                 vae_scale_factor=vae_scale_factor,
-                given_sudoku_numbers=OmegaConf.to_object(cfg.data.get("given_numbers", None)),
+                fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
+                fid_cache_root=cfg.trainer.get("fid_cache_root", None),
+                fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
+                fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                fid_distributed=bool(cfg.trainer.get("fid_distributed", True)),
+                given_sudoku_numbers=given_sudoku_numbers,
             )
             fid = metrics.get("fid", None)
             inception_score_mean = metrics.get("inception_score_mean", None)

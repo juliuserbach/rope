@@ -7,6 +7,8 @@ shard_pattern: ${oc.env:FFHQ_WDS_PATTERN,data/FFHQ_latents_wds/shard-*.tar}
 
 # Keep fid_dataset for evaluation
 fid_dataset: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images256x256}
+fid_cache_root: ${oc.env:FFHQ_FID_CACHE_ROOT,data/FFHQ/fidelity_cache}
+fid_real_cache_name: ${oc.env:FFHQ_FID_CACHE_NAME,ffhq256_real_v1}
 latent: true
 
 # Epoch length for progress bars (70000 samples in FFHQ)

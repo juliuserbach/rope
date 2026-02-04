@@ -25,6 +25,10 @@ trainer:
   compile_policy: false
   online_encoding: false
   eval_interval: 500
+  fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
+  fid_cache_root: ${data.fid_cache_root}
+  fid_real_cache_name: ${data.fid_real_cache_name}
+  fid_distributed: false
   eval_metrics: 
     fid: true
     inception_score: true

@@ -12,6 +12,7 @@ import os
 import math
 import random
 import inspect
+import datetime
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
@@ -65,12 +66,15 @@ def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
     return nullcontext
 
 
-def setup_distributed() -> Tuple[bool, int, int, int]:
+def setup_distributed(timeout_seconds: Optional[int] = None) -> Tuple[bool, int, int, int]:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size <= 1:
         return False, 0, 1, 0
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl")
+        init_kwargs: Dict[str, Any] = {"backend": "nccl"}
+        if timeout_seconds is not None and int(timeout_seconds) > 0:
+            init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
+        dist.init_process_group(**init_kwargs)
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     return True, rank, world_size, local_rank
@@ -602,6 +606,11 @@ def evaluate_policy_metrics(
     vae_scale_factor: float,
     sample_mode: str,
     real_dataset_path: Optional[str | Path],
+    fid_tmp_dir: Optional[str | Path],
+    fid_cache_root: Optional[str | Path],
+    fid_real_cache_name: Optional[str],
+    fid_samples_find_deep: bool,
+    fid_distributed: bool,
     given_sudoku_numbers: Optional[list[Any]],
     online_encoding: bool,
     latent_mode: bool,
@@ -638,11 +647,17 @@ def evaluate_policy_metrics(
             num_images=num_eval_images,
             batch_size=sample_batch_size,
             num_classes=num_classes if num_classes and num_classes > 0 else None,
-            tmp_dir="fid_eval_tmp",
+            tmp_dir=fid_tmp_dir,
             sample_mode=(
                 sample_mode if sample_mode in {"sample", "greedy"} else "sample"
             ),
             real_dataset_path=real_dataset,
+            want_fid=want_fid,
+            want_inception_score=want_is,
+            cache_root=fid_cache_root,
+            real_cache_name=fid_real_cache_name,
+            samples_find_deep=bool(fid_samples_find_deep),
+            distributed_mode=bool(fid_distributed),
         )
         if want_fid:
             results["fid"] = fid_metrics.get("frechet_inception_distance", float("nan"))
@@ -2389,7 +2404,10 @@ def main(cfg: DictConfig) -> None:
     if cfg.generator_checkpoint in (None, "???"):
         raise ValueError("Set `generator_checkpoint` to a pretrained checkpoint path.")
 
-    distributed, rank, world_size, local_rank = setup_distributed()
+    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+    distributed, rank, world_size, local_rank = setup_distributed(
+        timeout_seconds=dist_timeout_seconds
+    )
     device_str = cfg.run.device
     if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
         device_str = "cpu"
@@ -2744,6 +2762,11 @@ def main(cfg: DictConfig) -> None:
                 vae_scale_factor=vae_scale_factor,
                 sample_mode=eval_sample_mode,
                 real_dataset_path=real_dataset_path,
+                fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                fid_distributed=bool(getattr(cfg.trainer, "fid_distributed", False)),
                 given_sudoku_numbers=given_sudoku_numbers,
                 online_encoding=online_encoding,
                 latent_mode=latent_mode,
@@ -3411,6 +3434,11 @@ def main(cfg: DictConfig) -> None:
                 vae_scale_factor=vae_scale_factor,
                 sample_mode=eval_sample_mode,
                 real_dataset_path=real_dataset_path,
+                fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                fid_distributed=bool(getattr(cfg.trainer, "fid_distributed", False)),
                 given_sudoku_numbers=eval_givens,
                 online_encoding=online_encoding,
                 latent_mode=latent_mode,
