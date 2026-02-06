@@ -2590,8 +2590,11 @@ def main(cfg: DictConfig) -> None:
             rank=rank,
             world_size=world_size,
         )
-    given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
-    given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers)
+    given_sudoku_numbers_cfg = getattr(cfg.data, "given_numbers", None)
+    if OmegaConf.is_config(given_sudoku_numbers_cfg):
+        given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers_cfg)
+    else:
+        given_sudoku_numbers = given_sudoku_numbers_cfg
     qual_data_iter: Optional[Iterator[Any]] = None
     eval_metrics_cfg = cfg.trainer.eval_metrics
     eval_metrics: Dict[str, Any] = {}
@@ -2823,6 +2826,11 @@ def main(cfg: DictConfig) -> None:
     eval_interval = max(1, eval_interval_cfg) if eval_interval_cfg > 0 else 0
     if not eval_metrics:
         eval_interval = 0
+    fid_distributed_eval = bool(getattr(cfg.trainer, "fid_distributed", False))
+    wants_fid_eval = bool(eval_metrics.get("fid")) or bool(
+        eval_metrics.get("inception_score")
+    )
+    run_eval_all_ranks = bool(distributed and fid_distributed_eval and wants_fid_eval)
     eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
     eval_batch_size = int(
         getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size)
@@ -2833,29 +2841,31 @@ def main(cfg: DictConfig) -> None:
     if eval_only:
         eval_results: Dict[str, float] = {}
         if eval_metrics:
-            eval_results = evaluate_policy_metrics(
-                policy.module if hasattr(policy, "module") else policy,
-                generator.module if hasattr(generator, "module") else generator,
-                eval_loader=eval_loader,
-                metrics_cfg=eval_metrics,
-                device=device,
-                num_eval_images=eval_num_images,
-                sample_batch_size=eval_batch_size,
-                vae=vae,
-                vae_scale_factor=vae_scale_factor,
-                sample_mode=eval_sample_mode,
-                real_dataset_path=real_dataset_path,
-                fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
-                fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
-                fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
-                fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
-                fid_distributed=bool(getattr(cfg.trainer, "fid_distributed", False)),
-                given_sudoku_numbers=given_sudoku_numbers,
-                online_encoding=online_encoding,
-                latent_mode=latent_mode,
-                num_classes=n_classes,
-                accuracy_classifier_path=str(cfg.env.classifier_path),
-            )
+            should_run_eval = run_eval_all_ranks or is_rank0(rank)
+            if should_run_eval:
+                eval_results = evaluate_policy_metrics(
+                    policy.module if hasattr(policy, "module") else policy,
+                    generator.module if hasattr(generator, "module") else generator,
+                    eval_loader=eval_loader,
+                    metrics_cfg=eval_metrics,
+                    device=device,
+                    num_eval_images=eval_num_images,
+                    sample_batch_size=eval_batch_size,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    sample_mode=eval_sample_mode,
+                    real_dataset_path=real_dataset_path,
+                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                    fid_distributed=fid_distributed_eval,
+                    given_sudoku_numbers=given_sudoku_numbers,
+                    online_encoding=online_encoding,
+                    latent_mode=latent_mode,
+                    num_classes=n_classes,
+                    accuracy_classifier_path=str(cfg.env.classifier_path),
+                )
             if is_rank0(rank):
                 print(f"[Eval] Results: {eval_results}")
                 if wandb_run is not None:
@@ -3585,38 +3595,47 @@ def main(cfg: DictConfig) -> None:
         eval_results: Dict[str, float] = {}
         if eval_interval > 0 and (
             update_idx % eval_interval == 0 or update_idx == start_update
-        ) and is_rank0(rank):
-            min_eval_givens = given_ratio * env.seq_len
-            eval_givens = [
-                n
-                for n in given_sudoku_numbers
-                if (n[0] if isinstance(n, (list, tuple)) else n) >= min_eval_givens
-            ]
-            eval_results = evaluate_policy_metrics(
-                policy.module if hasattr(policy, "module") else policy,
-                generator.module if hasattr(generator, "module") else generator,
-                eval_loader=eval_loader,
-                metrics_cfg=eval_metrics,
-                device=device,
-                num_eval_images=eval_num_images,
-                sample_batch_size=eval_batch_size,
-                vae=vae,
-                vae_scale_factor=vae_scale_factor,
-                sample_mode=eval_sample_mode,
-                real_dataset_path=real_dataset_path,
-                fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
-                fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
-                fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
-                fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
-                fid_distributed=bool(getattr(cfg.trainer, "fid_distributed", False)),
-                given_sudoku_numbers=eval_givens,
-                online_encoding=online_encoding,
-                latent_mode=latent_mode,
-                num_classes=n_classes,
-                accuracy_classifier_path=str(cfg.env.classifier_path),
-            )
-            metrics.update(eval_results)
-        if wandb_run is not None and is_rank0(rank):
+        ):
+            should_run_eval = run_eval_all_ranks or is_rank0(rank)
+            eval_givens: Optional[list[Any]] = None
+            if given_sudoku_numbers:
+                min_eval_givens = given_ratio * env.seq_len
+                eval_givens = [
+                    n
+                    for n in given_sudoku_numbers
+                    if (n[0] if isinstance(n, (list, tuple)) else n) >= min_eval_givens
+                ]
+            if should_run_eval:
+                eval_results = evaluate_policy_metrics(
+                    policy.module if hasattr(policy, "module") else policy,
+                    generator.module if hasattr(generator, "module") else generator,
+                    eval_loader=eval_loader,
+                    metrics_cfg=eval_metrics,
+                    device=device,
+                    num_eval_images=eval_num_images,
+                    sample_batch_size=eval_batch_size,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    sample_mode=eval_sample_mode,
+                    real_dataset_path=real_dataset_path,
+                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                    fid_distributed=fid_distributed_eval,
+                    given_sudoku_numbers=eval_givens,
+                    online_encoding=online_encoding,
+                    latent_mode=latent_mode,
+                    num_classes=n_classes,
+                    accuracy_classifier_path=str(cfg.env.classifier_path),
+                )
+                metrics.update(eval_results)
+        should_log_wandb = (
+            wandb_run is not None
+            and is_rank0(rank)
+            and (update_idx % log_interval == 0 or update_idx == 1)
+        )
+        if should_log_wandb:
             wandb_metrics = {
                 "train/reward": episode_reward,
                 "train/normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
@@ -3757,17 +3776,16 @@ def main(cfg: DictConfig) -> None:
                 )
 
             wandb_run.log(wandb_metrics, step=update_idx)
-
-            # Close policy visualization figure to free memory
-            if policy_viz_fig is not None:
-                plt.close(policy_viz_fig)
-            if generator_logprob_viz_fig is not None:
-                plt.close(generator_logprob_viz_fig)
             if eval_results:
                 wandb_run.log(
                     {f"eval/{key}": value for key, value in eval_results.items()},
                     step=update_idx,
                 )
+        # Close policy visualization figure to free memory
+        if policy_viz_fig is not None:
+            plt.close(policy_viz_fig)
+        if generator_logprob_viz_fig is not None:
+            plt.close(generator_logprob_viz_fig)
         if ckpt_manager.enabled and is_rank0(rank):
             ckpt_manager.save_step(
                 update_idx, lambda step=update_idx: build_payload(step), metrics
