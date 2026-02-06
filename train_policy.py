@@ -3,6 +3,7 @@ Hydra-driven training entry point for the pointer-based policy using GRPO.
 
 Run example:
     python train_policy.py generator_checkpoint=/path/to/checkpoint.pt freeze_generator=true
+    python train_policy.py freeze_generator=false
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-import torch.distributed as dist
+import torch.distributed as torch_dist
 from torchvision import transforms
 from torchvision.utils import save_image
 import wandb
@@ -47,6 +48,7 @@ from src.utils import decode, get_vae_scale_factor, prefill_sudoku_history
 from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
 from data.dataset_wrappers import OverfitSingleSampleDataset
+from ema_pytorch import EMA
 
 WandbRun = Any
 
@@ -70,12 +72,12 @@ def setup_distributed(timeout_seconds: Optional[int] = None) -> Tuple[bool, int,
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size <= 1:
         return False, 0, 1, 0
-    if not dist.is_initialized():
+    if not torch_dist.is_initialized():
         init_kwargs: Dict[str, Any] = {"backend": "nccl"}
         if timeout_seconds is not None and int(timeout_seconds) > 0:
             init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
-        dist.init_process_group(**init_kwargs)
-    rank = dist.get_rank()
+        torch_dist.init_process_group(**init_kwargs)
+    rank = torch_dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     return True, rank, world_size, local_rank
 
@@ -84,11 +86,63 @@ def is_rank0(rank: int) -> bool:
     return rank == 0
 
 
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Return the underlying module when wrapped by DDP or similar wrappers."""
+    return model.module if hasattr(model, "module") else model
+
+
+def select_model_for_eval(training_model: nn.Module, ema_wrapper: EMA | None) -> nn.Module:
+    """
+    Prefer EMA weights for rollouts/eval when initialized; fall back to online weights.
+    """
+    base_model = unwrap_model(training_model)
+    if ema_wrapper is None:
+        return base_model
+    try:
+        if hasattr(ema_wrapper, "initted") and not bool(ema_wrapper.initted.item()):
+            return base_model
+    except Exception:
+        # If the status check fails, fall back to EMA weights.
+        pass
+    return ema_wrapper.ema_model
+
+
+def load_ema_state(ema_wrapper: EMA | None, state: Any) -> None:
+    """
+    Load EMA weights from either ema_pytorch or legacy checkpoint formats.
+    """
+    if ema_wrapper is None or state is None:
+        return
+    try:
+        ema_wrapper.load_state_dict(state, strict=False)
+        ema_wrapper.initted.data.fill_(True)
+        return
+    except Exception:
+        pass
+    if isinstance(state, dict) and "model" in state:
+        ema_wrapper.ema_model.load_state_dict(state["model"], strict=False)
+        ema_wrapper.beta = float(state.get("decay", getattr(ema_wrapper, "beta", 0.0)))
+        num_updates = state.get("num_updates")
+        if num_updates is not None:
+            ema_wrapper.step.data.copy_(torch.tensor(int(num_updates), device=ema_wrapper.step.device))
+        ema_wrapper.initted.data.fill_(True)
+
+
+@contextmanager
+def swap_env_generator(env: Environment, generator: nn.Module) -> Iterator[None]:
+    original = env.generator
+    env.generator = generator
+    try:
+        yield
+    finally:
+        env.generator = original
+
+
 def load_pretrained_generator(
     checkpoint_path: Path,
     device: torch.device,
     freeze: bool,
-) -> Tuple[nn.Module, Dict[str, Any]]:
+) -> Tuple[nn.Module, Dict[str, Any], Any]:
     payload = torch.load(checkpoint_path, map_location=device)
     if not isinstance(payload, dict) or "model" not in payload:
         raise ValueError(
@@ -105,12 +159,13 @@ def load_pretrained_generator(
     generator, _ = build_generator_from_cfg(model_cfg, device=device)
 
     generator.load_state_dict(payload["model"])
+    ema_state = payload.get("ema")
 
     if freeze:
         generator.requires_grad_(False)
         generator.eval()
 
-    return generator, model_cfg
+    return generator, model_cfg, ema_state
 
 
 def build_dataloader(
@@ -1515,6 +1570,7 @@ def collect_episode(
     policy_amp_context: Callable[[], Any] | None = None,
     generator_amp_context: Callable[[], Any] | None = None,
     store_step_states: bool = True,
+    fast_rollout: bool = False,
 ) -> Dict[str, Any]:
 
     # Reset environment
@@ -1612,7 +1668,7 @@ def collect_episode(
         log_prob = dist.log_prob(action)  # (B,)
 
         with generator_context_factory():
-            next_state, reward, done, _ = env.step(state, action, t)
+            next_state, reward, done, _ = env.step(state, action, t, fast_rollout=fast_rollout)
         step_log_prob_sample_var = next_state.get("log_prob_sample_var")
         if step_log_prob_sample_var is not None:
             log_prob_sample_vars.append(step_log_prob_sample_var.detach())
@@ -1763,138 +1819,6 @@ def collect_episode(
                 - diffusion_losses * env.diffusion_reward_scale
             )
     return trajectory
-
-
-def _get_cfg_value(cfg: Any, key: str, default: Any) -> Any:
-    if cfg is None:
-        return default
-    if isinstance(cfg, dict):
-        return cfg.get(key, default)
-    getter = getattr(cfg, "get", None)
-    if callable(getter):
-        try:
-            return getter(key, default)
-        except TypeError:
-            pass
-    return getattr(cfg, key, default)
-
-
-def _set_cfg_value(cfg: Any, key: str, value: Any) -> None:
-    if cfg is None:
-        return
-    if isinstance(cfg, dict):
-        cfg[key] = value
-        return
-    try:
-        setattr(cfg, key, value)
-    except Exception:
-        if hasattr(cfg, "__setitem__"):
-            cfg[key] = value
-
-
-@contextmanager
-def _temporary_teacher_forcing(env: Environment, enabled: bool):
-    cfg = getattr(env, "config", None)
-    prev_value = _get_cfg_value(cfg, "teacher_forcing", False)
-    _set_cfg_value(cfg, "teacher_forcing", bool(enabled))
-    try:
-        yield
-    finally:
-        _set_cfg_value(cfg, "teacher_forcing", prev_value)
-
-
-def _clone_tensor(value: Any) -> Any:
-    if torch.is_tensor(value):
-        return value.detach().clone()
-    return value
-
-
-def _build_state_from_init_state(
-    env: Environment, init_state: Dict[str, Any]
-) -> Dict[str, Any]:
-    state: Dict[str, Any] = {
-        "history": _clone_tensor(init_state.get("history")),
-        "history_latent": _clone_tensor(init_state.get("history_latent")),
-        "history_idx": _clone_tensor(init_state.get("history_idx")),
-        "history_mask": _clone_tensor(init_state.get("history_mask")),
-        "mask": _clone_tensor(init_state.get("mask")),
-        "gt_image": _clone_tensor(init_state.get("gt_image")),
-        "gt": _clone_tensor(init_state.get("gt")),
-        "gt_patches": init_state.get("gt_patches"),
-        "condition": _clone_tensor(init_state.get("condition")),
-        "gt_digits": _clone_tensor(init_state.get("gt_digits")),
-        "given_mask": _clone_tensor(init_state.get("given_mask")),
-        "valid": _clone_tensor(init_state.get("valid")),
-        "done_mask": _clone_tensor(init_state.get("done_mask")),
-        "log_prob_noise_by_index": init_state.get("log_prob_noise_by_index"),
-        "kv_cache": env.generator.init_kv_cache(),
-    }
-    if state["valid"] is None and state["mask"] is not None:
-        state["valid"] = torch.ones(
-            state["mask"].shape[0], device=state["mask"].device
-        )
-    if state["done_mask"] is None and state["mask"] is not None:
-        state["done_mask"] = torch.zeros(
-            state["mask"].shape[0], device=state["mask"].device, dtype=torch.bool
-        )
-    return state
-
-
-def collect_teacher_forced_trajectory(
-    env: Environment,
-    policy: PointerPlanner,
-    trajectory: Dict[str, Any],
-    *,
-    policy_amp_context: Callable[[], Any] | None = None,
-    generator_amp_context: Callable[[], Any] | None = None,
-) -> Dict[str, Any]:
-    init_state = trajectory.get("init_state", {})
-    if not init_state:
-        return {}
-    start_t = int(trajectory.get("start_t", 0))
-
-    state = _build_state_from_init_state(env, init_state)
-
-    policy_cache = None
-    init_cache = getattr(policy, "init_kv_cache", None)
-    if callable(init_cache):
-        policy_cache = init_cache()
-    policy_context_factory = policy_amp_context or nullcontext
-    generator_context_factory = generator_amp_context or nullcontext
-
-    with torch.no_grad():
-        for t in range(start_t, env.seq_len):
-            history = state["history"]
-            history_idx = state["history_idx"]
-            mask = state["mask"]
-            condition = state.get("condition")
-            history_mask = state.get("history_mask")
-
-            with policy_context_factory():
-                policy_out = policy(
-                    history,
-                    history_idx,
-                    mask,
-                    condition,
-                    cache=policy_cache,
-                    history_mask=history_mask,
-                )
-            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
-            action = dist.sample()
-            with generator_context_factory():
-                next_state, _, _, _ = env.step(state, action, t, fast_rollout=True)
-            state = next_state
-
-    tf_trajectory: Dict[str, Any] = {
-        "history_full": state.get("history"),
-        "history_idx_full": state.get("history_idx"),
-        "history_mask_full": state.get("history_mask"),
-        "condition": state.get("condition"),
-        "init_state": init_state,
-        "start_t": start_t,
-        "teacher_forcing": True,
-    }
-    return tf_trajectory
 
 
 @torch.no_grad()
@@ -2345,29 +2269,12 @@ def generator_update(
     trajectory: Dict[str, Any],
     *,
     env: Optional[Environment] = None,
-    policy: Optional[PointerPlanner] = None,
-    use_teacher_forcing: bool = False,
     max_grad_norm: Optional[float] = None,
-    policy_amp_context: Callable[[], Any] | None = None,
     generator_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, float]:
     stats = {"generator_loss": 0.0, "updates": 0}
     if optimiser is None:
         return stats
-
-    if use_teacher_forcing:
-        if env is None or policy is None:
-            return stats
-        with _temporary_teacher_forcing(env, True):
-            tf_trajectory = collect_teacher_forced_trajectory(
-                env,
-                policy,
-                trajectory,
-                policy_amp_context=policy_amp_context,
-                generator_amp_context=generator_amp_context,
-            )
-        if tf_trajectory:
-            trajectory = tf_trajectory
 
     history_full = trajectory.get("history_full")
     history_idx_full = trajectory.get("history_idx_full")
@@ -2482,10 +2389,24 @@ def generator_update(
 @hydra.main(config_path="config", config_name="policy_train", version_base=None)
 def main(cfg: DictConfig) -> None:
     inject_generator_defaults(cfg.model)
-    print(OmegaConf.to_yaml(cfg, resolve=True))
+    missing_generator_checkpoint = OmegaConf.is_missing(cfg, "generator_checkpoint")
+    if missing_generator_checkpoint:
+        print(OmegaConf.to_yaml(cfg, resolve=False))
+    else:
+        print(OmegaConf.to_yaml(cfg, resolve=True))
 
-    if cfg.generator_checkpoint in (None, "???"):
-        raise ValueError("Set `generator_checkpoint` to a pretrained checkpoint path.")
+    generator_checkpoint = None
+    if not missing_generator_checkpoint:
+        generator_checkpoint = cfg.generator_checkpoint
+        if isinstance(generator_checkpoint, str):
+            if generator_checkpoint.strip() in {"", "???"}:
+                generator_checkpoint = None
+
+    if generator_checkpoint is None and bool(cfg.freeze_generator):
+        raise ValueError(
+            "Set `generator_checkpoint` to a pretrained checkpoint path "
+            "or set freeze_generator=false to train from scratch."
+        )
 
     dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
     distributed, rank, world_size, local_rank = setup_distributed(
@@ -2522,13 +2443,22 @@ def main(cfg: DictConfig) -> None:
 
     set_seed(int(cfg.run.seed) + rank)
 
-    checkpoint_path = Path(to_absolute_path(str(cfg.generator_checkpoint)))
-    generator, generator_cfg = load_pretrained_generator(
-        checkpoint_path,
-        device=device,
-        freeze=bool(cfg.freeze_generator),
-    )
-    generator_meta = resolve_model_meta(generator_cfg)
+    generator_ema_state = None
+    if generator_checkpoint is None:
+        if is_rank0(rank):
+            print(
+                "[Warning] generator_checkpoint is not set; initializing the "
+                "generator from config and training from scratch."
+            )
+        generator, generator_meta = build_generator_from_cfg(cfg.model, device=device)
+    else:
+        checkpoint_path = Path(to_absolute_path(str(generator_checkpoint)))
+        generator, generator_cfg, generator_ema_state = load_pretrained_generator(
+            checkpoint_path,
+            device=device,
+            freeze=bool(cfg.freeze_generator),
+        )
+        generator_meta = resolve_model_meta(generator_cfg)
     # overwrite diffusion_batch_mul
     if hasattr(cfg.model, "generator"):
         generator.diffusion_batch_mul = cfg.model.generator.diffusion_batch_mul
@@ -2536,6 +2466,20 @@ def main(cfg: DictConfig) -> None:
         generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
     if not cfg.freeze_generator:
         generator.train()
+    generator_base = generator
+    ema_decay = float(getattr(cfg.trainer, "ema_decay", 0.0))
+    ema_model: EMA | None = None
+    if ema_decay > 0.0:
+        ema_model = EMA(
+            generator_base,
+            beta=ema_decay,
+            update_after_step=100,
+            update_every=1,
+            include_online_model=False,
+        )
+        ema_model.ema_model.eval()
+        if generator_ema_state is not None:
+            load_ema_state(ema_model, generator_ema_state)
     if bool(cfg.trainer.get("compile_generator", False)):
         if hasattr(torch, "compile"):
             try:
@@ -2676,6 +2620,18 @@ def main(cfg: DictConfig) -> None:
         image_size=image_size,
         online_encode=online_encoding,
     )
+    generator_env = env
+    if generator_dataloader is not dataloader:
+        generator_env = Environment(
+            generator=generator,
+            dataloader=generator_dataloader,
+            vae=vae,
+            config=env_config,
+            device=device,
+            patch_size=patch_size,
+            image_size=image_size,
+            online_encode=online_encoding,
+        )
     prefill_mode = getattr(env, "prefill_mode", "sudoku")
     given_ratio_cfg = getattr(cfg.env, "given_ratio", None)
     if given_ratio_cfg is not None:
@@ -2755,6 +2711,8 @@ def main(cfg: DictConfig) -> None:
                 generator.module if hasattr(generator, "module") else generator
             ).state_dict()
             payload["optim_state_generator"] = optimiser_generator.state_dict()
+        if ema_model is not None:
+            payload["ema"] = ema_model.state_dict()
         return payload
 
     last_metrics: Dict[str, Any] = {}
@@ -2802,6 +2760,9 @@ def main(cfg: DictConfig) -> None:
                         print(
                             f"[Checkpoint] Failed to load generator optimiser state: {exc}"
                         )
+            ema_state = payload.get("ema")
+            if ema_model is not None and ema_state is not None:
+                load_ema_state(ema_model, ema_state)
 
             resume_step = int(payload.get("step", 0))
             last_metrics = payload.get("metrics", {}) or {}
@@ -2843,9 +2804,10 @@ def main(cfg: DictConfig) -> None:
         if eval_metrics:
             should_run_eval = run_eval_all_ranks or is_rank0(rank)
             if should_run_eval:
+                eval_generator = select_model_for_eval(generator_base, ema_model)
                 eval_results = evaluate_policy_metrics(
-                    policy.module if hasattr(policy, "module") else policy,
-                    generator.module if hasattr(generator, "module") else generator,
+                    unwrap_model(policy),
+                    eval_generator,
                     eval_loader=eval_loader,
                     metrics_cfg=eval_metrics,
                     device=device,
@@ -3008,18 +2970,11 @@ def main(cfg: DictConfig) -> None:
             tic.record()
         else:
             tic = time.time()
-        # sample given ratios according to a schedule from 0.8 to 0.25
-        if prefill_mode != "sudoku":
-            given_ratio = 0.0
-        elif given_ratio_cfg is not None:
+        # Use explicit config when provided; otherwise sample uniformly in [0, 1).
+        if given_ratio_cfg is not None:
             given_ratio = given_ratio_cfg
         else:
-            given_ratio = (
-                0.6  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
-            )
-        given_ratio = (
-            0.0  # 0.75 - float(update_idx) / float(total_updates) * (0.75 - 0.25)
-        )
+            given_ratio = random.random()
         want_policy_viz = bool(
             log_policy_heatmaps
             and (update_idx % policy_viz_interval == 0 or update_idx == 1)
@@ -3039,30 +2994,33 @@ def main(cfg: DictConfig) -> None:
             or want_generator_viz
             or want_signal_noise
         )
-        with torch.no_grad():
-            trajectory = collect_episode(
-                env,
-                policy,
-                device,
-                given_ratio,
-                group_size=grpo_group_size,
-                policy_amp_context=policy_amp_context,
-                generator_amp_context=generator_amp_context,
-                store_step_states=need_step_states,
-            )
+        rollout_generator = select_model_for_eval(generator_base, ema_model)
+        with swap_env_generator(env, rollout_generator):
+            with torch.no_grad():
+                trajectory = collect_episode(
+                    env,
+                    policy,
+                    device,
+                    given_ratio,
+                    group_size=grpo_group_size,
+                    policy_amp_context=policy_amp_context,
+                    generator_amp_context=generator_amp_context,
+                    store_step_states=need_step_states,
+                )
         greedy_rate_value = None
         if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
             init_state = trajectory.get("init_state")
             start_t = int(trajectory.get("start_t", 0))
             if isinstance(init_state, dict):
-                greedy_rate_value = greedy_success_rate(
-                    env,
-                    policy.module if hasattr(policy, "module") else policy,
-                    init_state=init_state,
-                    start_t=start_t,
-                    policy_amp_context=policy_amp_context,
-                    generator_amp_context=generator_amp_context,
-                )
+                with swap_env_generator(env, rollout_generator):
+                    greedy_rate_value = greedy_success_rate(
+                        env,
+                        policy.module if hasattr(policy, "module") else policy,
+                        init_state=init_state,
+                        start_t=start_t,
+                        policy_amp_context=policy_amp_context,
+                        generator_amp_context=generator_amp_context,
+                    )
 
         # Visualize policy probabilities
         policy_viz_fig = None
@@ -3116,84 +3074,85 @@ def main(cfg: DictConfig) -> None:
                         print(f"Warning: Failed to create policy visualization: {e}")
                         policy_viz_fig = None
         if want_generator_viz:
-            init_state = trajectory.get("init_state")
-            if init_state is not None and isinstance(init_state, dict):
-                given_mask = init_state.get("given_mask")
-                gt_digits = init_state.get("gt_digits")
+            with swap_env_generator(env, rollout_generator):
+                init_state = trajectory.get("init_state")
+                if init_state is not None and isinstance(init_state, dict):
+                    given_mask = init_state.get("given_mask")
+                    gt_digits = init_state.get("gt_digits")
 
-                if (
-                    given_mask is not None
-                    and viz_step_idx is not None
-                    and len(trajectory.get("actions", [])) > 0
-                ):
-                    try:
-                        history = trajectory["histories"][viz_step_idx][:1]
-                        history_idx = trajectory["history_idx"][viz_step_idx][:1]
-                        mask = trajectory["masks"][viz_step_idx]
-                        unavailable_mask = mask.logical_not()
-                        history_mask = None
-                        if trajectory.get("history_masks"):
-                            history_mask = trajectory["history_masks"][viz_step_idx][:1]
-                        elif history_idx is not None:
-                            history_mask = history_idx >= 0
-                        condition_steps = trajectory.get("conditions")
-                        condition = (
-                            condition_steps[viz_step_idx]
-                            if condition_steps is not None
-                            else trajectory.get("condition")
-                        )
-                        if condition is not None:
-                            condition = condition[:1]
-                        with torch.no_grad():
-                            gen = env.generator
-                            num_patches = int(given_mask.shape[1])
-                            query_all = torch.arange(
-                                num_patches, device=history.device
-                            ).view(1, -1)
-                            # generate() uses cross-attn only; all queries see full history without interacting.
-                            _, _, log_prob_grid = gen.generate(
-                                history,
-                                history_idx,
-                                query_idx=query_all,
-                                condition=condition,
-                                history_mask=history_mask,
-                                return_log_prob=True,
-                                log_prob_use_jacfwd=env.log_prob_reward_jacfwd,
-                                divergence_method=env.divergence_method,
-                                hutchinson_noise_type=env.hutchinson_noise_type,
-                                hutchinson_samples=env.hutchinson_samples,
-                                log_prob_compile=env.log_prob_reward_compile,
+                    if (
+                        given_mask is not None
+                        and viz_step_idx is not None
+                        and len(trajectory.get("actions", [])) > 0
+                    ):
+                        try:
+                            history = trajectory["histories"][viz_step_idx][:1]
+                            history_idx = trajectory["history_idx"][viz_step_idx][:1]
+                            mask = trajectory["masks"][viz_step_idx]
+                            unavailable_mask = mask.logical_not()
+                            history_mask = None
+                            if trajectory.get("history_masks"):
+                                history_mask = trajectory["history_masks"][viz_step_idx][:1]
+                            elif history_idx is not None:
+                                history_mask = history_idx >= 0
+                            condition_steps = trajectory.get("conditions")
+                            condition = (
+                                condition_steps[viz_step_idx]
+                                if condition_steps is not None
+                                else trajectory.get("condition")
                             )
-                        generator_logprob_viz_fig = visualize_sudoku_value_heatmap(
-                            values=log_prob_grid,
-                            given_mask=given_mask,
-                            unavailable_mask=unavailable_mask,
-                            gt_digits=gt_digits,
-                            batch_idx=0,
-                            grid_size=grid_side,
-                            title=(
-                                "Generator Log-Prob Heatmap "
-                                f"(Sampled per location) - Step {update_idx}"
-                            ),
-                            cmap="YlOrRd",
-                            colorbar_label="Log Prob",
-                            legend_label="Generator log-prob",
-                            save_path=(
-                                f"{cfg.run.output_dir}/policy_viz/logprob_heatmap_step_{update_idx:06d}.png"
-                                if is_rank0(rank)
-                                else None
-                            ),
-                        )
+                            if condition is not None:
+                                condition = condition[:1]
+                            with torch.no_grad():
+                                gen = env.generator
+                                num_patches = int(given_mask.shape[1])
+                                query_all = torch.arange(
+                                    num_patches, device=history.device
+                                ).view(1, -1)
+                                # generate() uses cross-attn only; all queries see full history without interacting.
+                                _, _, log_prob_grid = gen.generate(
+                                    history,
+                                    history_idx,
+                                    query_idx=query_all,
+                                    condition=condition,
+                                    history_mask=history_mask,
+                                    return_log_prob=True,
+                                    log_prob_use_jacfwd=env.log_prob_reward_jacfwd,
+                                    divergence_method=env.divergence_method,
+                                    hutchinson_noise_type=env.hutchinson_noise_type,
+                                    hutchinson_samples=env.hutchinson_samples,
+                                    log_prob_compile=env.log_prob_reward_compile,
+                                )
+                            generator_logprob_viz_fig = visualize_sudoku_value_heatmap(
+                                values=log_prob_grid,
+                                given_mask=given_mask,
+                                unavailable_mask=unavailable_mask,
+                                gt_digits=gt_digits,
+                                batch_idx=0,
+                                grid_size=grid_side,
+                                title=(
+                                    "Generator Log-Prob Heatmap "
+                                    f"(Sampled per location) - Step {update_idx}"
+                                ),
+                                cmap="YlOrRd",
+                                colorbar_label="Log Prob",
+                                legend_label="Generator log-prob",
+                                save_path=(
+                                    f"{cfg.run.output_dir}/policy_viz/logprob_heatmap_step_{update_idx:06d}.png"
+                                    if is_rank0(rank)
+                                    else None
+                                ),
+                            )
 
-                        if is_rank0(rank):
+                            if is_rank0(rank):
+                                print(
+                                    f"✓ Created generator log-prob visualization for step {update_idx}"
+                                )
+                        except Exception as e:
                             print(
-                                f"✓ Created generator log-prob visualization for step {update_idx}"
+                                f"Warning: Failed to create generator log-prob visualization: {e}"
                             )
-                    except Exception as e:
-                        print(
-                            f"Warning: Failed to create generator log-prob visualization: {e}"
-                        )
-                        generator_logprob_viz_fig = None
+                            generator_logprob_viz_fig = None
 
         batch_given = trajectory.get("given_ratio", given_ratio)
         if torch.is_tensor(batch_given):
@@ -3407,6 +3366,11 @@ def main(cfg: DictConfig) -> None:
         generator_loss_value: Optional[float] = None
         if optimiser_generator is not None:
             with torch.no_grad():
+                # time to update generator
+                start_event = torch.cuda.Event(enable_timing=True)
+                end_event = torch.cuda.Event(enable_timing=True)
+                start_event.record()
+                use_tf_rollout = bool(getattr(cfg.trainer, "generator_teacher_forcing", False))
                 gen_trajectory = collect_episode(
                     generator_env,
                     policy,
@@ -3416,23 +3380,19 @@ def main(cfg: DictConfig) -> None:
                     policy_amp_context=policy_amp_context,
                     generator_amp_context=generator_amp_context,
                     store_step_states=False,
+                    fast_rollout=use_tf_rollout,
                 )
-            # time to update generator
-            start_event = torch.cuda.Event(enable_timing=True)
-            end_event = torch.cuda.Event(enable_timing=True)
-            start_event.record()
-            use_tf_rollout = bool(getattr(cfg.trainer, "generator_teacher_forcing", False))
+            
             gen_stats = generator_update(
                 generator,
                 optimiser_generator,
                 gen_trajectory,
                 env=generator_env,
-                policy=policy,
-                use_teacher_forcing=use_tf_rollout,
                 max_grad_norm=float(cfg.grpo.max_grad_norm),
-                policy_amp_context=policy_amp_context,
                 generator_amp_context=generator_amp_context,
             )
+            if ema_model is not None and gen_stats.get("updates", 0) > 0:
+                ema_model.update()
             end_event.record()
             torch.cuda.synchronize()
             gen_update_time = start_event.elapsed_time(end_event) / 1000.0
@@ -3516,7 +3476,8 @@ def main(cfg: DictConfig) -> None:
         final_valid = trajectory.get("final_valid")
         final_l1 = trajectory.get("final_l1")
         if final_l1 is None:
-            final_l1 = _compute_final_sudoku_l1(trajectory, env)
+            with swap_env_generator(env, rollout_generator):
+                final_l1 = _compute_final_sudoku_l1(trajectory, env)
         accumulated_log_probs = trajectory.get("accumulated_log_probs")
         log_prob_l1_effect_rows: List[Tuple[int, float, float, float, float]] = [
             (k, float("nan"), 0.0, 0.0, 0.0) for k in range(1, 7)
@@ -3606,9 +3567,10 @@ def main(cfg: DictConfig) -> None:
                     if (n[0] if isinstance(n, (list, tuple)) else n) >= min_eval_givens
                 ]
             if should_run_eval:
+                eval_generator = select_model_for_eval(generator_base, ema_model)
                 eval_results = evaluate_policy_metrics(
-                    policy.module if hasattr(policy, "module") else policy,
-                    generator.module if hasattr(generator, "module") else generator,
+                    unwrap_model(policy),
+                    eval_generator,
                     eval_loader=eval_loader,
                     metrics_cfg=eval_metrics,
                     device=device,
@@ -3647,125 +3609,16 @@ def main(cfg: DictConfig) -> None:
                 "train/grad_norm": stats["grad_norm"],
                 "timing/collection_time": collection_time,
                 "timing/update_time": update_time,
-                "diagnostics/adv_mean": float(adv_mean.detach().item()),
-                "diagnostics/adv_std": float(adv_std.detach().item()),
-                "diagnostics/success_rate": success_rate,
-                "diagnostics/groups_with_signal": groups_with_signal,
-                "diagnostics/reward_var_per_step_mean": float(
-                    per_step_reward_var.detach().item()
-                ),
-                "diagnostics/reward_var_per_step_within_mean": float(
-                    per_step_reward_var.detach().item()
-                ),
-                "diagnostics/reward_var_per_step_between_mean": float(
-                    per_step_between_group_reward_var_mean.detach().item()
-                ),
-                "diagnostics/running_return_mean": float(running_return_mean),
             }
-            if log_prob_sample_var is not None:
-                wandb_metrics["diagnostics/log_prob_sample_var_mean"] = float(
-                    log_prob_sample_var.mean().item()
-                )
-                wandb_metrics["diagnostics/log_prob_sample_std_mean"] = float(
-                    log_prob_sample_var.sqrt().mean().item()
-                )
-                if log_prob_mean_var is not None:
-                    wandb_metrics["diagnostics/log_prob_mean_var_mean"] = float(
-                        log_prob_mean_var.mean().item()
-                    )
-            if greedy_rate_value is not None:
-                wandb_metrics["diagnostics/success_rate_greedy"] = float(greedy_rate_value)
-            if "cache_seq_logprob_abs_mean" in stats:
-                wandb_metrics["diagnostics/cache_seq_logprob_abs_mean"] = stats[
-                    "cache_seq_logprob_abs_mean"
-                ]
-                wandb_metrics["diagnostics/cache_seq_logprob_abs_max"] = stats[
-                    "cache_seq_logprob_abs_max"
-                ]
-                wandb_metrics["diagnostics/cache_seq_action_logprob_abs_mean"] = stats[
-                    "cache_seq_action_logprob_abs_mean"
-                ]
-                wandb_metrics["diagnostics/cache_seq_action_logprob_abs_max"] = stats[
-                    "cache_seq_action_logprob_abs_max"
-                ]
-            if valid_prefix_len_mean is not None:
-                wandb_metrics["diagnostics/valid_prefix_len_mean"] = (
-                    valid_prefix_len_mean
-                )
-            if valid_prefix_fraction_mean is not None:
-                wandb_metrics["diagnostics/valid_prefix_fraction"] = (
-                    valid_prefix_fraction_mean
-                )
             if generator_loss_value is not None:
                 wandb_metrics["train/generator_loss"] = generator_loss_value
-            if log_prob_step_metrics:
-                for key, value in log_prob_step_metrics.items():
-                    wandb_metrics[f"diagnostics/{key}"] = value
-            if return_std_per_group.numel() > 0:
-                wandb_metrics["diagnostics/return_std_per_group"] = wandb.Histogram(
-                    return_std_per_group.detach().cpu().numpy()
-                )
-            if first_invalid_step is not None and first_invalid_step.numel() > 0:
-                wandb_metrics["diagnostics/first_invalid_step"] = wandb.Histogram(
-                    first_invalid_step.detach().cpu().numpy()
-                )
             if diagnostics_metrics:
-                for key, value in diagnostics_metrics.items():
-                    wandb_metrics[f"diagnostics/{key}"] = value
-            if log_prob_logging_enabled:
-                effect_table = wandb.Table(
-                    columns=["L1_bucket", "cohens_d", "cohens_d_display", "count", "has_effect"]
-                )
-                for row in log_prob_l1_effect_rows:
-                    effect_table.add_data(*row)
-                wandb_metrics["diagnostics/log_prob_L1_cohens_d_table"] = effect_table
-                wandb_metrics["diagnostics/log_prob_L1_cohens_d_bar"] = wandb.plot.bar(
-                    effect_table,
-                    "L1_bucket",
-                    "cohens_d_display",
-                    title="Cohen's d: log-prob (L1=0 vs L1=k)",
-                )
-
-            if (
-                log_prob_logging_enabled
-                and
-                log_prob_step_table_data is not None
-                and log_logprob_by_step_interval > 0
-                and (update_idx % log_logprob_by_step_interval == 0 or update_idx == 1)
-            ):
-                step_indices, step_means, step_stds = log_prob_step_table_data
-                step_indices = step_indices.detach().cpu().tolist()
-                step_means = step_means.detach().cpu().tolist()
-                step_stds = step_stds.detach().cpu().tolist()
-                table = wandb.Table(
-                    columns=["step", "log_prob_mean", "log_prob_std"]
-                )
-                for step_idx, mean_val, std_val in zip(
-                    step_indices, step_means, step_stds
-                ):
-                    table.add_data(int(step_idx), float(mean_val), float(std_val))
-                wandb_metrics["diagnostics/log_prob_by_step_table"] = table
-
-            if signal_noise_enabled and (
-                update_idx % signal_noise_interval == 0 or update_idx == 1
-            ):
-                signal_noise_metrics = compute_signal_noise_diagnostics(
-                    env=env,
-                    trajectory=trajectory,
-                    step_idx=int(signal_noise_cfg.get("step", 0)),
-                    num_actions=int(signal_noise_cfg.get("num_actions", 4)),
-                    num_samples=int(signal_noise_cfg.get("num_samples", 4)),
-                    batch_size=int(signal_noise_cfg.get("batch_size", 1)),
-                    mode=str(signal_noise_cfg.get("mode", "sample")),
-                    include_policy_action=bool(
-                        signal_noise_cfg.get("include_policy_action", True)
-                    ),
-                    share_noise_across_actions=bool(
-                        signal_noise_cfg.get("share_noise_across_actions", False)
-                    ),
-                )
-                if signal_noise_metrics:
-                    wandb_metrics.update(signal_noise_metrics)
+                l1_mean = diagnostics_metrics.get("L1_mean")
+                if l1_mean is not None:
+                    wandb_metrics["train/L1_mean"] = float(l1_mean)
+                cohens_d = diagnostics_metrics.get("log_prob_cohens_d")
+                if cohens_d is not None:
+                    wandb_metrics["train/log_prob_cohens_d"] = float(cohens_d)
 
             # Log policy heatmap visualization
             if policy_viz_fig is not None:
@@ -3836,7 +3689,7 @@ def main(cfg: DictConfig) -> None:
             givens_batch = next_givens_batch(qual_num)
             images_render, frame_stack, attention_records, rollout_viz = render_policy_rollout(
                 policy,
-                generator,
+                rollout_generator,
                 render_labels,
                 sample_mode=qual_mode,
                 log_attention=log_attention_heatmaps,
@@ -3996,8 +3849,8 @@ def main(cfg: DictConfig) -> None:
 
     if wandb_run is not None:
         wandb_run.finish()
-    if distributed and dist.is_initialized():
-        dist.destroy_process_group()
+    if distributed and torch_dist.is_initialized():
+        torch_dist.destroy_process_group()
 
 
 if __name__ == "__main__":
