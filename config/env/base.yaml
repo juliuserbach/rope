@@ -6,6 +6,7 @@ pointer_d: 64
 teacher_forcing: false
 terminate_on_invalid: false
 prefill: sudoku
+given_ratio: null
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
 givens:
