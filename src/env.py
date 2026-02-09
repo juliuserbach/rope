@@ -7,7 +7,7 @@ from src.vae import AutoencoderKL
 import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
-from src.utils import get_vae_scale_factor, prefill_sudoku_history
+from src.utils import get_vae_scale_factor
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
@@ -143,7 +143,7 @@ class Environment():
             }
             return diagnostics
 
-    def reset(self, given_ratio: float , group_size: int = 1):
+    def reset(self, given_ratio: float | torch.Tensor, group_size: int = 1):
         # given_ratio may be a scalar or per-sample tensor; values are clipped to [0, 1].
         try:
             sample = next(self.data_iter)
@@ -182,11 +182,18 @@ class Environment():
             label_condition = condition
 
         batch_size = gt.shape[0]
+        if (
+            group_size > 1
+            and given_ratio_tensor.numel() == base_batch_size
+            and batch_size == base_batch_size * group_size
+        ):
+            given_ratio_tensor = given_ratio_tensor.repeat_interleave(group_size)
         if given_ratio_tensor.numel() == 1 and batch_size > 1:
             given_ratio_tensor = given_ratio_tensor.expand(batch_size)
         elif given_ratio_tensor.numel() != batch_size:
             raise ValueError(
-                f"given_ratio must be a scalar or per-sample tensor of size {batch_size}."
+                f"given_ratio must be a scalar or per-sample tensor of size "
+                f"{batch_size} (or base size {base_batch_size} when group_size>1)."
             )
         given_ratio_tensor = given_ratio_tensor.clamp(0.0, 1.0)
         self.given_ratio = given_ratio_tensor
@@ -232,17 +239,12 @@ class Environment():
 
         if self.sudoku_mode:
             num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
-            permutation = None
             givens_cfg = self.config.get("givens", None)
             givens_mode = "random"
             givens_seed = 0
-            givens_history_order = "random"
             if givens_cfg is not None:
                 givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
                 givens_seed = int(givens_cfg.get("seed", givens_seed))
-                givens_history_order = str(
-                    givens_cfg.get("history_order", givens_history_order)
-                ).lower().strip()
 
             if givens_mode == "fixed":
                 needs_init = (
@@ -264,7 +266,7 @@ class Environment():
                 if base_perm.device != device:
                     base_perm = base_perm.to(device)
                 base_perm = base_perm.expand(base_batch_size, -1)
-                permutation = (
+                given_permutation = (
                     base_perm.repeat_interleave(group_size, dim=0)
                     if group_size > 1
                     else base_perm
@@ -273,42 +275,32 @@ class Environment():
                 base_perm = torch.argsort(
                     torch.rand(base_batch_size, self.seq_len, device=device), dim=-1
                 )
-                permutation = base_perm.repeat_interleave(group_size, dim=0)
-            history, history_idx, history_mask, mask = prefill_sudoku_history(
-                patch_tokens=gt_patches,
-                num_given=num_given,
-                img_size=self.image_size,
-                patch_size=self.generator.patch_size,
-                device=device,
-                permutation=permutation,
-                require_uniform=False,
-            )
-            if (
-                givens_history_order in {"sorted", "canonical"}
-                and history_idx.numel() > 0
-                and history.shape[1] > 0
-            ):
-                # Sort the prefilled givens by cell index (history_idx) to reduce order noise.
-                # Keep padded entries at the end by assigning them a large sort key.
-                num_patches = int(self.seq_len)
-                pad_key = num_patches + 1
-                sort_key = torch.where(
-                    history_mask.to(torch.bool),
-                    history_idx,
-                    torch.full_like(history_idx, pad_key),
+                given_permutation = base_perm.repeat_interleave(group_size, dim=0)
+            else:
+                given_permutation = torch.argsort(
+                    torch.rand(batch_size, self.seq_len, device=device), dim=-1
                 )
-                order = torch.argsort(sort_key, dim=1)
-                history_idx = torch.gather(history_idx, 1, order)
-                history_mask = torch.gather(history_mask, 1, order)
-                order_expanded = order.unsqueeze(-1).expand(-1, -1, history.shape[-1])
-                history = torch.gather(history, 1, order_expanded)
+
+            given_step_mask = (
+                torch.arange(self.seq_len, device=device).unsqueeze(0)
+                < num_given.unsqueeze(1)
+            )
+            given_mask = torch.zeros(
+                batch_size, self.seq_len, device=device, dtype=torch.bool
+            )
+            given_mask.scatter_(1, given_permutation, given_step_mask)
         else:
-            history = gt_patches.new_empty((batch_size, 0, gt_patches.shape[-1]))
-            history_idx = torch.empty((batch_size, 0), device=device, dtype=torch.long)
-            history_mask = torch.empty((batch_size, 0), device=device, dtype=torch.bool)
-            mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
+            num_given = torch.zeros(batch_size, device=device, dtype=torch.long)
+            given_permutation = torch.arange(
+                self.seq_len, device=device, dtype=torch.long
+            ).unsqueeze(0).expand(batch_size, -1)
+            given_mask = torch.zeros(batch_size, self.seq_len, device=device, dtype=torch.bool)
+
+        history = gt_patches.new_empty((batch_size, 0, gt_patches.shape[-1]))
+        history_idx = torch.empty((batch_size, 0), device=device, dtype=torch.long)
+        history_mask = torch.empty((batch_size, 0), device=device, dtype=torch.bool)
+        mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
         history_latent = self.generator.to_latent(history)
-        given_mask = mask.logical_not()
         condition_mode = str(self.config.get("condition_mode", "labels")).lower()
         if condition_mode in {"labels", "label"}:
             condition = label_condition
@@ -319,7 +311,8 @@ class Environment():
             "history_only",
             "none",
         }:
-            # Givens are already part of the prefilled history/context.
+            # For full-sequence Sudoku rollouts, givens are injected via forced
+            # teacher-forced steps and therefore do not require extra condition tokens.
             condition = None
         else:
             raise ValueError(
@@ -400,6 +393,8 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
+            'num_given': num_given,
+            'given_permutation': given_permutation,
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
@@ -433,6 +428,8 @@ class Environment():
         condition = state['condition']
         gt_digits = state.get('gt_digits')
         given_mask = state.get('given_mask')
+        num_given = state.get('num_given')
+        given_permutation = state.get('given_permutation')
         kv_cache = state.get('kv_cache', None)
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
@@ -446,11 +443,28 @@ class Environment():
         final_l1 = state.get('final_l1')
         sudoku_mode = self.sudoku_mode
 
-        if action.dim() == 1:
-            query_idx = action.unsqueeze(1)
+        if num_given is None:
+            num_given = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.long)
+        elif not torch.is_tensor(num_given):
+            num_given = torch.full(
+                (mask.shape[0],), int(num_given), device=mask.device, dtype=torch.long
+            )
         else:
+            num_given = num_given.to(device=mask.device, dtype=torch.long)
+
+        given_step_mask = active_mask & (t < num_given)
+        if given_permutation is not None and torch.is_tensor(given_permutation) and t < given_permutation.shape[1]:
+            forced_query_idx = given_permutation[:, t]
+        else:
+            forced_query_idx = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.long)
+
+        if action.dim() == 1:
             query_idx = action
+        else:
+            query_idx = action.squeeze(-1)
         query_idx = query_idx.long()
+        query_idx = torch.where(given_step_mask, forced_query_idx.to(query_idx.device), query_idx)
+        query_idx = query_idx.unsqueeze(1)
         safe_query_idx = torch.where(
             active_mask.unsqueeze(1),
             query_idx,
@@ -460,6 +474,7 @@ class Environment():
         batch_size = mask.shape[0]
         batch_indices = torch.arange(batch_size, device=mask.device)
         flat_query_idx = safe_query_idx.squeeze(-1)
+        predict_mask = active_mask & ~given_step_mask
         if flat_query_idx.ndim == 0:
             flat_query_idx = flat_query_idx.unsqueeze(0)
         target_patches = state['gt_patches']
@@ -521,6 +536,8 @@ class Environment():
                 'condition': condition,
                 'gt_digits': gt_digits,
                 'given_mask': given_mask,
+                'num_given': num_given,
+                'given_permutation': given_permutation,
                 'kv_cache': kv_cache,
                 'solution_set': solution_set,
                 'solution_mask': solution_mask,
@@ -708,6 +725,11 @@ class Environment():
 
         # per-step reward kept per sample (B,)
         predicted_patch = sampled_patch.squeeze(1)
+        predicted_patch = torch.where(
+            given_step_mask.view(batch_size, 1),
+            target_patch,
+            predicted_patch,
+        )
         reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
         diffusion_loss = None
 
@@ -727,10 +749,15 @@ class Environment():
             reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
         if self.log_prob_reward and log_prob is not None:
             log_prob_per_sample = log_prob.sum(dim=1)
-            reward = reward + log_prob_per_sample * self.log_prob_reward_scale
+            reward = reward + (
+                torch.where(
+                    predict_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+                )
+                * self.log_prob_reward_scale
+            )
             # accumulate log probs for diagnostics (only for active samples)
             accumulated_log_probs = accumulated_log_probs + torch.where(
-                active_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+                predict_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
             )
 
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
@@ -883,20 +910,30 @@ class Environment():
         else:
             done_by_invalid = torch.zeros_like(done_mask)
 
-        # update history
+        # update history. Givens are always teacher-forced.
+        target_patch_token = target_patch.unsqueeze(1)
+        target_latent_patch = self.generator.to_latent(target_patch_token)
         if self.config.teacher_forcing:
-            new_patch = target_patch.unsqueeze(1)
-            # encode target patch to latent space
-            target_latent_patch = self.generator.to_latent(new_patch)
+            new_patch = target_patch_token
+            new_patch_latent = target_latent_patch
         else:
-            new_patch = sampled_patch
-            target_latent_patch = sampled_patch_latent
+            if sampled_patch_latent is None:
+                sampled_patch_latent = self.generator.to_latent(sampled_patch)
+            force_mask = given_step_mask.view(batch_size, 1, 1)
+            new_patch = torch.where(force_mask, target_patch_token, sampled_patch)
+            new_patch_latent = torch.where(
+                force_mask,
+                target_latent_patch,
+                sampled_patch_latent,
+            )
         # avoid updating samples that were already done before this step
         active_patch_mask = active_mask.view(batch_size, 1, 1)
         new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
-        target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
+        new_patch_latent = torch.where(
+            active_patch_mask, new_patch_latent, torch.zeros_like(new_patch_latent)
+        )
         history = torch.cat([history, new_patch], dim=1)
-        history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+        history_latent = torch.cat([history_latent, new_patch_latent], dim=1)
         appended_idx = torch.where(
             active_mask.view(batch_size, 1),
             safe_query_idx,
@@ -914,8 +951,8 @@ class Environment():
         done_by_horizon = mask.sum(dim=1) == 0
         done_mask = torch.logical_or(done_mask, done_by_horizon)
 
-        # zero out rewards for samples that were already finished before this step
-        reward = torch.where(active_mask, reward, torch.zeros_like(reward))
+        # zero out rewards for samples without a policy decision this step
+        reward = torch.where(predict_mask, reward, torch.zeros_like(reward))
 
         done = bool(done_mask.all() or t == self.seq_len - 1)
         if done and sudoku_mode:
@@ -982,6 +1019,8 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
+            'num_given': num_given,
+            'given_permutation': given_permutation,
             'kv_cache': kv_cache,
             'solution_set': solution_set,
             'solution_mask': solution_mask,

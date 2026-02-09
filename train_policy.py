@@ -87,6 +87,115 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     return model.module if hasattr(model, "module") else model
 
 
+def _normalize_given_ratio_sampling_mode(mode: Any) -> str:
+    normalized = str(mode or "per_update").strip().lower()
+    if normalized not in {"per_update", "per_group"}:
+        raise ValueError(
+            "env.given_ratio_sampling must be one of: 'per_update', 'per_group'."
+        )
+    return normalized
+
+
+def _sample_given_ratio_for_update(
+    given_ratio_cfg: Any,
+    *,
+    sampling_mode: str,
+    base_batch_size: int,
+    device: torch.device,
+) -> float | Tensor:
+    """
+    Sample the given-ratio input for this update.
+
+    Supported config forms:
+      - `null`: uniform in [0, 1)
+      - scalar: fixed ratio
+      - [low, high]: uniform range
+      - [v1, v2, ...]: discrete choices
+    """
+
+    def _sample_from_range(low: float, high: float) -> float | Tensor:
+        low_f = float(low)
+        high_f = float(high)
+        if high_f < low_f:
+            low_f, high_f = high_f, low_f
+        if sampling_mode == "per_group":
+            if low_f == high_f:
+                return torch.full(
+                    (base_batch_size,),
+                    low_f,
+                    device=device,
+                    dtype=torch.float32,
+                )
+            return torch.empty(base_batch_size, device=device, dtype=torch.float32).uniform_(
+                low_f, high_f
+            )
+        if low_f == high_f:
+            return low_f
+        return random.uniform(low_f, high_f)
+
+    def _sample_from_values(values: list[float]) -> float | Tensor:
+        if len(values) == 1:
+            single = float(values[0])
+            if sampling_mode == "per_group":
+                return torch.full(
+                    (base_batch_size,),
+                    single,
+                    device=device,
+                    dtype=torch.float32,
+                )
+            return single
+        if sampling_mode == "per_group":
+            choices = torch.tensor(values, device=device, dtype=torch.float32)
+            idx = torch.randint(
+                low=0,
+                high=len(values),
+                size=(base_batch_size,),
+                device=device,
+            )
+            return choices[idx]
+        return float(random.choice(values))
+
+    if given_ratio_cfg is None:
+        if sampling_mode == "per_group":
+            return torch.rand(base_batch_size, device=device, dtype=torch.float32)
+        return random.random()
+
+    if isinstance(given_ratio_cfg, (int, float)):
+        return _sample_from_range(float(given_ratio_cfg), float(given_ratio_cfg))
+
+    if isinstance(given_ratio_cfg, (list, tuple)):
+        values = [float(v) for v in given_ratio_cfg]
+        if len(values) == 0:
+            raise ValueError("env.given_ratio list/tuple must not be empty.")
+        if len(values) == 2:
+            return _sample_from_range(values[0], values[1])
+        return _sample_from_values(values)
+
+    raise TypeError(
+        "env.given_ratio must be null, a scalar, or a list/tuple of numeric values."
+    )
+
+
+def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> Tensor:
+    """
+    Keep planner input valid when some samples should not act.
+    For rows with no remaining candidates, expose a dummy candidate index 0.
+    """
+    mask_bool = mask.to(torch.bool)
+    if done_mask is None:
+        return mask_bool
+    done_bool = done_mask.to(device=mask_bool.device, dtype=torch.bool)
+    if not bool(done_bool.any()):
+        return mask_bool
+    no_actions = ~mask_bool.any(dim=1)
+    force_rows = done_bool | no_actions
+    if not bool(force_rows.any()):
+        return mask_bool
+    safe_mask = mask_bool.clone()
+    safe_mask[force_rows, 0] = True
+    return safe_mask
+
+
 def select_model_for_eval(training_model: nn.Module, ema_wrapper: EMA | None) -> nn.Module:
     """
     Prefer EMA weights for rollouts/eval when initialized; fall back to online weights.
@@ -1549,7 +1658,7 @@ def collect_episode(
     env: Environment,
     policy: PointerPlanner,
     device: torch.device,
-    given_ratio: float = 0.0,
+    given_ratio: float | Tensor = 0.0,
     group_size: int = 1,
     *,
     policy_amp_context: Callable[[], Any] | None = None,
@@ -1584,6 +1693,16 @@ def collect_episode(
         ),
         "gt_digits": state.get("gt_digits"),
         "given_mask": state.get("given_mask"),
+        "num_given": (
+            state["num_given"].detach().clone()
+            if torch.is_tensor(state.get("num_given"))
+            else state.get("num_given")
+        ),
+        "given_permutation": (
+            state["given_permutation"].detach().clone()
+            if torch.is_tensor(state.get("given_permutation"))
+            else state.get("given_permutation")
+        ),
         "valid": state.get("valid"),
         "done_mask": state.get("done_mask"),
         "log_prob_noise_by_index": state.get("log_prob_noise_by_index"),
@@ -1609,10 +1728,16 @@ def collect_episode(
     valids: List[Tensor] = []
     log_prob_sample_vars: List[Tensor] = []
     log_prob_mean_vars: List[Tensor] = []
+    policy_masks: List[Tensor] = []
+    start_t_per_sample = state.get("num_given")
+    if not torch.is_tensor(start_t_per_sample):
+        start_t_per_sample = torch.zeros(
+            state["mask"].shape[0], device=device, dtype=torch.long
+        )
+    else:
+        start_t_per_sample = start_t_per_sample.to(device=device, dtype=torch.long)
 
-    start_t = int(given_ratio * env.seq_len)
-
-    for t in range(start_t, env.seq_len):
+    for t in range(env.seq_len):
         history = state["history"]  # (B, t, dim_patch)
         history_idx = state["history_idx"]  # (B, t)
         mask = state["mask"]  # (B, N)
@@ -1623,14 +1748,27 @@ def collect_episode(
             done_mask = torch.zeros(
                 history.shape[0], device=history.device, dtype=torch.bool
             )
+        if bool(done_mask.all()) and len(actions) > 0:
+            break
         active_mask = ~done_mask
+        given_step_mask = active_mask & (t < start_t_per_sample)
+        policy_active_mask = active_mask & ~given_step_mask
+        given_mask = state.get("given_mask")
+        policy_mask = mask.to(torch.bool)
+        if torch.is_tensor(given_mask):
+            policy_mask = policy_mask & ~given_mask.to(
+                device=policy_mask.device, dtype=torch.bool
+            )
+        # Rows not taking a policy action this step use a dummy candidate.
+        policy_mask = _ensure_policy_candidate_mask(policy_mask, ~policy_active_mask)
 
         # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
         if store_step_states:
             histories.append(history.detach().clone())
             history_indices.append(history_idx.detach().clone())
         masks.append(mask.detach().clone())
-        active_masks.append(active_mask.detach().clone())
+        policy_masks.append(policy_mask.detach().clone())
+        active_masks.append(policy_active_mask.detach().clone())
         if store_step_states and history_mask is not None:
             history_masks.append(history_mask.detach().clone())
         if store_step_states and condition is not None:
@@ -1640,7 +1778,7 @@ def collect_episode(
             policy_out = policy(
                 history,
                 history_idx,
-                mask,
+                policy_mask,
                 condition,
                 cache=policy_cache,
             )
@@ -1649,8 +1787,16 @@ def collect_episode(
             dist = policy_out[0]
         else:
             dist = policy_out
-        action = dist.sample()  # (B, dim_patch)
-        log_prob = dist.log_prob(action)  # (B,)
+        sampled_action = dist.sample()  # (B,)
+        action = sampled_action.to(torch.long)
+        given_permutation = state.get("given_permutation")
+        if torch.is_tensor(given_permutation) and t < given_permutation.shape[1]:
+            forced_action = given_permutation[:, t].to(device=action.device, dtype=torch.long)
+        else:
+            forced_action = torch.zeros_like(action)
+        action = torch.where(given_step_mask, forced_action, action)
+        log_prob = dist.log_prob(sampled_action)
+        log_prob = torch.where(policy_active_mask, log_prob, torch.zeros_like(log_prob))
 
         with generator_context_factory():
             next_state, reward, done, _ = env.step(state, action, t, fast_rollout=fast_rollout)
@@ -1660,6 +1806,7 @@ def collect_episode(
             step_log_prob_mean_var = next_state.get("log_prob_mean_var")
             if step_log_prob_mean_var is not None:
                 log_prob_mean_vars.append(step_log_prob_mean_var.detach())
+        reward = torch.where(policy_active_mask, reward, torch.zeros_like(reward))
 
         actions.append(action.detach())
         log_probs.append(log_prob.detach())
@@ -1671,7 +1818,8 @@ def collect_episode(
 
     trajectory = {
         "masks": masks,
-        "active": torch.stack(active_masks),  # (T, B) active before each action
+        "policy_masks": policy_masks,
+        "active": torch.stack(active_masks),  # (T, B) policy-active before each action
         "actions": torch.stack(actions),  # (T, B)
         "log_probs": torch.stack(log_probs),  # (T, B)
         "rewards": torch.stack(rewards),  # (T, B)
@@ -1710,7 +1858,8 @@ def collect_episode(
     accumulated_log_probs = state.get("accumulated_log_probs")
     if accumulated_log_probs is not None:
         trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
-    trajectory["start_t"] = start_t
+    trajectory["start_t"] = 0
+    trajectory["start_t_per_sample"] = start_t_per_sample.detach().clone()
     diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
     if diffusion_reward_mode == "post_episode" and env.diffusion_reward:
         history_full = trajectory.get("history_full")
@@ -1730,13 +1879,21 @@ def collect_episode(
                 loss_mask = torch.ones_like(history_idx_full, dtype=torch.bool)
             else:
                 loss_mask = history_mask_full.to(dtype=torch.bool)
-            if start_t > 0:
-                given_mask = (
-                    torch.arange(loss_mask.shape[1], device=loss_mask.device)
-                    .unsqueeze(0)
-                    .lt(start_t)
+            rollout_start_per_sample = trajectory.get("start_t_per_sample")
+            if rollout_start_per_sample is None:
+                rollout_start_per_sample = torch.zeros(
+                    loss_mask.shape[0], device=loss_mask.device, dtype=torch.long
                 )
-                loss_mask = loss_mask & ~given_mask
+            else:
+                rollout_start_per_sample = rollout_start_per_sample.to(
+                    device=loss_mask.device, dtype=torch.long
+                )
+            given_mask = (
+                torch.arange(loss_mask.shape[1], device=loss_mask.device)
+                .unsqueeze(0)
+                .lt(rollout_start_per_sample.unsqueeze(1))
+            )
+            loss_mask = loss_mask & ~given_mask
             batch_chunk = int(
                 env.config["reward"].get("diffusion_reward_batch_chunk", 0)
             )
@@ -1782,8 +1939,8 @@ def collect_episode(
                         loss_mask=loss_mask[slice_obj],
                     )
             total_steps = trajectory["rewards"].shape[0]
-            end_t = min(start_t + total_steps, diffusion_loss_seq.shape[1])
-            diffusion_losses = diffusion_loss_seq[:, start_t:end_t]
+            end_t = min(total_steps, diffusion_loss_seq.shape[1])
+            diffusion_losses = diffusion_loss_seq[:, :end_t]
             if diffusion_losses.shape[1] < total_steps:
                 pad = total_steps - diffusion_losses.shape[1]
                 pad_tensor = torch.zeros(
@@ -1812,7 +1969,6 @@ def greedy_success_rate(
     policy: PointerPlanner,
     *,
     init_state: Dict[str, Any],
-    start_t: int,
     policy_amp_context: Callable[[], Any] | None = None,
     generator_amp_context: Callable[[], Any] | None = None,
 ) -> float:
@@ -1832,6 +1988,16 @@ def greedy_success_rate(
         "condition": init_state.get("condition"),
         "gt_digits": init_state.get("gt_digits"),
         "given_mask": init_state.get("given_mask"),
+        "num_given": (
+            init_state["num_given"].detach().clone()
+            if torch.is_tensor(init_state.get("num_given"))
+            else init_state.get("num_given")
+        ),
+        "given_permutation": (
+            init_state["given_permutation"].detach().clone()
+            if torch.is_tensor(init_state.get("given_permutation"))
+            else init_state.get("given_permutation")
+        ),
         "valid": (
             init_state["valid"].detach().clone()
             if init_state.get("valid") is not None
@@ -1855,24 +2021,61 @@ def greedy_success_rate(
     was_training = policy.training
     policy.eval()
     try:
-        for t in range(int(start_t), int(env.seq_len)):
+        start_t_per_sample = state.get("num_given")
+        if not torch.is_tensor(start_t_per_sample):
+            start_t_per_sample = torch.zeros(
+                state["mask"].shape[0], device=state["mask"].device, dtype=torch.long
+            )
+        else:
+            start_t_per_sample = start_t_per_sample.to(
+                device=state["mask"].device, dtype=torch.long
+            )
+        for t in range(int(env.seq_len)):
+            done_mask = state.get("done_mask")
+            if done_mask is None:
+                done_mask = torch.zeros(
+                    state["mask"].shape[0],
+                    device=state["mask"].device,
+                    dtype=torch.bool,
+                )
+            if bool(done_mask.all()):
+                break
             history = state["history"]
             history_idx = state["history_idx"]
             mask = state["mask"]
             condition = state.get("condition")
             history_mask = state.get("history_mask")
+            active_mask = ~done_mask
+            given_step_mask = active_mask & (t < start_t_per_sample)
+            policy_active_mask = active_mask & ~given_step_mask
+            given_mask = state.get("given_mask")
+            policy_mask = mask.to(torch.bool)
+            if torch.is_tensor(given_mask):
+                policy_mask = policy_mask & ~given_mask.to(
+                    device=policy_mask.device, dtype=torch.bool
+                )
+            policy_mask = _ensure_policy_candidate_mask(policy_mask, ~policy_active_mask)
 
             with policy_context_factory():
                 policy_out = policy(
                     history,
                     history_idx,
-                    mask,
+                    policy_mask,
                     condition,
                     cache=policy_cache,
                     history_mask=history_mask,
                 )
             dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
-            action = torch.argmax(dist.logits, dim=-1)
+            sampled_action = torch.argmax(dist.logits, dim=-1)
+            action = sampled_action.to(torch.long)
+            given_permutation = state.get("given_permutation")
+            if torch.is_tensor(given_permutation) and t < given_permutation.shape[1]:
+                forced_action = given_permutation[:, t].to(
+                    device=action.device, dtype=torch.long
+                )
+            else:
+                forced_action = torch.zeros_like(action)
+            action = torch.where(given_step_mask, forced_action, action)
             with generator_context_factory():
                 next_state, _, _, _ = env.step(state, action, t)
             state = next_state
@@ -2008,7 +2211,7 @@ def grpo_update(
 ) -> Dict[str, float]:
     actions: Tensor = trajectory["actions"]  # (T, B)
     old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
-    masks: List[Tensor] = trajectory["masks"]
+    masks: List[Tensor] = trajectory.get("policy_masks") or trajectory["masks"]
 
     T, batch_size = actions.shape
     device = actions.device
@@ -2314,14 +2517,22 @@ def generator_update(
         loss_mask = torch.ones_like(history_idx_full, dtype=torch.bool, device=device)
     else:
         loss_mask = history_mask_full.to(device=device, dtype=torch.bool)
-    start_t = int(trajectory.get("start_t", 0))
-    if start_t > 0:
-        given_mask = (
-            torch.arange(loss_mask.shape[1], device=device)
-            .unsqueeze(0)
-            .lt(start_t)
+    start_t_per_sample = trajectory.get("start_t_per_sample")
+    if start_t_per_sample is None:
+        start_t_per_sample = torch.full(
+            (loss_mask.shape[0],),
+            int(trajectory.get("start_t", 0)),
+            device=device,
+            dtype=torch.long,
         )
-        loss_mask = loss_mask & ~given_mask
+    else:
+        start_t_per_sample = start_t_per_sample.to(device=device, dtype=torch.long)
+    given_mask = (
+        torch.arange(loss_mask.shape[1], device=device)
+        .unsqueeze(0)
+        .lt(start_t_per_sample.unsqueeze(1))
+    )
+    loss_mask = loss_mask & ~given_mask
 
     train_step_kwargs = dict(
         history=history_full,
@@ -2612,9 +2823,12 @@ def main(cfg: DictConfig) -> None:
             online_encode=online_encoding,
         )
     prefill_mode = getattr(env, "prefill_mode", "sudoku")
-    given_ratio_cfg = getattr(cfg.env, "given_ratio", None)
+    given_ratio_cfg = OmegaConf.select(cfg, "env.given_ratio", default=None)
     if given_ratio_cfg is not None:
-        given_ratio_cfg = float(given_ratio_cfg)
+        given_ratio_cfg = OmegaConf.to_object(given_ratio_cfg)
+    given_ratio_sampling = _normalize_given_ratio_sampling_mode(
+        getattr(cfg.env, "given_ratio_sampling", "per_update")
+    )
 
     policy_target = str(getattr(cfg.policy, "_target_", ""))
     if policy_target.endswith("GreedySudokuPlanner"):
@@ -2937,11 +3151,12 @@ def main(cfg: DictConfig) -> None:
             tic.record()
         else:
             tic = time.time()
-        # Use explicit config when provided; otherwise sample uniformly in [0, 1).
-        if given_ratio_cfg is not None:
-            given_ratio = given_ratio_cfg
-        else:
-            given_ratio = random.random()
+        given_ratio = _sample_given_ratio_for_update(
+            given_ratio_cfg,
+            sampling_mode=given_ratio_sampling,
+            base_batch_size=int(cfg.trainer.batch_size),
+            device=device,
+        )
         want_policy_viz = bool(
             log_policy_heatmaps
             and (update_idx % policy_viz_interval == 0 or update_idx == 1)
@@ -2977,14 +3192,12 @@ def main(cfg: DictConfig) -> None:
         greedy_rate_value = None
         if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
             init_state = trajectory.get("init_state")
-            start_t = int(trajectory.get("start_t", 0))
             if isinstance(init_state, dict):
                 with swap_env_generator(env, rollout_generator):
                     greedy_rate_value = greedy_success_rate(
                         env,
                         policy.module if hasattr(policy, "module") else policy,
                         init_state=init_state,
-                        start_t=start_t,
                         policy_amp_context=policy_amp_context,
                         generator_amp_context=generator_amp_context,
                     )
@@ -3006,7 +3219,8 @@ def main(cfg: DictConfig) -> None:
                         # Use the shared sampled step across policy and generator visualizations.
                         history = trajectory["histories"][viz_step_idx]
                         history_idx = trajectory["history_idx"][viz_step_idx]
-                        mask = trajectory["masks"][viz_step_idx]
+                        mask_source = trajectory.get("policy_masks") or trajectory["masks"]
+                        mask = mask_source[viz_step_idx]
                         unavailable_mask = mask.logical_not()
                         condition_steps = trajectory.get("conditions")
                         condition = (
@@ -3055,7 +3269,8 @@ def main(cfg: DictConfig) -> None:
                         try:
                             history = trajectory["histories"][viz_step_idx][:1]
                             history_idx = trajectory["history_idx"][viz_step_idx][:1]
-                            mask = trajectory["masks"][viz_step_idx]
+                            mask_source = trajectory.get("policy_masks") or trajectory["masks"]
+                            mask = mask_source[viz_step_idx]
                             unavailable_mask = mask.logical_not()
                             history_mask = None
                             if trajectory.get("history_masks"):
@@ -3216,8 +3431,17 @@ def main(cfg: DictConfig) -> None:
             first_invalid_step = torch.where(
                 has_invalid, first_invalid_step, default_step
             )
-            start_t = int(trajectory.get("start_t", 0))
-            first_invalid_step_global = first_invalid_step + start_t
+            start_t_per_sample = trajectory.get("start_t_per_sample")
+            if (
+                torch.is_tensor(start_t_per_sample)
+                and start_t_per_sample.shape[0] == first_invalid_step.shape[0]
+            ):
+                first_invalid_step_global = first_invalid_step + start_t_per_sample.to(
+                    device=first_invalid_step.device, dtype=first_invalid_step.dtype
+                )
+            else:
+                start_t = int(trajectory.get("start_t", 0))
+                first_invalid_step_global = first_invalid_step + start_t
             first_invalid_step = first_invalid_step_global
             valid_prefix_len_mean = float(first_invalid_step.float().mean().item())
             valid_prefix_fraction_mean = float(
