@@ -13,6 +13,7 @@ import os
 import math
 import random
 import inspect
+import datetime
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
@@ -67,12 +68,15 @@ def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
     return nullcontext
 
 
-def setup_distributed() -> Tuple[bool, int, int, int]:
+def setup_distributed(timeout_seconds: Optional[int] = None) -> Tuple[bool, int, int, int]:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size <= 1:
         return False, 0, 1, 0
     if not torch_dist.is_initialized():
-        torch_dist.init_process_group(backend="nccl")
+        init_kwargs: Dict[str, Any] = {"backend": "nccl"}
+        if timeout_seconds is not None and int(timeout_seconds) > 0:
+            init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
+        torch_dist.init_process_group(**init_kwargs)
     rank = torch_dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     return True, rank, world_size, local_rank
@@ -766,6 +770,11 @@ def evaluate_policy_metrics(
     vae_scale_factor: float,
     sample_mode: str,
     real_dataset_path: Optional[str | Path],
+    fid_tmp_dir: Optional[str | Path],
+    fid_cache_root: Optional[str | Path],
+    fid_real_cache_name: Optional[str],
+    fid_samples_find_deep: bool,
+    fid_distributed: bool,
     given_sudoku_numbers: Optional[list[Any]],
     online_encoding: bool,
     latent_mode: bool,
@@ -802,11 +811,17 @@ def evaluate_policy_metrics(
             num_images=num_eval_images,
             batch_size=sample_batch_size,
             num_classes=num_classes if num_classes and num_classes > 0 else None,
-            tmp_dir="fid_eval_tmp",
+            tmp_dir=fid_tmp_dir,
             sample_mode=(
                 sample_mode if sample_mode in {"sample", "greedy"} else "sample"
             ),
             real_dataset_path=real_dataset,
+            want_fid=want_fid,
+            want_inception_score=want_is,
+            cache_root=fid_cache_root,
+            real_cache_name=fid_real_cache_name,
+            samples_find_deep=bool(fid_samples_find_deep),
+            distributed_mode=bool(fid_distributed),
         )
         if want_fid:
             results["fid"] = fid_metrics.get("frechet_inception_distance", float("nan"))
@@ -2550,7 +2565,10 @@ def main(cfg: DictConfig) -> None:
             "or set freeze_generator=false to train from scratch."
         )
 
-    distributed, rank, world_size, local_rank = setup_distributed()
+    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+    distributed, rank, world_size, local_rank = setup_distributed(
+        timeout_seconds=dist_timeout_seconds
+    )
     device_str = cfg.run.device
     if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
         device_str = "cpu"
@@ -2673,8 +2691,11 @@ def main(cfg: DictConfig) -> None:
             rank=rank,
             world_size=world_size,
         )
-    given_sudoku_numbers = getattr(cfg.data, "given_numbers", None)
-    given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers)
+    given_sudoku_numbers_cfg = getattr(cfg.data, "given_numbers", None)
+    if OmegaConf.is_config(given_sudoku_numbers_cfg):
+        given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers_cfg)
+    else:
+        given_sudoku_numbers = given_sudoku_numbers_cfg
     qual_data_iter: Optional[Iterator[Any]] = None
     eval_metrics_cfg = cfg.trainer.eval_metrics
     eval_metrics: Dict[str, Any] = {}
@@ -2926,6 +2947,11 @@ def main(cfg: DictConfig) -> None:
     eval_interval = max(1, eval_interval_cfg) if eval_interval_cfg > 0 else 0
     if not eval_metrics:
         eval_interval = 0
+    fid_distributed_eval = bool(getattr(cfg.trainer, "fid_distributed", False))
+    wants_fid_eval = bool(eval_metrics.get("fid")) or bool(
+        eval_metrics.get("inception_score")
+    )
+    run_eval_all_ranks = bool(distributed and fid_distributed_eval and wants_fid_eval)
     eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
     eval_batch_size = int(
         getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size)
@@ -2936,25 +2962,32 @@ def main(cfg: DictConfig) -> None:
     if eval_only:
         eval_results: Dict[str, float] = {}
         if eval_metrics:
-            eval_generator = select_model_for_eval(generator_base, ema_model)
-            eval_results = evaluate_policy_metrics(
-                unwrap_model(policy),
-                eval_generator,
-                eval_loader=eval_loader,
-                metrics_cfg=eval_metrics,
-                device=device,
-                num_eval_images=eval_num_images,
-                sample_batch_size=eval_batch_size,
-                vae=vae,
-                vae_scale_factor=vae_scale_factor,
-                sample_mode=eval_sample_mode,
-                real_dataset_path=real_dataset_path,
-                given_sudoku_numbers=given_sudoku_numbers,
-                online_encoding=online_encoding,
-                latent_mode=latent_mode,
-                num_classes=n_classes,
-                accuracy_classifier_path=str(cfg.env.classifier_path),
-            )
+            should_run_eval = run_eval_all_ranks or is_rank0(rank)
+            if should_run_eval:
+                eval_generator = select_model_for_eval(generator_base, ema_model)
+                eval_results = evaluate_policy_metrics(
+                    unwrap_model(policy),
+                    eval_generator,
+                    eval_loader=eval_loader,
+                    metrics_cfg=eval_metrics,
+                    device=device,
+                    num_eval_images=eval_num_images,
+                    sample_batch_size=eval_batch_size,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    sample_mode=eval_sample_mode,
+                    real_dataset_path=real_dataset_path,
+                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                    fid_distributed=fid_distributed_eval,
+                    given_sudoku_numbers=given_sudoku_numbers,
+                    online_encoding=online_encoding,
+                    latent_mode=latent_mode,
+                    num_classes=n_classes,
+                    accuracy_classifier_path=str(cfg.env.classifier_path),
+                )
             if is_rank0(rank):
                 print(f"[Eval] Results: {eval_results}")
                 if wandb_run is not None:
@@ -3714,31 +3747,42 @@ def main(cfg: DictConfig) -> None:
         eval_results: Dict[str, float] = {}
         if eval_interval > 0 and (
             update_idx % eval_interval == 0 or update_idx == start_update
-        ) and is_rank0(rank):
-            # With randomized givens during training, always evaluate all configured
-            # givens ranges for consistent tracking across the full curriculum.
+        ):
+            should_run_eval = run_eval_all_ranks or is_rank0(rank)
+            # Always evaluate all configured givens ranges for consistent curriculum tracking.
             eval_givens = given_sudoku_numbers
-            eval_generator = select_model_for_eval(generator_base, ema_model)
-            eval_results = evaluate_policy_metrics(
-                unwrap_model(policy),
-                eval_generator,
-                eval_loader=eval_loader,
-                metrics_cfg=eval_metrics,
-                device=device,
-                num_eval_images=eval_num_images,
-                sample_batch_size=eval_batch_size,
-                vae=vae,
-                vae_scale_factor=vae_scale_factor,
-                sample_mode=eval_sample_mode,
-                real_dataset_path=real_dataset_path,
-                given_sudoku_numbers=eval_givens,
-                online_encoding=online_encoding,
-                latent_mode=latent_mode,
-                num_classes=n_classes,
-                accuracy_classifier_path=str(cfg.env.classifier_path),
-            )
-            metrics.update(eval_results)
-        if wandb_run is not None and is_rank0(rank):
+            if should_run_eval:
+                eval_generator = select_model_for_eval(generator_base, ema_model)
+                eval_results = evaluate_policy_metrics(
+                    unwrap_model(policy),
+                    eval_generator,
+                    eval_loader=eval_loader,
+                    metrics_cfg=eval_metrics,
+                    device=device,
+                    num_eval_images=eval_num_images,
+                    sample_batch_size=eval_batch_size,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    sample_mode=eval_sample_mode,
+                    real_dataset_path=real_dataset_path,
+                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                    fid_distributed=fid_distributed_eval,
+                    given_sudoku_numbers=eval_givens,
+                    online_encoding=online_encoding,
+                    latent_mode=latent_mode,
+                    num_classes=n_classes,
+                    accuracy_classifier_path=str(cfg.env.classifier_path),
+                )
+                metrics.update(eval_results)
+        should_log_wandb = (
+            wandb_run is not None
+            and is_rank0(rank)
+            and (update_idx % log_interval == 0 or update_idx == 1)
+        )
+        if should_log_wandb:
             wandb_metrics = {
                 "train/reward": episode_reward,
                 "train/normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
@@ -3770,17 +3814,16 @@ def main(cfg: DictConfig) -> None:
                 )
 
             wandb_run.log(wandb_metrics, step=update_idx)
-
-            # Close policy visualization figure to free memory
-            if policy_viz_fig is not None:
-                plt.close(policy_viz_fig)
-            if generator_logprob_viz_fig is not None:
-                plt.close(generator_logprob_viz_fig)
             if eval_results:
                 wandb_run.log(
                     {f"eval/{key}": value for key, value in eval_results.items()},
                     step=update_idx,
                 )
+        # Close policy visualization figure to free memory
+        if policy_viz_fig is not None:
+            plt.close(policy_viz_fig)
+        if generator_logprob_viz_fig is not None:
+            plt.close(generator_logprob_viz_fig)
         if ckpt_manager.enabled and is_rank0(rank):
             ckpt_manager.save_step(
                 update_idx, lambda step=update_idx: build_payload(step), metrics

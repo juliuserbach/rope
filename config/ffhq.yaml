@@ -14,9 +14,17 @@ run:
   output_dir: ${hydra:run.dir}
 
 trainer:
-  batch_size: 128
+  batch_size: 64
   # eval_interval: 1000
   # log_img_interval: 50
+  fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
+  fid_cache_root: ${data.fid_cache_root}
+  fid_real_cache_name: ${data.fid_real_cache_name}
+  fid_distributed: true
+
+optim:
+  lr: 0.0005
+
 eval_metrics:
   fid: true
   inception_score: true

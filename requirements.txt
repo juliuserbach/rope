@@ -16,4 +16,5 @@ pandas
 ema-pytorch
 rotary-embedding-torch
 jaxtyping
+webdataset
 ema-pytorch

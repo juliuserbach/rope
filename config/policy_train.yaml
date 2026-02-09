@@ -24,7 +24,12 @@ trainer:
   eval_batch_size: 128
   compile_policy: false
   online_encoding: false
-  eval_interval: 500
+  eval_interval: 1000
+  real_dataset_path: ${data.fid_dataset}
+  fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
+  fid_cache_root: ${data.fid_cache_root}
+  fid_real_cache_name: ${data.fid_real_cache_name}
+  fid_distributed: true
   eval_metrics: 
     fid: true
     inception_score: true
@@ -33,7 +38,7 @@ grpo:
   total_updates: 100000
   grpo_epochs: 1
   minibatch_size: 128
-  group_size: 16
+  group_size: 32
   adv_norm_eps: 1e-5
   outcome_coef: 1.0
   process_coef: 0.0
@@ -41,12 +46,15 @@ grpo:
   lr: 1e-5
   clip_coef: 0.5
   gamma: 1.
-  entropy_coef: 0.02
+  entropy_coef: 0.00
   max_grad_norm: 0.5
-  log_interval: 10
+  log_interval: 50
 
 dataloader:
   num_workers: ${trainer.num_workers}
+
+env:
+  prefill: none
 
 qualitative:
   enabled: true

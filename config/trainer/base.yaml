@@ -10,6 +10,12 @@ eval_interval: 10000
 log_img_interval: 1000
 log_attention_heatmaps: True
 num_fid_eval_images: 20000
+fid_tmp_dir: null
+fid_cache_root: null
+fid_real_cache_name: null
+fid_samples_find_deep: false
+fid_distributed: true
+distributed_timeout_seconds: 7200
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -24,5 +30,5 @@ eval_metrics:
   fid: true
   inception_score: true
 gradient_logging:
-  per_layer: true
-  enabled: true
+  per_layer: false
+  enabled: false
