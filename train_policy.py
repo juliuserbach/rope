@@ -3166,6 +3166,13 @@ def main(cfg: DictConfig) -> None:
                         history = trajectory["histories"][viz_step_idx]
                         history_idx = trajectory["history_idx"][viz_step_idx]
                         mask = trajectory["masks"][viz_step_idx]
+                        active_steps = trajectory.get("active")
+                        done_mask_viz = None
+                        if active_steps is not None and active_steps.shape[0] > viz_step_idx:
+                            done_mask_viz = ~active_steps[viz_step_idx].to(
+                                device=mask.device, dtype=torch.bool
+                            )
+                        policy_mask = _ensure_policy_candidate_mask(mask, done_mask_viz)
                         unavailable_mask = mask.logical_not()
                         condition_steps = trajectory.get("conditions")
                         condition = (
@@ -3177,7 +3184,13 @@ def main(cfg: DictConfig) -> None:
                         # Run policy forward to get probabilities
                         with torch.no_grad():
                             policy_module = policy.module if hasattr(policy, "module") else policy
-                            policy_out = policy_module(history, history_idx, mask, condition, cache=None)
+                            policy_out = policy_module(
+                                history,
+                                history_idx,
+                                policy_mask,
+                                condition,
+                                cache=None,
+                            )
                             dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
                             policy_probs = dist.probs
 
