@@ -16,7 +16,7 @@ from torchvision import datasets, transforms
 from torchvision.utils import save_image
 import wandb
 
-from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
 from src.diffusion_loss import FlowMatchLoss
 from data.sudoku_dataloader import SimpleMnistSudokuDataset
 
@@ -158,7 +158,7 @@ def unpatchify(patches: torch.Tensor, patch_size: int, channels: int) -> torch.T
 
 @torch.no_grad()
 def evaluate(
-    model: ArbitraryOrderGenerator,
+    model: torch.nn.Module,
     loader: DataLoader,
     device: torch.device,
     num_patches: int,
@@ -205,7 +205,7 @@ def evaluate(
 @torch.no_grad()
 def log_eval_samples(
     global_step: int,
-    model: ArbitraryOrderGenerator,
+    model: torch.nn.Module,
     batch: Any,
     given_numbers: int,
     device: torch.device,
@@ -346,6 +346,7 @@ def log_eval_samples(
 @hydra.main(config_path="config", config_name="sudoku_generator", version_base=None)
 def main(cfg: DictConfig) -> None:
     # Display the fully-resolved configuration for quick inspection.
+    inject_generator_defaults(cfg.model)
     print(OmegaConf.to_yaml(cfg, resolve=True))
 
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
@@ -363,38 +364,19 @@ def main(cfg: DictConfig) -> None:
         else:
             checkpoint_cfg = None
 
-    img_size = cfg.model.img_size
-    patch_size = cfg.model.patch_size
-    num_patches = (img_size // patch_size) ** 2
-    dim_patch = cfg.model.img_chs * patch_size * patch_size
-    dim_latent = cfg.model.dim_latent
-    assert dim_patch % (patch_size * patch_size) == 0, "token_dim must equal patch_size^2 * channels."
-    img_channels = dim_patch // (patch_size * patch_size)
-    use_class_conditioning = bool(getattr(cfg.model, "use_class_conditioning", True))
+    meta = resolve_model_meta(cfg.model)
+    img_size = meta["img_size"]
+    patch_size = meta["patch_size"]
+    num_patches = meta["num_patches"]
+    dim_patch = meta["dim_patch"]
+    dim_latent = meta["dim_latent"]
+    img_channels = meta["img_channels"]
+    use_class_conditioning = meta["use_class_conditioning"]
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
     num_eval_images = int(getattr(cfg.trainer, "num_eval_samples", 4))
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=cfg.model.decoder_depth,
-        heads=cfg.model.decoder_num_heads,
-        ff_mult=cfg.model.mlp_ratio,
-        dropout=getattr(cfg.model, "dropout", 0.0),
-        flash=getattr(cfg.model, "flash_attention", True),
-    )
-    model = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=cfg.model.n_classes,
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
-        num_diffusion_steps=cfg.model.num_diffusion_steps,
-        diffusion_depth=cfg.model.diffusion_depth,
-        use_class_conditioning=use_class_conditioning,
-    ).to(device)
+    model, _ = build_generator_from_cfg(cfg.model, device=device)
     # print the number of parameters
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Model has {total_params / 1e6:.2f} million parameters.")

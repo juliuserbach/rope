@@ -42,7 +42,7 @@ reward:
   hutchinson_noise_type: rademacher
   # Number of samples for Hutchinson estimator (higher = lower variance, higher cost)
   hutchinson_samples: 2
-  accuracy: 0.001
+  accuracy: 0
   # "solvable": expensive backtracking check; "local": fast row/col/box consistency only.
   validity_mode: local
   digit_accuracy: 0

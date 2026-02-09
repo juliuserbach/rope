@@ -188,6 +188,7 @@ class Environment():
             raise ValueError(
                 f"given_ratio must be a scalar or per-sample tensor of size {batch_size}."
             )
+        given_ratio_tensor = given_ratio_tensor.clamp(0.0, 1.0)
         self.given_ratio = given_ratio_tensor
         digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
         positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)

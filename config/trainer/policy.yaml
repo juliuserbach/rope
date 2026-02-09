@@ -10,6 +10,9 @@ max_steps: 0
 log_interval: 10
 compile_policy: false
 compile_generator: false
+# When true, generator finetune rollouts use fast teacher forcing (GT patches only).
+# Note: there is no second teacher-forced replay pass; this only affects the
+# generator data collection step.
 generator_teacher_forcing: true
 checkpoint:
   enabled: true
@@ -23,8 +26,8 @@ checkpoint:
   load_path: null
   load_strict: true
 gradient_logging:
-  per_layer: true
-  enabled: true
+  per_layer: false
+  enabled: false
 
 greedy_success_rate:
   enabled: false

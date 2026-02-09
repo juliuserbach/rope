@@ -3121,9 +3121,6 @@ def main(cfg: DictConfig) -> None:
                             )
                             generator_logprob_viz_fig = None
 
-        batch_given = trajectory.get("given_ratio", given_ratio)
-        if torch.is_tensor(batch_given):
-            batch_given = batch_given.detach()
         if device.type == "cuda":
             toc.record()
             torch.cuda.synchronize()
@@ -3138,8 +3135,10 @@ def main(cfg: DictConfig) -> None:
             active_mask = torch.ones_like(rewards, dtype=torch.bool)
         else:
             active_mask = active_mask.to(device=rewards.device, dtype=torch.bool)
-        # compute normalized rewards based on sequence length for logging
-        normalized_rewards = rewards / (given_ratio * env.seq_len + 1)
+        active_float = active_mask.to(dtype=rewards.dtype)
+        predicted_steps = active_float.sum(dim=0).clamp_min(1.0)
+        # Logging metric: mean reward per predicted step.
+        normalized_rewards = rewards / predicted_steps.unsqueeze(0)
         gamma = float(cfg.grpo.gamma)
         use_terminal_reward = bool(cfg.grpo.get("outcome_terminal_only", False))
         if use_terminal_reward:
@@ -3149,14 +3148,16 @@ def main(cfg: DictConfig) -> None:
                 rewards.shape[0], device=rewards.device, dtype=rewards.dtype
             ).view(-1, 1)
             if gamma == 1.0:
-                discounted_rewards = rewards
+                discount_factors = torch.ones_like(steps)
             else:
                 discount_factors = torch.pow(
                     torch.tensor(gamma, device=rewards.device, dtype=rewards.dtype),
                     steps,
                 )
-                discounted_rewards = rewards * discount_factors
+            discounted_rewards = rewards * discount_factors
+            discounted_active = active_float * discount_factors
             returns = discounted_rewards.sum(dim=0)
+            returns = returns / discounted_active.sum(dim=0).clamp_min(1.0)
 
         # GRPO: combine outcome- and process-style advantages if configured.
         remainder = rewards.shape[1] % grpo_group_size
@@ -3524,12 +3525,9 @@ def main(cfg: DictConfig) -> None:
         if eval_interval > 0 and (
             update_idx % eval_interval == 0 or update_idx == start_update
         ) and is_rank0(rank):
-            min_eval_givens = given_ratio * env.seq_len
-            eval_givens = [
-                n
-                for n in given_sudoku_numbers
-                if (n[0] if isinstance(n, (list, tuple)) else n) >= min_eval_givens
-            ]
+            # With randomized givens during training, always evaluate all configured
+            # givens ranges for consistent tracking across the full curriculum.
+            eval_givens = given_sudoku_numbers
             eval_generator = select_model_for_eval(generator_base, ema_model)
             eval_results = evaluate_policy_metrics(
                 unwrap_model(policy),
