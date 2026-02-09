@@ -113,8 +113,13 @@ class ArbitraryOrderDecoder(nn.Module):
         new_context = context[:, cached_len:, :]
         new_context_mask = None
         if context_mask is not None:
-            # keep context padding mask aligned with the uncached slice
-            new_context_mask = context_mask[..., cached_len:]
+            # When KV cache is active, attention keys are [cached, new], so the mask
+            # must describe the full key sequence length (not just the uncached tail).
+            if use_cache and cached_len > 0:
+                new_context_mask = context_mask
+            else:
+                # keep context padding mask aligned with the uncached slice
+                new_context_mask = context_mask[..., cached_len:]
 
         for idx, layer in enumerate(self.layers):
             layer_cache = cache.layer_states[idx] if use_cache else None
@@ -368,7 +373,8 @@ class CausalSequenceDecoder(nn.Module):
 
         if use_cache and cached_len > 0:
             new_x = x[:, cached_len:, :]
-            new_mask = None if mask is None else mask[:, cached_len:]
+            # With cached keys/values, keep full mask over the complete key length.
+            new_mask = mask
             new_attn_mask = None
             if attn_mask is not None:
                 new_attn_mask = attn_mask[..., cached_len:, :total_len]
