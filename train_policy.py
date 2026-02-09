@@ -200,6 +200,20 @@ def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> 
     return safe_mask
 
 
+def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
+    """
+    Return per-row bool mask indicating whether valid entries are prefix-packed
+    (no 0->1 transitions).
+    """
+    if history_mask is None:
+        return None
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
+        return torch.ones(mask_bool.shape[0], device=mask_bool.device, dtype=torch.bool)
+    non_prefix = ((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any(dim=1)
+    return ~non_prefix
+
+
 def select_model_for_eval(training_model: nn.Module, ema_wrapper: EMA | None) -> nn.Module:
     """
     Prefer EMA weights for rollouts/eval when initialized; fall back to online weights.
@@ -1718,6 +1732,7 @@ def collect_episode(
         policy_cache = init_cache()
     policy_context_factory = policy_amp_context or nullcontext
     generator_context_factory = generator_amp_context or nullcontext
+    disable_policy_cache = False
 
     # trajectory storage
     histories: List[Tensor] = []
@@ -1763,6 +1778,13 @@ def collect_episode(
             break
         active_mask = ~done_mask
         policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
+        if (not disable_policy_cache) and policy_cache is not None:
+            prefix_rows = _prefix_history_rows(history_mask)
+            if prefix_rows is not None and not bool(prefix_rows.all()):
+                # Mixed given-ratio batches can create non-prefix history masks.
+                # Disable incremental cache to avoid cache/sequence drift.
+                disable_policy_cache = True
+                policy_cache = None
 
         # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
         if store_step_states:
@@ -2002,6 +2024,7 @@ def greedy_success_rate(
         policy_cache = init_cache()
     policy_context_factory = policy_amp_context or nullcontext
     generator_context_factory = generator_amp_context or nullcontext
+    disable_policy_cache = False
 
     was_training = policy.training
     policy.eval()
@@ -2022,6 +2045,11 @@ def greedy_success_rate(
             policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
             condition = state.get("condition")
             history_mask = state.get("history_mask")
+            if (not disable_policy_cache) and policy_cache is not None:
+                prefix_rows = _prefix_history_rows(history_mask)
+                if prefix_rows is not None and not bool(prefix_rows.all()):
+                    disable_policy_cache = True
+                    policy_cache = None
 
             with policy_context_factory():
                 policy_out = policy(
@@ -2078,6 +2106,7 @@ def _compare_cache_vs_sequence_logprobs(
 
     history_masks_list = trajectory.get("history_masks") or []
     cache = init_kv_cache()
+    prefix_rows_steps: List[Tensor] = []
 
     if condition is not None:
         condition = condition.to(device=device, dtype=torch.long)
@@ -2098,6 +2127,10 @@ def _compare_cache_vs_sequence_logprobs(
                 )
             else:
                 history_mask_t = None
+            prefix_rows_t = _prefix_history_rows(history_mask_t)
+            if prefix_rows_t is None:
+                prefix_rows_t = torch.ones(batch, device=device, dtype=torch.bool)
+            prefix_rows_steps.append(prefix_rows_t)
 
             policy_out = base_policy(
                 history_t,
@@ -2114,6 +2147,7 @@ def _compare_cache_vs_sequence_logprobs(
         return {}
 
     cache_logits_tensor = torch.stack(cache_logits, dim=0)
+    prefix_rows_tensor = torch.stack(prefix_rows_steps, dim=0)
     seq_logprobs_slice = seq_logprobs[:steps, :batch]
     if cache_logits_tensor.shape != seq_logprobs_slice.shape:
         return {}
@@ -2121,7 +2155,7 @@ def _compare_cache_vs_sequence_logprobs(
     cache_logprobs_tensor = torch.log_softmax(cache_logits_tensor, dim=-1)
 
     diff = (cache_logprobs_tensor - seq_logprobs_slice).abs()
-    active_slice = active_mask[:steps, :batch]
+    active_slice = active_mask[:steps, :batch] & prefix_rows_tensor
     candidate_slice = (
         candidate_masks[:steps, :batch] if candidate_masks is not None else None
     )
@@ -2155,6 +2189,9 @@ def _compare_cache_vs_sequence_logprobs(
         metrics["cache_seq_action_logprob_abs_max"] = float(
             action_diff_active.max().item()
         )
+    metrics["cache_seq_prefix_row_fraction"] = float(
+        prefix_rows_tensor.to(dtype=torch.float32).mean().item()
+    )
 
     return metrics
 

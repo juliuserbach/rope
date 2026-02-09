@@ -11,6 +11,16 @@ from src.utils import get_vae_scale_factor, prefill_sudoku_history
 if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
+
+def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
+    if history_mask is None:
+        return False
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
+        return False
+    return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
+
+
 class Environment():
     """
     Reinforcement learning environment class for image generation.
@@ -441,6 +451,9 @@ class Environment():
         gt_digits = state.get('gt_digits')
         given_mask = state.get('given_mask')
         kv_cache = state.get('kv_cache', None)
+        active_kv_cache = kv_cache
+        if active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
+            active_kv_cache = None
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
@@ -528,7 +541,7 @@ class Environment():
                 'condition': condition,
                 'gt_digits': gt_digits,
                 'given_mask': given_mask,
-                'kv_cache': kv_cache,
+                'kv_cache': active_kv_cache,
                 'solution_set': solution_set,
                 'solution_mask': solution_mask,
                 'valid': valid_bool,
@@ -573,7 +586,7 @@ class Environment():
                 condition=condition,
                 history_mask=history_mask,
                 causal=True,
-                cache=kv_cache,
+                cache=active_kv_cache,
             )
             query_len = safe_query_idx.shape[1] if safe_query_idx.dim() > 1 else 1
             decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
@@ -700,7 +713,7 @@ class Environment():
                 query_idx=safe_query_idx,
                 condition=condition,
                 history_mask=history_mask,
-                cache=kv_cache,
+                cache=active_kv_cache,
             )
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)
@@ -989,7 +1002,7 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
-            'kv_cache': kv_cache,
+            'kv_cache': active_kv_cache,
             'solution_set': solution_set,
             'solution_mask': solution_mask,
             'valid': valid_bool,
