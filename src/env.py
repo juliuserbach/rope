@@ -182,11 +182,18 @@ class Environment():
             label_condition = condition
 
         batch_size = gt.shape[0]
+        if (
+            group_size > 1
+            and given_ratio_tensor.numel() == base_batch_size
+            and batch_size == base_batch_size * group_size
+        ):
+            given_ratio_tensor = given_ratio_tensor.repeat_interleave(group_size)
         if given_ratio_tensor.numel() == 1 and batch_size > 1:
             given_ratio_tensor = given_ratio_tensor.expand(batch_size)
         elif given_ratio_tensor.numel() != batch_size:
             raise ValueError(
-                f"given_ratio must be a scalar or per-sample tensor of size {batch_size}."
+                f"given_ratio must be a scalar or per-sample tensor of size "
+                f"{batch_size} (or base size {base_batch_size} when group_size>1)."
             )
         given_ratio_tensor = given_ratio_tensor.clamp(0.0, 1.0)
         self.given_ratio = given_ratio_tensor

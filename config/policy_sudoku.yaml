@@ -60,6 +60,8 @@ grpo:
 
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+env:
+  given_ratio_sampling: per_group
 
 dataloader:
   num_workers: ${trainer.num_workers}

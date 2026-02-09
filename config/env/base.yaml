@@ -7,6 +7,7 @@ teacher_forcing: false
 terminate_on_invalid: false
 prefill: sudoku
 given_ratio: null
+given_ratio_sampling: per_update  # per_update | per_group
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
 condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
 givens:
