@@ -3797,6 +3797,19 @@ def main(cfg: DictConfig) -> None:
                 "timing/collection_time": collection_time,
                 "timing/update_time": update_time,
             }
+            if "cache_seq_logprob_abs_mean" in stats:
+                wandb_metrics["train/cache_seq_logprob_abs_mean"] = float(
+                    stats["cache_seq_logprob_abs_mean"]
+                )
+                wandb_metrics["train/cache_seq_logprob_abs_max"] = float(
+                    stats["cache_seq_logprob_abs_max"]
+                )
+                wandb_metrics["train/cache_seq_action_logprob_abs_mean"] = float(
+                    stats["cache_seq_action_logprob_abs_mean"]
+                )
+                wandb_metrics["train/cache_seq_action_logprob_abs_max"] = float(
+                    stats["cache_seq_action_logprob_abs_max"]
+                )
             if generator_loss_value is not None:
                 wandb_metrics["train/generator_loss"] = generator_loss_value
             if diagnostics_metrics:
@@ -3842,6 +3855,15 @@ def main(cfg: DictConfig) -> None:
                 if greedy_rate_value is not None
                 else ""
             )
+            cache_compare_str = ""
+            if "cache_seq_logprob_abs_mean" in stats:
+                cache_compare_str = (
+                    " cache_cmp(mean/max/action_mean/action_max): "
+                    f"{stats['cache_seq_logprob_abs_mean']:.3e}/"
+                    f"{stats['cache_seq_logprob_abs_max']:.3e}/"
+                    f"{stats['cache_seq_action_logprob_abs_mean']:.3e}/"
+                    f"{stats['cache_seq_action_logprob_abs_max']:.3e}"
+                )
             if is_rank0(rank):
                 print(
                     f"[Update {update_idx:05d}] "
@@ -3852,6 +3874,7 @@ def main(cfg: DictConfig) -> None:
                     f" update_time: {update_time:.3f}s"
                     f"{gen_loss_str}"
                     f"{greedy_str}"
+                    f"{cache_compare_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
             render_conditions = trajectory.get("condition")
