@@ -2090,6 +2090,8 @@ def _compare_cache_vs_sequence_logprobs(
             history_t = histories[t][:batch].to(device=device)
             history_idx_t = history_idx[t][:batch].to(device=device, dtype=torch.long)
             mask_t = masks[t][:batch].to(device=device, dtype=torch.bool)
+            done_t = ~active_mask[:steps, :batch][t].to(device=device, dtype=torch.bool)
+            policy_mask_t = _ensure_policy_candidate_mask(mask_t, done_t)
             if t < len(history_masks_list):
                 history_mask_t = history_masks_list[t][:batch].to(
                     device=device, dtype=torch.bool
@@ -2100,7 +2102,7 @@ def _compare_cache_vs_sequence_logprobs(
             policy_out = base_policy(
                 history_t,
                 history_idx_t,
-                mask_t,
+                policy_mask_t,
                 condition,
                 history_mask=history_mask_t,
                 cache=cache,
