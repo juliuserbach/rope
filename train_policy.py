@@ -87,6 +87,53 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     return model.module if hasattr(model, "module") else model
 
 
+def parameter_breakdown(module: nn.Module, *, head_attr_names: Tuple[str, ...] = ()) -> Dict[str, int]:
+    """Return total/trainable parameter counts with an optional named head split."""
+    seen_param_ids: set[int] = set()
+    total = 0
+    trainable = 0
+    for param in module.parameters():
+        param_id = id(param)
+        if param_id in seen_param_ids:
+            continue
+        seen_param_ids.add(param_id)
+        count = int(param.numel())
+        total += count
+        if param.requires_grad:
+            trainable += count
+
+    head_param_ids: set[int] = set()
+    for attr_name in head_attr_names:
+        submodule = getattr(module, attr_name, None)
+        if not isinstance(submodule, nn.Module):
+            continue
+        for param in submodule.parameters():
+            head_param_ids.add(id(param))
+
+    head_total = 0
+    head_trainable = 0
+    if head_param_ids:
+        seen_head_ids: set[int] = set()
+        for param in module.parameters():
+            param_id = id(param)
+            if param_id not in head_param_ids or param_id in seen_head_ids:
+                continue
+            seen_head_ids.add(param_id)
+            count = int(param.numel())
+            head_total += count
+            if param.requires_grad:
+                head_trainable += count
+
+    return {
+        "total": total,
+        "trainable": trainable,
+        "head_total": head_total,
+        "head_trainable": head_trainable,
+        "non_head_total": total - head_total,
+        "non_head_trainable": trainable - head_trainable,
+    }
+
+
 def _normalize_given_ratio_sampling_mode(mode: Any) -> str:
     normalized = str(mode or "per_update").strip().lower()
     if normalized not in {"per_update", "per_group"}:
@@ -2887,6 +2934,52 @@ def main(cfg: DictConfig) -> None:
         optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
     wandb_run = setup_wandb(cfg.logging, resolved_cfg) if is_rank0(rank) else None
+    if is_rank0(rank):
+        policy_param_stats = parameter_breakdown(unwrap_model(policy))
+        generator_param_stats = parameter_breakdown(
+            generator_base,
+            head_attr_names=("flow_head",),
+        )
+        print(
+            "[Params] Policy total: "
+            f"{policy_param_stats['total'] / 1e6:.2f}M "
+            f"(trainable: {policy_param_stats['trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator total: "
+            f"{generator_param_stats['total'] / 1e6:.2f}M "
+            f"(trainable: {generator_param_stats['trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator flow head: "
+            f"{generator_param_stats['head_total'] / 1e6:.2f}M "
+            f"(trainable: {generator_param_stats['head_trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator non-flow: "
+            f"{generator_param_stats['non_head_total'] / 1e6:.2f}M "
+            f"(trainable: {generator_param_stats['non_head_trainable'] / 1e6:.2f}M)"
+        )
+        if wandb_run is not None:
+            wandb_run.log(
+                {
+                    "model_params/policy_total": policy_param_stats["total"],
+                    "model_params/policy_trainable": policy_param_stats["trainable"],
+                    "model_params/generator_total": generator_param_stats["total"],
+                    "model_params/generator_trainable": generator_param_stats["trainable"],
+                    "model_params/generator_flow_head_total": generator_param_stats["head_total"],
+                    "model_params/generator_flow_head_trainable": generator_param_stats[
+                        "head_trainable"
+                    ],
+                    "model_params/generator_non_flow_total": generator_param_stats[
+                        "non_head_total"
+                    ],
+                    "model_params/generator_non_flow_trainable": generator_param_stats[
+                        "non_head_trainable"
+                    ],
+                },
+                step=0,
+            )
     checkpoint_cfg = cfg.trainer.checkpoint
     ckpt_manager = CheckpointManager(checkpoint_cfg)
 

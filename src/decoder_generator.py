@@ -425,6 +425,10 @@ class ArbitraryOrderGenerator(nn.Module):
         diffusion_depth: int = 4,
         diffusion_width: int = 128,
         diffusion_batch_mul: int = 4,
+        logit_sampling: Optional[dict] = None,
+        logit_sampling_enabled: bool = False,
+        logit_sampling_mean: float = 0.0,
+        logit_sampling_std: float = 1.0,
         use_class_conditioning: bool = True,
         n_buffer_tokens: int = 0,
         history_encoder: CausalSequenceDecoder | None = None,
@@ -478,12 +482,26 @@ class ArbitraryOrderGenerator(nn.Module):
         else:
             self.register_parameter("buffer_tokens", None)
 
+        logit_sampling_cfg = logit_sampling or {}
+        effective_logit_sampling_enabled = bool(
+            logit_sampling_cfg.get("enabled", logit_sampling_enabled)
+        )
+        effective_logit_sampling_mean = float(
+            logit_sampling_cfg.get("mean", logit_sampling_mean)
+        )
+        effective_logit_sampling_std = float(
+            logit_sampling_cfg.get("std", logit_sampling_std)
+        )
+
         # diffusion loss module
         self.flow_head = diffusion_loss.FlowMatchLoss(target_channels=dim_patch, 
                               z_channels=dim_latent,
                               num_sampling_steps=num_diffusion_steps, 
                               depth=diffusion_depth, 
-                              width=diffusion_width)
+                              width=diffusion_width,
+                              logit_sampling=effective_logit_sampling_enabled,
+                              logit_mean=effective_logit_sampling_mean,
+                              logit_std=effective_logit_sampling_std)
         self.latent_mode = False
         self._vae_device = None
 
@@ -1323,6 +1341,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         diffusion_depth: int = 4,
         diffusion_width: int = 128,
         diffusion_batch_mul: int = 4,
+        logit_sampling: Optional[dict] = None,
+        logit_sampling_enabled: bool = False,
+        logit_sampling_mean: float = 0.0,
+        logit_sampling_std: float = 1.0,
         use_class_conditioning: bool = True,
     ):
         super().__init__(
@@ -1337,6 +1359,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             diffusion_depth=diffusion_depth,
             diffusion_width=diffusion_width,
             diffusion_batch_mul=diffusion_batch_mul,
+            logit_sampling=logit_sampling,
+            logit_sampling_enabled=logit_sampling_enabled,
+            logit_sampling_mean=logit_sampling_mean,
+            logit_sampling_std=logit_sampling_std,
             use_class_conditioning=use_class_conditioning,
         )
         self.n_discrete_tokens = n_discrete_tokens

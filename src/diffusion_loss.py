@@ -13,7 +13,18 @@ def logit_sample(size, mean, std, device):
 
 class FlowMatchLoss(nn.Module):
     """ Flow Matching Loss """
-    def __init__(self, target_channels, z_channels, depth, width, num_sampling_steps, grad_checkpointing=False):
+    def __init__(
+        self,
+        target_channels,
+        z_channels,
+        depth,
+        width,
+        num_sampling_steps,
+        grad_checkpointing=False,
+        logit_sampling: bool = False,
+        logit_mean: float = 0.0,
+        logit_std: float = 1.0,
+    ):
         super(FlowMatchLoss, self).__init__()
         self.in_channels = target_channels
         self.net = SimpleMLPAdaLN(
@@ -25,6 +36,11 @@ class FlowMatchLoss(nn.Module):
             grad_checkpointing=grad_checkpointing
         )
         self.num_sampling_steps = num_sampling_steps
+        self.logit_sampling = bool(logit_sampling)
+        self.logit_mean = float(logit_mean)
+        self.logit_std = float(logit_std)
+        if self.logit_std <= 0.0:
+            raise ValueError("logit_std must be > 0.")
         self._compiled_sample_with_log_prob = {}
         self._compiled_log_prob = {}
     
@@ -52,8 +68,15 @@ class FlowMatchLoss(nn.Module):
             target = target.repeat(self.num_sampling_steps, 1).view(-1, target.shape[1])
             z = z.repeat(self.num_sampling_steps, 1).view(-1, z.shape[1])
         else:
-            # t = logit_sample(target.shape[0], mean=0.0, std=1.0, device=target.device).unsqueeze(-1)
-            t = torch.rand(target.shape[0], 1, device=target.device)
+            if self.logit_sampling:
+                t = logit_sample(
+                    target.shape[0],
+                    mean=self.logit_mean,
+                    std=self.logit_std,
+                    device=target.device,
+                ).unsqueeze(-1)
+            else:
+                t = torch.rand(target.shape[0], 1, device=target.device)
         loss = self.flow_step(target, t, z)
         if deterministic:
             loss = loss.view(self.num_sampling_steps, orig_batch).mean(dim=0)
