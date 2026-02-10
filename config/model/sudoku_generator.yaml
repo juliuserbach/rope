@@ -28,5 +28,9 @@ generator:
   diffusion_width: 1024
   diffusion_depth: 3
   diffusion_batch_mul: 4
+  logit_sampling:
+    enabled: false
+    mean: 0.0
+    std: 1.0
   use_class_conditioning: ${..use_class_conditioning}
   n_buffer_tokens: 0

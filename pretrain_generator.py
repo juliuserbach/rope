@@ -72,6 +72,57 @@ def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
     return model.module if isinstance(model, DDP) else model
 
 
+def parameter_breakdown(
+    module: torch.nn.Module,
+    *,
+    head_attr_names: tuple[str, ...] = (),
+) -> dict[str, int]:
+    """Return total/trainable parameter counts with an optional named head split."""
+    seen_param_ids: set[int] = set()
+    total = 0
+    trainable = 0
+    for param in module.parameters():
+        param_id = id(param)
+        if param_id in seen_param_ids:
+            continue
+        seen_param_ids.add(param_id)
+        count = int(param.numel())
+        total += count
+        if param.requires_grad:
+            trainable += count
+
+    head_param_ids: set[int] = set()
+    for attr_name in head_attr_names:
+        submodule = getattr(module, attr_name, None)
+        if not isinstance(submodule, torch.nn.Module):
+            continue
+        for param in submodule.parameters():
+            head_param_ids.add(id(param))
+
+    head_total = 0
+    head_trainable = 0
+    if head_param_ids:
+        seen_head_ids: set[int] = set()
+        for param in module.parameters():
+            param_id = id(param)
+            if param_id not in head_param_ids or param_id in seen_head_ids:
+                continue
+            seen_head_ids.add(param_id)
+            count = int(param.numel())
+            head_total += count
+            if param.requires_grad:
+                head_trainable += count
+
+    return {
+        "total": total,
+        "trainable": trainable,
+        "head_total": head_total,
+        "head_trainable": head_trainable,
+        "non_head_total": total - head_total,
+        "non_head_trainable": trainable - head_trainable,
+    }
+
+
 def reduce_tensor(tensor: torch.Tensor, world_size: int) -> torch.Tensor:
     """
     Average a tensor across all distributed workers.
@@ -756,10 +807,41 @@ def main(cfg: DictConfig) -> None:
         include_online_model=False,
     )
 
-    # print the number of parameters
-    total_params = sum(p.numel() for p in model.parameters())
+    model_param_stats = parameter_breakdown(model, head_attr_names=("flow_head",))
     if is_main_process:
-        print(f"Model has {total_params / 1e6:.2f} million parameters.")
+        print(
+            "[Params] Generator total: "
+            f"{model_param_stats['total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator flow head: "
+            f"{model_param_stats['head_total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['head_trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator non-flow: "
+            f"{model_param_stats['non_head_total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['non_head_trainable'] / 1e6:.2f}M)"
+        )
+        if wandb_run is not None:
+            wandb_run.log(
+                {
+                    "model_params/generator_total": model_param_stats["total"],
+                    "model_params/generator_trainable": model_param_stats["trainable"],
+                    "model_params/generator_flow_head_total": model_param_stats["head_total"],
+                    "model_params/generator_flow_head_trainable": model_param_stats[
+                        "head_trainable"
+                    ],
+                    "model_params/generator_non_flow_total": model_param_stats[
+                        "non_head_total"
+                    ],
+                    "model_params/generator_non_flow_trainable": model_param_stats[
+                        "non_head_trainable"
+                    ],
+                },
+                step=0,
+            )
     latent_mode = bool(getattr(cfg, "latent", False))
     online_encoding = bool(getattr(cfg.trainer, "online_encoding", False))
     if online_encoding and not latent_mode:
@@ -783,10 +865,6 @@ def main(cfg: DictConfig) -> None:
         vae_scale_factor = get_vae_scale_factor(vae, default=0.2325)
     if latent_mode and vae is None:
         raise ValueError("Latent mode enabled but no VAE configured.")
-    # check how many parameters the models has and how many are trainable
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    if is_main_process:
-        print(f"Trainable parameters: {trainable_params / 1e6:.2f} million.")
     if distributed:
         ddp_kwargs: dict[str, Any] = {}
         if device.type == "cuda":

@@ -127,6 +127,10 @@ def build_generator_from_cfg(
             diffusion_depth=int(cfg.get("diffusion_depth", 4)),
             diffusion_width=int(cfg.get("diffusion_width", 128)),
             diffusion_batch_mul=int(cfg.get("diffusion_batch_mul", 4)),
+            logit_sampling=cfg.get("logit_sampling", None),
+            logit_sampling_enabled=bool(cfg.get("logit_sampling_enabled", False)),
+            logit_sampling_mean=float(cfg.get("logit_sampling_mean", 0.0)),
+            logit_sampling_std=float(cfg.get("logit_sampling_std", 1.0)),
             use_class_conditioning=meta["use_class_conditioning"],
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
@@ -152,6 +156,10 @@ def build_generator_from_cfg(
             diffusion_depth=int(cfg.get("diffusion_depth", 4)),
             diffusion_width=int(cfg.get("diffusion_width", 128)),
             diffusion_batch_mul=int(cfg.get("diffusion_batch_mul", 4)),
+            logit_sampling=cfg.get("logit_sampling", None),
+            logit_sampling_enabled=bool(cfg.get("logit_sampling_enabled", False)),
+            logit_sampling_mean=float(cfg.get("logit_sampling_mean", 0.0)),
+            logit_sampling_std=float(cfg.get("logit_sampling_std", 1.0)),
             use_class_conditioning=meta["use_class_conditioning"],
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
