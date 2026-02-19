@@ -155,6 +155,7 @@ class GreedySudokuPlanner(nn.Module):
         self.grid_size = int(grid_size) if grid_size is not None else None
         self.vae = vae
         self.greedy = GreedyPolicy(classifier_path=classifier_path, device=device)
+        self.logit_bias = nn.Parameter(torch.zeros(1))
 
     def _scatter_history(
         self,
@@ -237,6 +238,7 @@ class GreedySudokuPlanner(nn.Module):
             device=history.device,
             dtype=torch.float32,
         )
+        logits = logits + self.logit_bias
         batch_idx = torch.arange(batch, device=history.device)
         logits[batch_idx, actions.clamp(min=0)] = 0.0  # deterministic pick
 

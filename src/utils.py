@@ -1,7 +1,26 @@
 import math
+import warnings
 import torch
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
+
+
+def get_vae_scale_factor(vae: Any, *, default: float = 0.2325, warn_on_default: bool = True) -> float:
+    """Resolve latent scale from either `scale_factor` or `scaling_factor`."""
+    scale = getattr(vae, "scale_factor", None)
+    if scale is None:
+        scale = getattr(vae, "scaling_factor", None)
+    if scale is None:
+        if warn_on_default:
+            warnings.warn(
+                f"VAE has no scale_factor or scaling_factor attribute. "
+                f"Using default scale factor {default}. "
+                "Consider setting vae.scale_factor explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return float(default)
+    return float(scale)
 
 
 def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> torch.Tensor:
@@ -39,11 +58,7 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     with torch.no_grad():
         # iterate through slices of the batch if necessary to fit in memory
         max_batch_size = 64  # adjust based on memory constraints
-        scale = getattr(vae, "scale_factor", None)
-        if scale is None:
-            scale = getattr(vae, "scaling_factor", None)
-        if scale is None:
-            scale = 0.2325
+        scale = get_vae_scale_factor(vae, warn_on_default=False)  # warning already emitted during encoding
         z = z / scale
         if z.shape[0] <= max_batch_size:
             decoded = vae.decode(z)

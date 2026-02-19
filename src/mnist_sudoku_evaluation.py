@@ -459,6 +459,29 @@ class MNISTSudokuEvaluation:
         return valid
 
     @torch.no_grad()
+    def is_valid_partial_sudoku(
+        self,
+        pred: Integer[Tensor, "batch grid_size grid_size"],
+        pred_mask: Bool[Tensor, "batch grid_size grid_size"] | None = None,
+    ) -> torch.BoolTensor:
+        if pred.dim() == 2:
+            pred = pred.unsqueeze(0)
+
+        if pred_mask is None:
+            mask = None
+        else:
+            mask = pred_mask.to(torch.bool)
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(0)
+            if mask.shape != pred.shape:
+                raise ValueError(
+                    f"pred_mask shape {mask.shape} must match pred shape {pred.shape}."
+                )
+
+        valid, _, _ = self._sudoku_distance_and_mask(pred - 1, pred_mask=mask)
+        return valid
+
+    @torch.no_grad()
     def is_valid_sudoku_with_mask(
         self,
         pred: Integer[Tensor, "batch grid_size grid_size"],

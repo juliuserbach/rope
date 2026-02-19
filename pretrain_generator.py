@@ -5,8 +5,9 @@ Uses Hydra to compose hierarchical configuration files under the config/ tree.
 import math
 import os
 import time
+import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from contextlib import nullcontext
 import hydra
@@ -24,9 +25,9 @@ from hydra.utils import instantiate, to_absolute_path
 from x_transformers.attend import Intermediates
 from ema_pytorch import EMA
 
-from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
 from src.vae import AutoencoderKL
-from src.utils import decode, fill_sudoku_patches
+from src.utils import decode, fill_sudoku_patches, get_vae_scale_factor
 from src import fid_eval
 from src.policy import RandomPlanner
 from src.greedy_sudoku_policy import GreedySudokuPlanner
@@ -37,7 +38,7 @@ from src.visualization import build_attention_heatmaps, save_attention_heatmap
 WandbRun = Any
 
 
-def init_distributed() -> tuple[bool, int, int, int]:
+def init_distributed(timeout_seconds: Optional[int] = None) -> tuple[bool, int, int, int]:
     """
     Initialise torch.distributed if the launch environment defines a multi-process world.
 
@@ -59,13 +60,67 @@ def init_distributed() -> tuple[bool, int, int, int]:
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % max(torch.cuda.device_count(), 1))))
     backend = "nccl" if torch.cuda.is_available() else "gloo"
-    dist.init_process_group(backend=backend)
+    init_kwargs: dict[str, Any] = {"backend": backend}
+    if timeout_seconds is not None and int(timeout_seconds) > 0:
+        init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
+    dist.init_process_group(**init_kwargs)
     return True, rank, world_size, local_rank
 
 
 def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
     """Return the underlying module when wrapped with DistributedDataParallel."""
     return model.module if isinstance(model, DDP) else model
+
+
+def parameter_breakdown(
+    module: torch.nn.Module,
+    *,
+    head_attr_names: tuple[str, ...] = (),
+) -> dict[str, int]:
+    """Return total/trainable parameter counts with an optional named head split."""
+    seen_param_ids: set[int] = set()
+    total = 0
+    trainable = 0
+    for param in module.parameters():
+        param_id = id(param)
+        if param_id in seen_param_ids:
+            continue
+        seen_param_ids.add(param_id)
+        count = int(param.numel())
+        total += count
+        if param.requires_grad:
+            trainable += count
+
+    head_param_ids: set[int] = set()
+    for attr_name in head_attr_names:
+        submodule = getattr(module, attr_name, None)
+        if not isinstance(submodule, torch.nn.Module):
+            continue
+        for param in submodule.parameters():
+            head_param_ids.add(id(param))
+
+    head_total = 0
+    head_trainable = 0
+    if head_param_ids:
+        seen_head_ids: set[int] = set()
+        for param in module.parameters():
+            param_id = id(param)
+            if param_id not in head_param_ids or param_id in seen_head_ids:
+                continue
+            seen_head_ids.add(param_id)
+            count = int(param.numel())
+            head_total += count
+            if param.requires_grad:
+                head_trainable += count
+
+    return {
+        "total": total,
+        "trainable": trainable,
+        "head_total": head_total,
+        "head_trainable": head_trainable,
+        "non_head_total": total - head_total,
+        "non_head_trainable": trainable - head_trainable,
+    }
 
 
 def reduce_tensor(tensor: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -99,6 +154,7 @@ def setup_wandb(
         return None
 
     init_kwargs: dict[str, Any] = {}
+    init_kwargs["settings"] = {"init_timeout": 240}
     for field in ("project", "entity", "mode", "group", "job_type", "name"):
         value = getattr(logging_cfg, field, None)
         if value:
@@ -245,8 +301,8 @@ def load_ema_state(ema_wrapper: EMA | None, state: Any) -> None:
 
 @torch.no_grad()
 def evaluate(
-    model: ArbitraryOrderGenerator,
-    loader: DataLoader,
+    model: torch.nn.Module,
+    loader: DataLoader | None,
     device: torch.device,
     *,
     num_images: int = 50000,
@@ -257,18 +313,33 @@ def evaluate(
     img_width: int = 256,
     batch_size: int = 64,
     online_encoding: bool = False,
-    given_sudoku_numbers: Optional[int] = None,
+    vae_scale_factor: float = 1.0,
+    fid_tmp_dir: Optional[str | Path] = None,
+    fid_cache_root: Optional[str | Path] = None,
+    fid_real_cache_name: Optional[str] = None,
+    fid_samples_find_deep: bool = False,
+    fid_distributed: bool = True,
+    given_sudoku_numbers: Optional[Iterable[int | Sequence[int]]] = None,
 ) -> dict[str, float]:
+    metrics = metrics or {}
+    distributed_eval = (
+        dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    )
+    rank = dist.get_rank() if distributed_eval else 0
+    want_fid_metrics = bool(metrics.get("fid", False)) or bool(
+        metrics.get("inception_score", False)
+    )
+    run_distributed_fid = distributed_eval and bool(fid_distributed) and want_fid_metrics
+    if distributed_eval and rank != 0 and not run_distributed_fid:
+        # Skip non-main ranks when there is no distributed FID/IS work.
+        return {}
     model.eval()
+    model = unwrap_model(model)
     # combo = CombinedGenerator(planner=GreedySudokuPlanner(metrics["accuracy"], device, patch_size=model.patch_size, grid_size=9, vae=vae), generator=model)
     combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     # evaluate different metrics if available 
     # supported metrics: [FID, Inception Score]
-    # print time needed for evaluation on rank 0
     metrics_dict = {}
-    if torch.distributed.is_initialized():
-        if dist.get_rank() == 0:
-            tic = torch.cuda.Event(enable_timing=True)
     if "fid" in metrics or "inception_score" in metrics:
         if metrics["fid"] or metrics["inception_score"]:
             _metrics = fid_eval.evaluate_fid_combined(
@@ -279,20 +350,43 @@ def evaluate(
                 num_images=num_images,
                 batch_size=batch_size,
                 num_classes=model.n_classes,
-                tmp_dir="fid_eval_tmp",
+                tmp_dir=fid_tmp_dir,
                 real_dataset_path=real_dataset_path,
+                want_fid=bool(metrics["fid"]),
+                want_inception_score=bool(metrics["inception_score"]),
+                cache_root=fid_cache_root,
+                real_cache_name=fid_real_cache_name,
+                samples_find_deep=bool(fid_samples_find_deep),
+                distributed_mode=bool(run_distributed_fid),
             )
             metrics_dict["fid"] = _metrics.get("frechet_inception_distance", float("nan"))
             metrics_dict["inception_score_mean"] = _metrics.get("inception_score_mean", float("nan"))
             metrics_dict["inception_score_std"] = _metrics.get("inception_score_std", float("nan"))
+    if distributed_eval and rank != 0:
+        # FID/IS metrics are synchronized inside fid_eval; keep non-main ranks
+        # out of rank-0-only evaluation work below.
+        return metrics_dict
     if "accuracy" in metrics:
+        if loader is None:
+            raise ValueError(
+                "Sudoku accuracy evaluation requires a validation loader. "
+                "Set cfg.data.val.loader or remove 'accuracy' from eval_metrics."
+            )
+        if given_sudoku_numbers is None:
+            raise ValueError(
+                "Sudoku accuracy evaluation requires cfg.data.given_numbers to be set."
+            )
+        if isinstance(given_sudoku_numbers, int):
+            given_numbers_list: Iterable[int | Sequence[int]] = [given_sudoku_numbers]
+        else:
+            given_numbers_list = given_sudoku_numbers
         # evaluate accuracy over different number of given sudoku numbers
         # n_given = [0, 45, 65, 75]
         # compute sudoku accuracy
         mnist_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(classifier_path=metrics["accuracy"], device=device)
         # iterate over loader and compute accuracy
         metrics_dict["accuracy"] = {}
-        for given_numbers in given_sudoku_numbers:
+        for given_numbers in given_numbers_list:
             valid_list = []
             print(f"Evaluating Sudoku accuracy with {given_numbers} given numbers...")
             progress_bar = tqdm(total=len(loader), desc=f"Evaluating Sudoku accuracy with {given_numbers} given numbers")
@@ -310,7 +404,7 @@ def evaluate(
                     given_numbers_value = given_numbers
                 if online_encoding and vae is not None:
                     with torch.no_grad():
-                        images = vae.encode(images).sample() * vae.scale_factor
+                        images = vae.encode(images).sample() * vae_scale_factor
                 perm = sample_permutations(batch_size, model.N_patches, device)
                 prefilled, perm, num_prefill = fill_sudoku_patches(
                     patch_tokens=model.patchify(images.contiguous(), 1),
@@ -351,20 +445,13 @@ def evaluate(
             accuracy = torch.cat(valid_list, dim=0).mean().item()
             metrics_dict["accuracy"][ str(given_numbers) ] = accuracy
 
-    if torch.distributed.is_initialized():
-        if dist.get_rank() == 0:
-            toc = torch.cuda.Event(enable_timing=True)
-            toc.record()
-            torch.cuda.synchronize()
-            elapsed_time = tic.elapsed_time(toc) / 1000.0  # seconds
-            print(f"[Eval] Completed evaluation in {elapsed_time:.2f} seconds.")
     model.train()
     return metrics_dict
 
 @torch.no_grad()
 def log_eval_samples(
     global_step: int,
-    model: ArbitraryOrderGenerator,
+    model: torch.nn.Module,
     vae: AutoencoderKL | None,
     device: torch.device,
     num_patches: int,
@@ -403,6 +490,7 @@ def log_eval_samples(
 
     was_training = model.training
     model.eval()
+    model = unwrap_model(model)
     combo = CombinedGenerator(planner=RandomPlanner(), generator=model)
     grid_side = img_size // patch_size
 
@@ -439,9 +527,6 @@ def log_eval_samples(
             prefilled, perm, num_prefill = fill_result
 
     context_factory = amp_context or nullcontext
-    tic = torch.cuda.Event(enable_timing=True)
-    toc = torch.cuda.Event(enable_timing=True)
-    tic.record()
     with context_factory():
         if prefilled is not None and perm is not None:
             generated_images = torch.zeros(
@@ -496,10 +581,6 @@ def log_eval_samples(
 
     recon = generated_images
     
-    toc.record()
-    torch.cuda.synchronize()
-    generation_time = tic.elapsed_time(toc) / 1000.0  # seconds
-    print(f"[Eval] Generated {batch_size} samples in {generation_time:.2f} seconds.")
     if was_training:
         model.train()
 
@@ -632,8 +713,13 @@ def log_eval_samples(
 @hydra.main(config_path="config", config_name="default", version_base=None)
 def main(cfg: DictConfig) -> None:
     # Display the fully-resolved configuration for quick inspection.
-    distributed, rank, world_size, local_rank = init_distributed()
+    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+    distributed, rank, world_size, local_rank = init_distributed(
+        timeout_seconds=dist_timeout_seconds
+    )
     is_main_process = rank == 0
+
+    inject_generator_defaults(cfg.model)
 
     if is_main_process:
         print(OmegaConf.to_yaml(cfg, resolve=True))
@@ -678,39 +764,14 @@ def main(cfg: DictConfig) -> None:
         else:
             checkpoint_cfg = None
 
-    img_size = cfg.model.img_size
-    patch_size = cfg.model.patch_size
-    patch_area = patch_size * patch_size
-    num_patches = (img_size // patch_size) ** 2
-    cfg_dim_patch = getattr(cfg.model, "token_dim", None)
-    img_channels = getattr(cfg.model, "img_chs", None)
-
-    if img_channels is None and cfg_dim_patch is None:
-        raise ValueError("cfg.model must define either 'img_chs' or 'token_dim'.")
-
-    inferred_dim_patch = None
-    if img_channels is not None:
-        inferred_dim_patch = patch_area * img_channels
-    if cfg_dim_patch is not None:
-        if inferred_dim_patch is None:
-            inferred_dim_patch = cfg_dim_patch
-            img_channels = cfg_dim_patch // patch_area
-        elif cfg_dim_patch != inferred_dim_patch:
-            raise ValueError(
-                f"token_dim ({cfg_dim_patch}) disagrees with patch_size^2 * img_chs ({inferred_dim_patch}). "
-                "Please remove the redundant field or make them consistent."
-            )
-
-    if inferred_dim_patch is None:
-        raise ValueError("Unable to infer patch embedding dimension.")
-
-    dim_patch = inferred_dim_patch
-    dim_latent = cfg.model.dim_latent
-
-    if dim_patch % patch_area != 0:
-        raise ValueError("Patch embedding dimension must be divisible by patch_size^2.")
-    img_channels = dim_patch // patch_area
-    use_class_conditioning = bool(getattr(cfg.model, "use_class_conditioning", True))
+    meta = resolve_model_meta(cfg.model)
+    img_size = meta["img_size"]
+    patch_size = meta["patch_size"]
+    num_patches = meta["num_patches"]
+    dim_patch = meta["dim_patch"]
+    dim_latent = meta["dim_latent"]
+    img_channels = meta["img_channels"]
+    use_class_conditioning = meta["use_class_conditioning"]
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
     sudoku_evaluator: mnist_sudoku_evaluation.MNISTSudokuEvaluation | None = None
@@ -739,29 +800,7 @@ def main(cfg: DictConfig) -> None:
             log_img_interval = None
     log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=cfg.model.decoder_depth,
-        heads=cfg.model.decoder_num_heads,
-        ff_mult=cfg.model.mlp_ratio,
-        dropout=getattr(cfg.model, "dropout", 0.0),
-        flash=getattr(cfg.model, "flash_attention", True),
-    )
-    model = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=cfg.model.n_classes,
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
-        num_diffusion_steps=cfg.model.num_diffusion_steps,
-        diffusion_depth=cfg.model.diffusion_depth,
-        diffusion_width=cfg.model.diffusion_width,
-        diffusion_batch_mul=cfg.model.diffusion_batch_mul,
-        use_class_conditioning=use_class_conditioning,
-        n_buffer_tokens=cfg.model.n_buffer_tokens,
-    ).to(device)
+    model, _ = build_generator_from_cfg(cfg.model, device=device)
 
     ema_model = EMA(
         model,
@@ -771,10 +810,41 @@ def main(cfg: DictConfig) -> None:
         include_online_model=False,
     )
 
-    # print the number of parameters
-    total_params = sum(p.numel() for p in model.parameters())
+    model_param_stats = parameter_breakdown(model, head_attr_names=("flow_head",))
     if is_main_process:
-        print(f"Model has {total_params / 1e6:.2f} million parameters.")
+        print(
+            "[Params] Generator total: "
+            f"{model_param_stats['total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator flow head: "
+            f"{model_param_stats['head_total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['head_trainable'] / 1e6:.2f}M)"
+        )
+        print(
+            "[Params] Generator non-flow: "
+            f"{model_param_stats['non_head_total'] / 1e6:.2f}M "
+            f"(trainable: {model_param_stats['non_head_trainable'] / 1e6:.2f}M)"
+        )
+        if wandb_run is not None:
+            wandb_run.log(
+                {
+                    "model_params/generator_total": model_param_stats["total"],
+                    "model_params/generator_trainable": model_param_stats["trainable"],
+                    "model_params/generator_flow_head_total": model_param_stats["head_total"],
+                    "model_params/generator_flow_head_trainable": model_param_stats[
+                        "head_trainable"
+                    ],
+                    "model_params/generator_non_flow_total": model_param_stats[
+                        "non_head_total"
+                    ],
+                    "model_params/generator_non_flow_trainable": model_param_stats[
+                        "non_head_trainable"
+                    ],
+                },
+                step=0,
+            )
     latent_mode = bool(getattr(cfg, "latent", False))
     online_encoding = bool(getattr(cfg.trainer, "online_encoding", False))
     if online_encoding and not latent_mode:
@@ -795,13 +865,9 @@ def main(cfg: DictConfig) -> None:
         vae.eval()
         for param in vae.parameters():
             param.requires_grad_(False)
-        vae_scale_factor = vae.scale_factor
+        vae_scale_factor = get_vae_scale_factor(vae, default=0.2325)
     if latent_mode and vae is None:
         raise ValueError("Latent mode enabled but no VAE configured.")
-    # check how many parameters the models has and how many are trainable
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    if is_main_process:
-        print(f"Trainable parameters: {trainable_params / 1e6:.2f} million.")
     if distributed:
         ddp_kwargs: dict[str, Any] = {}
         if device.type == "cuda":
@@ -830,6 +896,7 @@ def main(cfg: DictConfig) -> None:
         default_drop_last: bool,
         sampler: Optional[torch.utils.data.Sampler] = None,
     ) -> DataLoader:
+        is_iterable_dataset = isinstance(dataset, torch.utils.data.IterableDataset)
         cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
         batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
         shuffle = cfg_dict.pop("shuffle", default_shuffle)
@@ -843,9 +910,22 @@ def main(cfg: DictConfig) -> None:
             collate_fn = collate_cfg
         if collate_fn is not None:
             cfg_dict["collate_fn"] = collate_fn
+        if is_iterable_dataset and "sampler" in cfg_dict:
+            raise ValueError("IterableDataset does not support an external sampler.")
         if sampler is not None:
+            if is_iterable_dataset:
+                raise ValueError("IterableDataset does not support an external sampler.")
             shuffle = False
             cfg_dict["sampler"] = sampler
+        if is_iterable_dataset:
+            return DataLoader(
+                dataset,
+                batch_size=batch_size,
+                drop_last=drop_last,
+                num_workers=num_workers,
+                pin_memory=pin_memory,
+                **cfg_dict,
+            )
         return DataLoader(
             dataset,
             batch_size=batch_size,
@@ -858,7 +938,7 @@ def main(cfg: DictConfig) -> None:
 
     train_loader_cfg = OmegaConf.select(cfg.data, "train.loader", default=None)
     train_sampler = None
-    if distributed:
+    if distributed and not isinstance(train_dataset, torch.utils.data.IterableDataset):
         train_sampler = DistributedSampler(
             train_dataset,
             num_replicas=world_size,
@@ -1000,25 +1080,13 @@ def main(cfg: DictConfig) -> None:
         steps_per_epoch = None
 
     current_epoch = 0
-    steps_into_epoch = 0
     if steps_per_epoch is not None and steps_per_epoch > 0:
         current_epoch = start_step // steps_per_epoch
-        steps_into_epoch = start_step % steps_per_epoch
 
     if isinstance(train_sampler, DistributedSampler):
         train_sampler.set_epoch(current_epoch)
 
     train_iter = iter(train_loader)
-
-    if steps_into_epoch:
-        for _ in range(steps_into_epoch):
-            try:
-                next(train_iter)
-            except StopIteration:
-                current_epoch += 1
-                if isinstance(train_sampler, DistributedSampler):
-                    train_sampler.set_epoch(current_epoch)
-                train_iter = iter(train_loader)
 
     if start_step >= cfg.trainer.max_steps and is_main_process:
         print(
@@ -1054,8 +1122,6 @@ def main(cfg: DictConfig) -> None:
         elif use_class_conditioning:
             raise ValueError("Class conditioning enabled but training dataset did not provide labels.")
 
-        module_ref = unwrap_model(model)
-
         with amp_context():
             # images are B,C,H,W; pass directly
             canvas = images.contiguous()
@@ -1064,17 +1130,28 @@ def main(cfg: DictConfig) -> None:
                 with torch.no_grad():
                     # ugly hack to adapt to MNIST vae with unit input range
                     canvas = vae.encode(images).sample() * vae_scale_factor
+            module_ref = unwrap_model(model)
             patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
             perm = sample_permutations(images.size(0), num_patches, device)
             ordered_tokens = gather_by_permutation(patch_tokens, perm)
-            loss = module_ref.train_step(
+            train_step_kwargs = dict(
                 history=ordered_tokens,
                 history_idx=perm,
                 query_idx=perm,
                 condition=labels,
                 target=ordered_tokens,
             )
+            forward_train_kwargs = dict(train_step_kwargs)
+            forward_train_kwargs["return_train_loss"] = True
+            try:
+                # Route the gradient-producing pass through the wrapped DDP module.
+                loss = model(**forward_train_kwargs)
+            except TypeError as exc:
+                # Backward-compatible fallback for generator variants without forward dispatch.
+                if "return_train_loss" not in str(exc):
+                    raise
+                loss = module_ref.train_step(**train_step_kwargs)
 
         optimizer.zero_grad(set_to_none=True)
         loss = loss.float()
@@ -1109,6 +1186,13 @@ def main(cfg: DictConfig) -> None:
             logged_images_this_step = True
             local_val_loss: Optional[float] = None
             ema_eval_model = select_model_for_eval(model, ema_model)
+            data_cfg = cfg.get("data", None)
+            given_numbers_cfg = data_cfg.get("given_numbers", None) if data_cfg is not None else None
+            given_sudoku_numbers = (
+                OmegaConf.to_object(given_numbers_cfg)
+                if OmegaConf.is_config(given_numbers_cfg)
+                else given_numbers_cfg
+            )
             metrics = evaluate(
                 ema_eval_model,
                 val_loader,
@@ -1121,7 +1205,13 @@ def main(cfg: DictConfig) -> None:
                 img_width=img_size,
                 batch_size=cfg.trainer.get("eval_batch_size", 64),
                 online_encoding=online_encoding,
-                given_sudoku_numbers=OmegaConf.to_object(cfg.data.given_numbers),
+                vae_scale_factor=vae_scale_factor,
+                fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
+                fid_cache_root=cfg.trainer.get("fid_cache_root", None),
+                fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
+                fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                fid_distributed=bool(cfg.trainer.get("fid_distributed", True)),
+                given_sudoku_numbers=given_sudoku_numbers,
             )
             fid = metrics.get("fid", None)
             inception_score_mean = metrics.get("inception_score_mean", None)
@@ -1169,7 +1259,7 @@ def main(cfg: DictConfig) -> None:
                         num_images=num_eval_images,
                         batch_size=4,
                         batch=batch,
-                        num_classes=model.n_classes,
+                        num_classes=unwrap_model(model).n_classes,
                         amp_context=amp_context,
                         wandb_run=wandb_run,
                         latent_mode=latent_mode,
@@ -1237,7 +1327,7 @@ def main(cfg: DictConfig) -> None:
                     num_images=num_eval_images,
                     batch_size=4,
                     batch=batch,
-                    num_classes=model.n_classes,
+                    num_classes=int(meta["n_classes"]),
                     amp_context=amp_context,
                     wandb_run=wandb_run,
                     latent_mode=latent_mode,

@@ -1,0 +1,11 @@
+_target_: src.policy.CausalOrderPlanner
+pointer_d: 512
+pointer_depth: 6
+pointer_n_heads: 8
+pointer_ff_mult: 4.0
+pointer_dropout: 0.0
+pointer_flash: false
+positional_embedding: sinusoidal
+output_head: linear
+n_classes: ${model.n_classes}
+use_class_conditioning: false

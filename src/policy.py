@@ -16,7 +16,7 @@ from collections import OrderedDict
 import einops
 from einops.layers.torch import Rearrange
 from torch.distributions.categorical import Categorical
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple
 from x_transformers.attend import Intermediates
 from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
@@ -206,7 +206,7 @@ class PointerPlanner(nn.Module):
                      or  (B, L, dim_latent).
             history_idx: (B, L) padded indices for history entries (unused positions set to -1).
             candidate_mask: (B, N) bool tensor, True where the patch is still available.
-            condition: optional class labels.
+            condition: optional class labels (B,).
         history_mask: optional (B, L) bool mask indicating valid history slots.
         cache: optional kv-cache for the decoder.
         return_attn: when True, also returns the decoder attention intermediates.
@@ -239,11 +239,17 @@ class PointerPlanner(nn.Module):
             )
             context_mask = history_mask
 
-        if condition is not None and self.use_class_conditioning:
-            class_emb = self.class_token(condition).unsqueeze(1)
-            history_context = torch.cat([class_emb, history_context], dim=1)
-            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
-            context_mask = torch.cat([class_mask, context_mask], dim=1)
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_context.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            history_context = torch.cat([cond_tokens, history_context], dim=1)
+            context_mask = torch.cat([cond_mask, context_mask], dim=1)
 
         # identify candidate indices and pad to batch max
         candidate_mask = candidate_mask.to(torch.bool)
@@ -533,14 +539,31 @@ class CausalOrderPlanner(nn.Module):
         history_mask: Optional[torch.Tensor] = None,
         cache: Optional[CausalOrderPlannerCache] = None,
         return_attn: bool = False,
+        return_sequence_logits: bool = False,
         **_: Any,
-    ) -> Tuple[Categorical, torch.Tensor] | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]:
+    ) -> (
+        Tuple[Categorical, torch.Tensor]
+        | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]
+        | torch.Tensor
+    ):
         device = history.device
         B, L = history.shape[0], history.shape[1]
 
         if history_mask is None:
             history_mask = history_idx >= 0
         history_mask = history_mask.to(torch.bool)
+
+        if return_sequence_logits:
+            if return_attn:
+                raise ValueError(
+                    "return_attn is not supported when return_sequence_logits=True."
+                )
+            return self.sequence_logits(
+                history,
+                history_idx,
+                condition,
+                history_mask=history_mask,
+            )
 
         candidate_mask = candidate_mask.to(torch.bool)
         if not torch.all(candidate_mask.any(dim=1)):
@@ -571,10 +594,17 @@ class CausalOrderPlanner(nn.Module):
 
         tokens = [start]
         token_mask = [torch.ones(B, 1, device=device, dtype=torch.bool)]
-        if condition is not None and self.use_class_conditioning:
-            class_emb = self.class_token(condition).unsqueeze(1)
-            tokens.insert(0, class_emb)
-            token_mask.insert(0, torch.ones(B, 1, device=device, dtype=torch.bool))
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_tokens.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            tokens.insert(0, cond_tokens)
+            token_mask.insert(0, cond_mask)
 
         tokens.append(history_tokens)
         token_mask.append(history_mask)
@@ -742,10 +772,17 @@ class CausalOrderPlanner(nn.Module):
 
         tokens: List[torch.Tensor] = []
         token_mask: List[torch.Tensor] = []
-        if condition is not None and self.use_class_conditioning:
-            class_emb = self.class_token(condition).unsqueeze(1)
-            tokens.append(class_emb)
-            token_mask.append(torch.ones(B, 1, device=device, dtype=torch.bool))
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_tokens.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            tokens.append(cond_tokens)
+            token_mask.append(cond_mask)
 
         start = self.start_token.to(device=device, dtype=history_tokens.dtype)
         tokens.append(start.expand(B, 1, -1))
@@ -771,7 +808,7 @@ class CausalOrderPlanner(nn.Module):
 
         # Use the hidden state at the end of each prefix *before* the next action.
         # This aligns with rollout, where the policy is evaluated on the current history.
-        start_pos = 1 if (condition is not None and self.use_class_conditioning) else 0
+        start_pos = cond_mask.size(1) if cond_mask is not None else 0
         step_positions = torch.arange(L, device=device) + start_pos
         step_hidden = x[:, step_positions]
 
@@ -813,7 +850,11 @@ class RandomPlanner(nn.Module):
         dist = Categorical(logits=torch.where(
             candidate_mask,
             torch.zeros_like(candidate_mask, dtype=torch.float32),
-            torch.full_like(candidate_mask, float("-inf"), dtype=torch.float32),
+            torch.full_like(
+                candidate_mask,
+                torch.finfo(torch.float32).min,
+                dtype=torch.float32,
+            ),
         ))
         value = torch.zeros(B, device=device, dtype=torch.float32)
         return dist, value
@@ -839,10 +880,13 @@ class LegacyPointerPolicy(nn.Module):
 
         normed_feats = self.logit_norm(cand_feats)
         logits = self.logit_head(normed_feats).squeeze(-1)  # (B, 1, N_patches)
-        logits = logits.masked_fill(~mask_bool.unsqueeze(1), float("-inf"))
+        mask_fill = torch.finfo(logits.dtype).min
+        logits = logits.masked_fill(~mask_bool.unsqueeze(1), mask_fill)
         if logits.shape[1] != 1:
             raise RuntimeError("LegacyPointerPolicy expects a single query.")
         logits = logits.squeeze(1)  # (B, N_patches)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("LegacyPointerPolicy produced non-finite logits.")
         dist = Categorical(logits=logits)
         if self.value_head is not None:
             value = self.value_head(cand_feats.mean(dim=1)).squeeze(-1)  # (B,)
@@ -948,6 +992,7 @@ class LegacyPointerPlanner(nn.Module):
         history_mask: Optional[torch.Tensor] = None,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
+        return_sequence_logits: bool = False,
         **_: Any,
     ):
         device = history.device
@@ -957,6 +1002,18 @@ class LegacyPointerPlanner(nn.Module):
         if history_mask is None:
             history_mask = history_idx >= 0
         history_mask = history_mask.to(torch.bool)
+
+        if return_sequence_logits:
+            if return_attn:
+                raise ValueError(
+                    "return_attn is not supported when return_sequence_logits=True."
+                )
+            return self.sequence_logits(
+                history,
+                history_idx,
+                condition,
+                history_mask=history_mask,
+            )
 
         if history.shape[1] == 0:
             history_context = history.new_zeros(B, 0, pointer_d)
@@ -973,11 +1030,17 @@ class LegacyPointerPlanner(nn.Module):
             )
             context_mask = history_mask
 
-        if condition is not None and self.use_class_conditioning:
-            class_emb = self.class_token(condition).unsqueeze(1)
-            history_context = torch.cat([class_emb, history_context], dim=1)
-            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
-            context_mask = torch.cat([class_mask, context_mask], dim=1)
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_context.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            history_context = torch.cat([cond_tokens, history_context], dim=1)
+            context_mask = torch.cat([cond_mask, context_mask], dim=1)
 
         candidate_mask = candidate_mask.to(torch.bool)
         if not torch.all(candidate_mask.any(dim=1)):
@@ -1046,12 +1109,18 @@ class LegacyPointerPlanner(nn.Module):
         context_mask = history_mask
 
         n_cond = 0
-        if condition is not None and self.use_class_conditioning:
-            class_emb = self.class_token(condition).unsqueeze(1)
-            history_context = torch.cat([class_emb, history_context], dim=1)
-            class_mask = torch.ones(B, 1, dtype=torch.bool, device=device)
-            context_mask = torch.cat([class_mask, context_mask], dim=1)
-            n_cond = 1
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_context.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            history_context = torch.cat([cond_tokens, history_context], dim=1)
+            context_mask = torch.cat([cond_mask, context_mask], dim=1)
+            n_cond = int(cond_mask.size(1))
 
         queries = self.mask_token.expand(B, T, -1)
         context_len = history_context.shape[1]
@@ -1077,3 +1146,44 @@ class LegacyPointerPlanner(nn.Module):
         else:
             logits = self._apply_dot_head(encoded)
         return logits
+
+
+def _encode_condition_tokens(
+    condition: Optional[torch.Tensor],
+    *,
+    batch_size: int,
+    use_class_conditioning: bool,
+    class_token: Optional[nn.Embedding],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """
+    Encode class-label conditioning into tokens + mask.
+
+    Supported forms:
+      - (B,) class labels
+    """
+    if not use_class_conditioning or condition is None:
+        return None, None
+    if not torch.is_tensor(condition):
+        raise TypeError("condition must be a torch.Tensor when conditioning is enabled.")
+
+    cond = condition.to(device=device)
+    if cond.dim() == 0:
+        cond = cond.view(1)
+
+    if cond.dim() == 1:
+        if class_token is None:
+            raise ValueError("Class token embedding is not configured.")
+        cond = cond.to(dtype=torch.long)
+        if cond.numel() == 1 and batch_size > 1:
+            cond = cond.expand(batch_size)
+        if cond.numel() != batch_size:
+            raise ValueError("Number of condition labels must match batch size.")
+        tokens = class_token(cond).to(dtype=dtype).unsqueeze(1)
+        mask = torch.ones(batch_size, 1, device=device, dtype=torch.bool)
+        return tokens, mask
+
+    raise ValueError(
+        "Condition tensor must be (B,) class labels when conditioning is enabled."
+    )

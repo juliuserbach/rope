@@ -2,9 +2,17 @@ defaults:
   - base
 
 batch_size: 256
+generator_batch_size: 256
+precision: fp32
+policy_precision: ${.precision}
+generator_precision: ${.precision}
 max_steps: 0
-log_interval: 10
 compile_policy: false
+compile_generator: false
+# When true, generator finetune rollouts use fast teacher forcing (GT patches only).
+# Note: there is no second teacher-forced replay pass; this only affects the
+# generator data collection step.
+generator_teacher_forcing: true
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -17,15 +25,18 @@ checkpoint:
   load_path: null
   load_strict: true
 gradient_logging:
-  per_layer: true
-  enabled: true
+  per_layer: false
+  enabled: false
 
 greedy_success_rate:
   enabled: false
   interval: ${grpo.log_interval}
 
 log_policy_heatmaps: true
-policy_viz_interval: 500
+log_generator_logprob_heatmaps: true
+policy_viz_interval: 100
+log_logprob_by_step: false
+log_logprob_by_step_interval: ${grpo.log_interval}
 
 signal_noise:
   enabled: false

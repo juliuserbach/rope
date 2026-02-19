@@ -1,0 +1,50 @@
+name: ffhq256_wds
+# WebDataset shard pattern - no need to copy to scratch!
+# The shards should be created with: python scripts/convert_to_webdataset.py
+shard_pattern: ${oc.env:FFHQ_WDS_PATTERN,data/FFHQ_latents_wds/shard-*.tar}
+# For explicit shard range (more efficient), use:
+# shard_pattern: "data/FFHQ_latents_wds/shard-{000000..000069}.tar"
+
+# Keep fid_dataset for evaluation
+fid_dataset: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images256x256}
+fid_cache_root: ${oc.env:FFHQ_FID_CACHE_ROOT,data/FFHQ/fidelity_cache}
+fid_real_cache_name: ${oc.env:FFHQ_FID_CACHE_NAME,ffhq256_real_v1}
+latent: true
+
+# Epoch length for progress bars (70000 samples in FFHQ)
+epoch_length: 70000
+
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetLatents
+    shard_pattern: ${data.shard_pattern}
+    latents_key: moments
+    latents_flip_key: moments_flip
+    latents_random_flip: true
+    latent_scale: 0.2325
+    shuffle_buffer: 2000
+    target_transform: null
+    epoch_length: ${data.epoch_length}
+  loader:
+    batch_size: ${trainer.batch_size}
+    # Note: shuffle=false because WebDataset handles shuffling internally
+    shuffle: false
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+    pin_memory: true
+# val:
+#   dataset:
+#     _target_: data.ffhq_dataloader.WebDatasetLatents
+#     shard_pattern: ${data.shard_pattern}
+#     latents_key: moments
+#     latents_flip_key: moments_flip
+#     latents_random_flip: false
+#     latent_scale: 0.2325
+#     shuffle_buffer: 100
+#     target_transform: null
+#     epoch_length: 10000
+#   loader:
+#     batch_size: ${trainer.batch_size}
+#     shuffle: false
+#     drop_last: false
+#     num_workers: ${trainer.num_workers}

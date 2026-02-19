@@ -1,6 +1,6 @@
 defaults:
   - trainer: base
-  - model: sudoku_generator
+  - model: sudoku_generator_causal
   - data: mnist_sudoku
   - optim: adamw
   - logging: wandb
@@ -14,7 +14,7 @@ run:
   output_dir: ${hydra:run.dir}
 
 trainer:
-  batch_size: 128
+  batch_size: 192
   online_encoding: true
   eval_interval: 5000
   log_attention_heatmaps: true
@@ -30,7 +30,7 @@ logging:
   name: sudoku_generator
 
 checkpoint:
-  load_path: outputs/2025-11-06/18-25-33/checkpoints/checkpoint_step_035000.pt  # replace with your checkpoint path
+  load_path: ???  # replace with your checkpoint path
 # optim:
 #   lr: 1e-4        # replace with the Sudoku learning rate you want
 #   scheduler: null
@@ -41,7 +41,7 @@ image_size: ${env.image_size}
 patch_size: ${env.patch_size}
 dim_latent: ${model.dim_latent}
 n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.num_diffusion_steps}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
 img_chs: ${model.img_chs}
 
 batch_size: ${trainer.batch_size}

@@ -130,38 +130,18 @@ def load_generator(checkpoint_path: Path, device: torch.device):
         raise ValueError("Checkpoint config is missing a 'model' section.")
 
     model_cfg = dict(config["model"])
-    img_size = int(model_cfg["img_size"])
-    patch_size = int(model_cfg["patch_size"])
-    img_chs = int(model_cfg["img_chs"])
-    dim_latent = int(model_cfg["dim_latent"])
-    dim_patch = patch_size * patch_size * img_chs
-    num_patches = (img_size // patch_size) ** 2
 
-    from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+    from src.model_factory import build_generator_from_cfg, resolve_model_meta
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=int(model_cfg.get("decoder_depth", 4)),
-        heads=int(model_cfg.get("decoder_num_heads", 6)),
-        ff_mult=float(model_cfg.get("mlp_ratio", 4.0)),
-        dropout=float(model_cfg.get("dropout", 0.0)),
-        flash=bool(model_cfg.get("flash_attention", True)),
-    )
-    use_class_conditioning = bool(model_cfg.get("use_class_conditioning", True))
+    model_meta = resolve_model_meta(model_cfg)
+    img_size = int(model_meta["img_size"])
+    patch_size = int(model_meta["patch_size"])
+    img_chs = int(model_meta["img_channels"])
+    dim_latent = int(model_meta["dim_latent"])
+    dim_patch = int(model_meta["dim_patch"])
+    num_patches = int(model_meta["num_patches"])
 
-    generator = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=int(model_cfg["n_classes"]),
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=model_cfg.get("positional_embedding", "learned"),
-        num_diffusion_steps=int(model_cfg.get("num_diffusion_steps", 10)),
-        diffusion_depth=int(model_cfg.get("diffusion_depth", 3)),
-        diffusion_width=int(model_cfg.get("diffusion_width", 128)),
-        use_class_conditioning=use_class_conditioning,
-    ).to(device)
+    generator, _ = build_generator_from_cfg(model_cfg, device=device)
     generator.load_state_dict(payload["model"])
     generator.eval()
 
@@ -172,8 +152,8 @@ def load_generator(checkpoint_path: Path, device: torch.device):
         "dim_latent": dim_latent,
         "dim_patch": dim_patch,
         "num_patches": num_patches,
-        "n_classes": int(model_cfg["n_classes"]),
-        "use_class_conditioning": use_class_conditioning,
+        "n_classes": int(model_meta["n_classes"]),
+        "use_class_conditioning": bool(model_meta["use_class_conditioning"]),
     }
     return generator, meta
 

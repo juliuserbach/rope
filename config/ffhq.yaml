@@ -1,7 +1,7 @@
 defaults:
   - trainer: base
   - model: ffhq256
-  - data: ffhq256
+  - data: ffhq256_wds
   - optim: adamw
   - logging: wandb
   - env: base
@@ -14,9 +14,17 @@ run:
   output_dir: ${hydra:run.dir}
 
 trainer:
-  batch_size: 128
+  batch_size: 64
   # eval_interval: 1000
   # log_img_interval: 50
+  fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
+  fid_cache_root: ${data.fid_cache_root}
+  fid_real_cache_name: ${data.fid_real_cache_name}
+  fid_distributed: true
+
+optim:
+  lr: 0.0005
+
 eval_metrics:
   fid: true
   inception_score: true
@@ -24,13 +32,16 @@ eval_metrics:
 logging:
   name: ffhq
 
+env:
+  prefill: none
+
 # expose frequently used fields at the root for legacy modules
 img_size: ${model.img_size}
 image_size: ${env.image_size}
 patch_size: ${env.patch_size}
 dim_latent: ${model.dim_latent}
 n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.num_diffusion_steps}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
 img_chs: ${model.img_chs}
 
 batch_size: ${trainer.batch_size}
