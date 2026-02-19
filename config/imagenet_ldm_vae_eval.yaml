@@ -8,8 +8,10 @@ logging:
   name: imagenet2012_vae
 
 trainer:
-batch_size: 8
+  batch_size: 8
+  lr: 0.0
   max_steps: 1
+  eval_interval: 1
   eval_metrics:
     fid: false
     inception_score: false

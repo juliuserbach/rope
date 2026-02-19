@@ -47,16 +47,16 @@ grpo:
   minibatch_size: 384 
   group_size: 48
   adv_norm_eps: 1e-5
-  outcome_coef: 1.
-  process_coef: 0.0
+  outcome_coef: 0.
+  process_coef: 1.
   outcome_terminal_only: false
   lr: 1e-5
   clip_coef: 0.2
   gamma: 1.
-  entropy_coef: 0.003
-  max_grad_norm: 100
+  entropy_coef: 0.00
+  max_grad_norm: 1
   log_interval: 10
-  debug_cache_compare: true
+  debug_cache_compare: false
 
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
