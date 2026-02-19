@@ -50,7 +50,8 @@ class CheckpointManager:
         self.best_mode = str(cfg.get("best_mode", "max")).lower()
         if self.best_mode not in {"max", "min"}:
             raise ValueError("checkpoint.best_mode must be 'max' or 'min'.")
-        self.save_final_flag = bool(cfg.get("save_final", True))
+        save_final_cfg = cfg.get("save_final", cfg.get("save_on_exit", True))
+        self.save_final_flag = bool(save_final_cfg)
 
         self._saved_paths: List[Path] = []
         self._best_value: Optional[float] = None
@@ -60,50 +61,77 @@ class CheckpointManager:
         self,
         step: int,
         payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
+        metrics: Optional[Dict[str, Any]] = None,
+        *,
+        attach_metrics: bool = True,
     ) -> None:
         """Save a checkpoint at regular intervals, optionally tracking the best."""
         if not self.enabled:
             return
 
-        normalized_metrics = _normalize_metrics(metrics)
+        normalized_metrics = _normalize_metrics(metrics or {}) if attach_metrics else {}
         payload: Optional[Dict[str, Any]] = None
 
         if self.interval > 0 and step % self.interval == 0:
             payload = payload_fn()
             path = self.directory / f"checkpoint_step_{step:06d}.pt"
-            self._save(path, payload, normalized_metrics)
+            self._save(
+                path,
+                payload,
+                normalized_metrics,
+                attach_metrics=attach_metrics,
+            )
             self._saved_paths.append(path)
             self._prune_old()
 
-        self._maybe_save_best(step, payload_fn, payload, normalized_metrics)
+        self._maybe_save_best(
+            step,
+            payload_fn,
+            payload,
+            normalized_metrics,
+            attach_metrics=attach_metrics,
+        )
 
     def save_final(
         self,
         step: int,
         payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
+        metrics: Optional[Dict[str, Any]] = None,
+        *,
+        attach_metrics: bool = True,
     ) -> None:
         """Save a final checkpoint at the end of training."""
         if not (self.enabled and self.save_final_flag):
             return
         payload = payload_fn()
-        normalized_metrics = _normalize_metrics(metrics)
+        normalized_metrics = _normalize_metrics(metrics or {}) if attach_metrics else {}
         final_path = self.directory / "checkpoint_final.pt"
-        self._save(final_path, payload, normalized_metrics)
+        self._save(
+            final_path,
+            payload,
+            normalized_metrics,
+            attach_metrics=attach_metrics,
+        )
 
     def save_to_path(
         self,
         path: Path,
         payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
+        metrics: Optional[Dict[str, Any]] = None,
+        *,
+        attach_metrics: bool = True,
     ) -> None:
         """Save a checkpoint to an explicit path."""
         payload = payload_fn()
-        normalized_metrics = _normalize_metrics(metrics)
+        normalized_metrics = _normalize_metrics(metrics or {}) if attach_metrics else {}
         path = path.expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._save(path, payload, normalized_metrics)
+        self._save(
+            path,
+            payload,
+            normalized_metrics,
+            attach_metrics=attach_metrics,
+        )
 
     @staticmethod
     def load_checkpoint(
@@ -119,9 +147,12 @@ class CheckpointManager:
         path: Path,
         payload: Dict[str, Any],
         metrics: Dict[str, float],
+        *,
+        attach_metrics: bool = True,
     ) -> None:
         payload_to_save = dict(payload)
-        payload_to_save["metrics"] = metrics
+        if attach_metrics:
+            payload_to_save["metrics"] = metrics
         torch.save(payload_to_save, path)
 
     def _prune_old(self) -> None:
@@ -140,7 +171,11 @@ class CheckpointManager:
         payload_fn: Callable[[], Dict[str, Any]],
         cached_payload: Optional[Dict[str, Any]],
         metrics: Dict[str, float],
+        *,
+        attach_metrics: bool = True,
     ) -> None:
+        if not attach_metrics:
+            return
         if not (self.enabled and self.save_best and self.best_metric):
             return
         if self.best_metric not in metrics:

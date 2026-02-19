@@ -43,6 +43,7 @@ from src.training import (
     reduce_tensor,
     average_gradients,
     unwrap_model,
+    CheckpointManager,
     make_amp_context,
     setup_wandb,
     select_model_for_eval,
@@ -128,13 +129,13 @@ def main(cfg: DictConfig) -> None:
         wandb_run = None
 
     checkpoint_cfg = None
-    ckpt_dir = None
+    ckpt_manager = None
     if isinstance(cfg.trainer, DictConfig) and "checkpoint" in cfg.trainer:
         checkpoint_cfg = OmegaConf.to_container(cfg.trainer.checkpoint, resolve=True)
-        if checkpoint_cfg.get("enabled", True):
-            ckpt_dir = Path(checkpoint_cfg.get("dir", "checkpoints")).expanduser().resolve()
-        else:
+        if not checkpoint_cfg.get("enabled", True):
             checkpoint_cfg = None
+    if checkpoint_cfg is not None:
+        ckpt_manager = CheckpointManager(checkpoint_cfg)
 
     meta = resolve_model_meta(cfg.model)
     img_size = meta["img_size"]
@@ -660,16 +661,7 @@ def main(cfg: DictConfig) -> None:
                 print(f"[Checkpoint] Resuming from step {start_step}.")
 
 
-    def maybe_save_checkpoint(step: int, *, is_final: bool = False) -> None:
-        if (checkpoint_cfg is None or ckpt_dir is None or not is_main_process):
-            return
-        if not is_final:
-            interval = int(checkpoint_cfg.get("interval", 0))
-            if interval <= 0 or step % interval != 0:
-                return
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        tag = "final" if is_final else f"step_{step:06d}"
-        ckpt_path = ckpt_dir / f"checkpoint_{tag}.pt"
+    def build_checkpoint_payload(step: int) -> dict[str, Any]:
         model_to_save = unwrap_model(model) if model is not None else None
         # Safely try to include EMA state if the variable exists in the enclosing
         # scope. Use try/except to avoid NameError if EMA wasn't created.
@@ -697,20 +689,26 @@ def main(cfg: DictConfig) -> None:
             "vae_ema": vae_ema_state,
             "config": resolved_cfg,
         }
-        torch.save(checkpoint_payload, ckpt_path)
-        if not is_final:
-            keep_last = checkpoint_cfg.get("keep_last")
-            if isinstance(keep_last, int) and keep_last > 0:
-                step_checkpoints = sorted(ckpt_dir.glob("checkpoint_step_*.pt"))
-                excess = len(step_checkpoints) - keep_last
-                if excess > 0:
-                    for old_ckpt in step_checkpoints[:excess]:
-                        try:
-                            old_ckpt.unlink()
-                        except OSError:
-                            pass
-        if is_main_process:
-            print(f"[Checkpoint] Saved checkpoint to {ckpt_path}")
+        return checkpoint_payload
+
+    def maybe_save_checkpoint(step: int, *, is_final: bool = False) -> None:
+        if ckpt_manager is None or not ckpt_manager.enabled or not is_main_process:
+            return
+        payload_fn = lambda step=step: build_checkpoint_payload(step)
+        if is_final:
+            ckpt_manager.save_final(
+                step,
+                payload_fn,
+                metrics={},
+                attach_metrics=False,
+            )
+            return
+        ckpt_manager.save_step(
+            step,
+            payload_fn,
+            metrics={},
+            attach_metrics=False,
+        )
 
     if model is not None:
         if mode_uses_generator:
