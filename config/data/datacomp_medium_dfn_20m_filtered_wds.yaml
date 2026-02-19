@@ -1,0 +1,92 @@
+name: datacomp_medium_dfn_20m_filtered_wds
+
+# Base dataset directory. Override with DATACOMP_ROOT when running on another node.
+root: ${oc.env:DATACOMP_ROOT,/cluster/work/igp_psr/erbachj/datasets/datacomp_medium_dfn_20m_filtered}
+
+# Filtered metadata source (parquet index files).
+subset_metadata_dir: ${oc.env:DATACOMP_SUBSET_METADATA_DIR,${data.root}/subset_metadata}
+
+# NOTE:
+# pretrain_generator consumes image WebDataset TAR shards, not metadata parquet files.
+# The shard pattern below targets TARs generated from subset_metadata, so this still
+# uses only the filtered subset.
+# WebDataset shard glob. Use DATACOMP_WDS_PATTERN to override.
+# Default matches chunked layout produced by the subset download jobs.
+shard_pattern: ${oc.env:DATACOMP_WDS_PATTERN,${data.root}/chunk_*/subset_shards/*.tar}
+val_shard_pattern: ${oc.env:DATACOMP_VAL_WDS_PATTERN,${data.shard_pattern}}
+
+# Optional FID settings (not required for VAE-only evaluation).
+fid_dataset: ${oc.env:DATACOMP_FID_DATASET,${data.root}}
+fid_cache_root: ${oc.env:DATACOMP_FID_CACHE_ROOT,${hydra:run.dir}/fid_cache}
+fid_real_cache_name: ${oc.env:DATACOMP_FID_CACHE_NAME,datacomp_medium_dfn_20m_filtered_real}
+
+latent: false
+image_resolution: ${oc.decode:${oc.env:DATACOMP_IMAGE_RESOLUTION,256}}
+
+# Crop-only preprocessing (no resize) to preserve native texture statistics.
+# For images smaller than target size, crop ops pad as needed.
+
+# Approximate epoch length for iterable WebDataset (used for progress accounting).
+epoch_length: ${oc.decode:${oc.env:DATACOMP_EPOCH_LENGTH,20000000}}
+shuffle_buffer: ${oc.decode:${oc.env:DATACOMP_SHUFFLE_BUFFER,2000}}
+
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetImages
+    shard_pattern: ${data.shard_pattern}
+    image_key: null
+    image_exts:
+      - png
+      - jpg
+      - jpeg
+      - webp
+    shuffle_buffer: ${data.shuffle_buffer}
+    target_transform: null
+    epoch_length: ${data.epoch_length}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.RandomCrop
+          size: ${data.image_resolution}
+          pad_if_needed: true
+        - _target_: torchvision.transforms.RandomHorizontalFlip
+          p: 0.5
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+    pin_memory: true
+
+val:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetImages
+    shard_pattern: ${data.val_shard_pattern}
+    image_key: null
+    image_exts:
+      - png
+      - jpg
+      - jpeg
+      - webp
+    shuffle_buffer: 1
+    target_transform: null
+    epoch_length: ${oc.decode:${oc.env:DATACOMP_VAL_EPOCH_LENGTH,4096}}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.CenterCrop
+          size: ${data.image_resolution}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: ${trainer.num_workers}
+    pin_memory: true

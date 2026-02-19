@@ -1,0 +1,12 @@
+defaults:
+  - ffhq_vae
+  - override data: imagenet2012_wds
+  - _self_
+
+logging:
+  name: imagenet2012_vae
+
+trainer:
+  batch_size: 8
+  vae_lr: 2.88e-4
+  num_rfid_eval_images: 50000

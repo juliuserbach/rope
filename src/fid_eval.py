@@ -340,6 +340,18 @@ def _evaluate_fid_distributed(
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 
 
+def _clear_generated_images(path: Path) -> None:
+    """Remove stale generated images from previous FID passes in `path`."""
+    if not path.exists():
+        return
+    for item in path.iterdir():
+        if item.is_file() and item.suffix.lower() in _IMAGE_SUFFIXES:
+            try:
+                item.unlink()
+            except Exception:
+                pass
+
+
 def _contains_top_level_images(path: Path) -> bool:
     if not path.is_dir():
         return False
@@ -461,6 +473,29 @@ def _calculate_torch_fidelity_metrics(
     return metrics
 
 
+def evaluate_fid_paths(
+    *,
+    generated_path: str | Path,
+    real_dataset_path: str | Path,
+    cache_root: Optional[str | Path] = None,
+    real_cache_name: Optional[str] = None,
+    samples_find_deep: bool = False,
+) -> Dict[str, float]:
+    """Compute FID between two folders of images."""
+    if torch_fidelity is None:
+        raise RuntimeError(
+            "torch_fidelity is required for FID calculation. Install with: ``pip install torch-fidelity``"
+        )
+    return _calculate_torch_fidelity_metrics(
+        generated_path=Path(generated_path),
+        real_dataset_path=Path(real_dataset_path),
+        want_fid=True,
+        want_inception_score=False,
+        cache_root=Path(cache_root) if cache_root is not None else None,
+        real_cache_name=real_cache_name,
+        samples_find_deep=bool(samples_find_deep),
+    )
+
 
 def _broadcast_metrics(metrics: Optional[dict], src: int = 0) -> dict:
     current_rank = dist.get_rank()
@@ -475,6 +510,7 @@ def _prepare_tmp_dir_single(tmp_dir: Optional[Path]) -> tuple[Path, bool]:
         return path, True
     path = Path(tmp_dir)
     path.mkdir(parents=True, exist_ok=True)
+    _clear_generated_images(path)
     return path, False
 
 
@@ -495,6 +531,7 @@ def _prepare_tmp_dir_distributed(tmp_dir: Optional[Path], rank: int) -> tuple[Pa
     path = Path(tmp_dir)
     if rank == 0:
         path.mkdir(parents=True, exist_ok=True)
+        _clear_generated_images(path)
     dist.barrier()
     return path, False
 

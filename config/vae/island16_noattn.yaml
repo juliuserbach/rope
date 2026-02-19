@@ -1,0 +1,17 @@
+enabled: true
+_target_: src.autoencoder.IslandAutoencoderKL
+in_channels: 3
+out_channels: 3
+patch_size: 16
+latent_dim: 64
+encoder_hidden_dims:
+  - 1024
+  - 1024
+decoder_base_channels: 256
+decoder_min_channels: 64
+decoder_num_res_blocks: 2
+decoder_attn_stages: []
+decoder_attn_heads: 8
+use_variational: true
+scale_factor: 1.0
+ckpt_path: null

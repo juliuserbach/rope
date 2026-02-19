@@ -1,0 +1,21 @@
+defaults:
+  - ffhq_vae
+  - override data: imagenet2012_wds
+  - override vae: kl16
+  - _self_
+
+logging:
+  name: imagenet2012_vae
+
+trainer:
+batch_size: 8
+  max_steps: 1
+  eval_metrics:
+    fid: false
+    inception_score: false
+    rfid: true
+    psnr: true
+    lpips: true
+
+vae:
+  ckpt_path: ${oc.env:MAR_VAE_CKPT,pretrained_models/vae/kl16.ckpt}

@@ -23,7 +23,7 @@ trainer:
   fid_distributed: true
 
 optim:
-  lr: 0.0005
+  lr: 0.0002
 
 eval_metrics:
   fid: true

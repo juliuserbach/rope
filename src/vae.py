@@ -466,7 +466,13 @@ class AutoencoderKL(nn.Module):
     def init_from_ckpt(self, path):
         checkpoint = torch.load(path, map_location="cpu")
         if isinstance(checkpoint, dict):
-            sd = checkpoint.get("model", checkpoint.get("state_dict", checkpoint))
+            sd = checkpoint.get("model")
+            if sd is None:
+                sd = checkpoint.get("state_dict")
+            if sd is None:
+                sd = checkpoint.get("vae")
+            if sd is None:
+                sd = checkpoint
         else:
             sd = checkpoint
         msg = self.load_state_dict(sd, strict=False)

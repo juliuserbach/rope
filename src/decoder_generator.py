@@ -614,6 +614,7 @@ class ArbitraryOrderGenerator(nn.Module):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         causal=True,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
@@ -652,6 +653,7 @@ class ArbitraryOrderGenerator(nn.Module):
                 target=target,
                 deterministic_loss=deterministic_loss,
                 history_mask=history_mask,
+                history_is_latent=history_is_latent,
                 return_per_sample=return_per_sample,
                 return_per_step=return_per_step,
                 loss_mask=loss_mask,
@@ -663,15 +665,20 @@ class ArbitraryOrderGenerator(nn.Module):
             history_latents = history.new_empty(history.size(0), 0, self.dim_latent)
         else:
             feat_dim = history.size(-1)
-            if feat_dim == self.dim_latent:
-                history_latents = history
-            elif feat_dim == self.dim_patch:
-                history_latents = self.to_latent(history)
-            else:
+            if feat_dim != self.dim_patch and feat_dim != self.dim_latent:
                 raise ValueError(
                     f"Unsupported history feature dimension {feat_dim}. "
                     f"Expected dim_patch={self.dim_patch} or dim_latent={self.dim_latent}."
                 )
+            if self.dim_patch == self.dim_latent:
+                if history_is_latent is False:
+                    history_latents = self.to_latent(history)
+                else:
+                    history_latents = history
+            elif feat_dim == self.dim_patch:
+                history_latents = self.to_latent(history)
+            else:
+                history_latents = history
         # add positional embeddings
         if history_idx.shape[1] != history_latents.shape[1]:
             raise ValueError("history_idx length must match history sequence length.")
@@ -793,6 +800,7 @@ class ArbitraryOrderGenerator(nn.Module):
         target,
         deterministic_loss=False,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         return_per_sample: bool = False,
         return_per_step: bool = False,
         loss_mask: Optional[Tensor] = None,
@@ -818,6 +826,7 @@ class ArbitraryOrderGenerator(nn.Module):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=causal
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
@@ -873,6 +882,7 @@ class ArbitraryOrderGenerator(nn.Module):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_log_prob: bool = False,
@@ -910,6 +920,7 @@ class ArbitraryOrderGenerator(nn.Module):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=False,
             cache=cache,
             return_attn=return_attn,
@@ -1021,6 +1032,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         causal: bool = True,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
@@ -1059,6 +1071,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
                 target=target,
                 deterministic_loss=deterministic_loss,
                 history_mask=history_mask,
+                history_is_latent=history_is_latent,
                 return_per_sample=return_per_sample,
                 return_per_step=return_per_step,
                 loss_mask=loss_mask,
@@ -1073,15 +1086,20 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             history_latents = history.new_empty(history.size(0), 0, self.dim_latent)
         else:
             feat_dim = history.size(-1)
-            if feat_dim == self.dim_latent:
-                history_latents = history
-            elif feat_dim == self.dim_patch:
-                history_latents = self.to_latent(history)
-            else:
+            if feat_dim != self.dim_patch and feat_dim != self.dim_latent:
                 raise ValueError(
                     f"Unsupported history feature dimension {feat_dim}. "
                     f"Expected dim_patch={self.dim_patch} or dim_latent={self.dim_latent}."
                 )
+            if self.dim_patch == self.dim_latent:
+                if history_is_latent is False:
+                    history_latents = self.to_latent(history)
+                else:
+                    history_latents = history
+            elif feat_dim == self.dim_patch:
+                history_latents = self.to_latent(history)
+            else:
+                history_latents = history
         # add positional embeddings to history
         if history_idx.shape[1] != history_latents.shape[1]:
             raise ValueError("history_idx length must match history sequence length.")
@@ -1157,6 +1175,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         target,
         deterministic_loss=False,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         return_per_sample: bool = False,
         return_per_step: bool = False,
         loss_mask: Optional[Tensor] = None,
@@ -1177,6 +1196,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=True,
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
@@ -1232,6 +1252,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_log_prob: bool = False,
@@ -1269,6 +1290,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=True,
             cache=cache,
             return_attn=return_attn,
@@ -1382,6 +1404,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         condition,
         target,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         return_per_sample: bool = False,
         return_per_step: bool = False,
         loss_mask: Optional[Tensor] = None,
@@ -1402,6 +1425,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=True
         )  # (B, N_patches, dim_latent)
         # put sequence in batch dimension for diffusion loss
@@ -1438,6 +1462,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         query_idx,
         condition,
         history_mask: Optional[Tensor] = None,
+        history_is_latent: Optional[bool] = None,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_log_prob: bool = False,
@@ -1452,6 +1477,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             query_idx,
             condition,
             history_mask=history_mask,
+            history_is_latent=history_is_latent,
             causal=False,
             cache=cache,
             return_attn=return_attn,

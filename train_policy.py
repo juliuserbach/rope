@@ -13,7 +13,6 @@ import os
 import math
 import random
 import inspect
-import datetime
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, Optional, Callable
@@ -49,46 +48,20 @@ from src.vae import AutoencoderKL
 from src import fid_eval, mnist_sudoku_evaluation
 from data.dataset_wrappers import OverfitSingleSampleDataset
 from ema_pytorch import EMA
+from src.training import (
+    init_distributed,
+    unwrap_model,
+    make_amp_context,
+    setup_wandb,
+    select_model_for_eval,
+    load_ema_state,
+    set_seed,
+    is_rank0,
+)
+from src.patch_utils import sample_permutations
+from src.training.checkpoint import CheckpointManager
 
 WandbRun = Any
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def make_amp_context(device: torch.device, precision: str) -> Callable[[], Any]:
-    precision = (precision or "fp32").lower()
-    if device.type == "cuda" and precision in {"bf16", "bfloat16"}:
-        return lambda: torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    return nullcontext
-
-
-def setup_distributed(timeout_seconds: Optional[int] = None) -> Tuple[bool, int, int, int]:
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    if world_size <= 1:
-        return False, 0, 1, 0
-    if not torch_dist.is_initialized():
-        init_kwargs: Dict[str, Any] = {"backend": "nccl"}
-        if timeout_seconds is not None and int(timeout_seconds) > 0:
-            init_kwargs["timeout"] = datetime.timedelta(seconds=int(timeout_seconds))
-        torch_dist.init_process_group(**init_kwargs)
-    rank = torch_dist.get_rank()
-    local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    return True, rank, world_size, local_rank
-
-
-def is_rank0(rank: int) -> bool:
-    return rank == 0
-
-
-def unwrap_model(model: nn.Module) -> nn.Module:
-    """Return the underlying module when wrapped by DDP or similar wrappers."""
-    return model.module if hasattr(model, "module") else model
 
 
 def _normalize_given_ratio_sampling_mode(mode: Any) -> str:
@@ -212,43 +185,6 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
         return torch.ones(mask_bool.shape[0], device=mask_bool.device, dtype=torch.bool)
     non_prefix = ((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any(dim=1)
     return ~non_prefix
-
-
-def select_model_for_eval(training_model: nn.Module, ema_wrapper: EMA | None) -> nn.Module:
-    """
-    Prefer EMA weights for rollouts/eval when initialized; fall back to online weights.
-    """
-    base_model = unwrap_model(training_model)
-    if ema_wrapper is None:
-        return base_model
-    try:
-        if hasattr(ema_wrapper, "initted") and not bool(ema_wrapper.initted.item()):
-            return base_model
-    except Exception:
-        # If the status check fails, fall back to EMA weights.
-        pass
-    return ema_wrapper.ema_model
-
-
-def load_ema_state(ema_wrapper: EMA | None, state: Any) -> None:
-    """
-    Load EMA weights from either ema_pytorch or legacy checkpoint formats.
-    """
-    if ema_wrapper is None or state is None:
-        return
-    try:
-        ema_wrapper.load_state_dict(state, strict=False)
-        ema_wrapper.initted.data.fill_(True)
-        return
-    except Exception:
-        pass
-    if isinstance(state, dict) and "model" in state:
-        ema_wrapper.ema_model.load_state_dict(state["model"], strict=False)
-        ema_wrapper.beta = float(state.get("decay", getattr(ema_wrapper, "beta", 0.0)))
-        num_updates = state.get("num_updates")
-        if num_updates is not None:
-            ema_wrapper.step.data.copy_(torch.tensor(int(num_updates), device=ema_wrapper.step.device))
-        ema_wrapper.initted.data.fill_(True)
 
 
 @contextmanager
@@ -674,13 +610,6 @@ def compute_signal_noise_diagnostics(
     finally:
         if was_training:
             base_generator.train()
-
-
-def sample_permutations(
-    batch_size: int, num_patches: int, device: torch.device
-) -> torch.Tensor:
-    """Return a batch of random patch permutations (B, N)."""
-    return torch.argsort(torch.rand(batch_size, num_patches, device=device), dim=-1)
 
 
 def _maybe_encode_patches(
@@ -1525,162 +1454,6 @@ def _compute_final_sudoku_l1(
 
     _, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
     return l1.detach()
-
-
-def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
-    normalized: Dict[str, float] = {}
-    for key, value in metrics.items():
-        if isinstance(value, torch.Tensor):
-            if value.numel() == 1:
-                value = value.item()
-            else:
-                continue
-        try:
-            normalized[key] = float(value)
-        except (TypeError, ValueError):
-            continue
-    return normalized
-
-
-def setup_wandb(
-    logging_cfg: Optional[DictConfig], resolved_cfg: Dict[str, Any]
-) -> Optional[WandbRun]:
-    if logging_cfg is None:
-        return None
-
-    init_kwargs: Dict[str, Any] = {}
-    for field in ("project", "entity", "mode", "group", "job_type", "name"):
-        value = getattr(logging_cfg, field, None)
-        if value:
-            init_kwargs[field] = value
-    tags = getattr(logging_cfg, "tags", None)
-    if tags:
-        init_kwargs["tags"] = list(tags)
-
-    run = wandb.init(**init_kwargs)
-    if run is not None:
-        run.config.update(resolved_cfg, allow_val_change=True)
-    return run
-
-
-class CheckpointManager:
-    def __init__(self, cfg: Optional[DictConfig]) -> None:
-        self.enabled = bool(cfg and cfg.get("enabled", True))
-        if not self.enabled:
-            return
-
-        dir_cfg = cfg.get("dir", "checkpoints")
-        self.directory = Path(to_absolute_path(str(dir_cfg))).expanduser()
-        self.directory.mkdir(parents=True, exist_ok=True)
-
-        self.interval = int(cfg.get("interval", 0))
-        self.keep_last = max(0, int(cfg.get("keep_last", 0)))
-        self.save_best = bool(cfg.get("save_best", False))
-        self.best_metric = cfg.get("best_metric", None)
-        self.best_mode = str(cfg.get("best_mode", "max")).lower()
-        if self.best_mode not in {"max", "min"}:
-            raise ValueError("checkpoint.best_mode must be 'max' or 'min'.")
-        # avoid name collision with the `save_final` method
-        self.save_final_flag = bool(cfg.get("save_final", True))
-
-        self._saved_paths: List[Path] = []
-        self._best_value: Optional[float] = None
-        self._best_path: Optional[Path] = None
-
-    def save_step(
-        self,
-        step: int,
-        payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
-    ) -> None:
-        if not self.enabled:
-            return
-
-        normalized_metrics = _normalize_metrics(metrics)
-        payload: Optional[Dict[str, Any]] = None
-
-        if self.interval > 0 and step % self.interval == 0:
-            payload = payload_fn()
-            path = self.directory / f"checkpoint_step_{step:06d}.pt"
-            self._save(path, payload, normalized_metrics)
-            self._saved_paths.append(path)
-            self._prune_old()
-
-        self._maybe_save_best(step, payload_fn, payload, normalized_metrics)
-
-    def save_final(
-        self,
-        step: int,
-        payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
-    ) -> None:
-        if not (self.enabled and self.save_final_flag):
-            return
-        payload = payload_fn()
-        normalized_metrics = _normalize_metrics(metrics)
-        final_path = self.directory / "checkpoint_final.pt"
-        self._save(final_path, payload, normalized_metrics)
-
-    def save_to_path(
-        self,
-        path: Path,
-        payload_fn: Callable[[], Dict[str, Any]],
-        metrics: Dict[str, Any],
-    ) -> None:
-        payload = payload_fn()
-        normalized_metrics = _normalize_metrics(metrics)
-        path = path.expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._save(path, payload, normalized_metrics)
-
-    def _save(
-        self,
-        path: Path,
-        payload: Dict[str, Any],
-        metrics: Dict[str, float],
-    ) -> None:
-        payload_to_save = dict(payload)
-        payload_to_save["metrics"] = metrics
-        torch.save(payload_to_save, path)
-
-    def _prune_old(self) -> None:
-        if self.keep_last <= 0:
-            return
-        while len(self._saved_paths) > self.keep_last:
-            oldest = self._saved_paths.pop(0)
-            try:
-                oldest.unlink()
-            except OSError:
-                pass
-
-    def _maybe_save_best(
-        self,
-        step: int,
-        payload_fn: Callable[[], Dict[str, Any]],
-        cached_payload: Optional[Dict[str, Any]],
-        metrics: Dict[str, float],
-    ) -> None:
-        if not (self.enabled and self.save_best and self.best_metric):
-            return
-        if self.best_metric not in metrics:
-            return
-
-        current_value = metrics[self.best_metric]
-        if self._best_value is None:
-            is_better = True
-        elif self.best_mode == "max":
-            is_better = current_value > self._best_value
-        else:
-            is_better = current_value < self._best_value
-
-        if not is_better:
-            return
-
-        self._best_value = current_value
-        payload = cached_payload if cached_payload is not None else payload_fn()
-        best_path = self.directory / "checkpoint_best.pt"
-        self._save(best_path, payload, metrics)
-        self._best_path = best_path
 
 
 def collect_episode(
@@ -2605,7 +2378,7 @@ def main(cfg: DictConfig) -> None:
         )
 
     dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
-    distributed, rank, world_size, local_rank = setup_distributed(
+    distributed, rank, world_size, local_rank = init_distributed(
         timeout_seconds=dist_timeout_seconds
     )
     device_str = cfg.run.device
@@ -2892,7 +2665,7 @@ def main(cfg: DictConfig) -> None:
     else:
         optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    wandb_run = setup_wandb(cfg.logging, resolved_cfg) if is_rank0(rank) else None
+    wandb_run = setup_wandb(cfg.logging, resolved_cfg, is_main_process=is_rank0(rank))
     checkpoint_cfg = cfg.trainer.checkpoint
     ckpt_manager = CheckpointManager(checkpoint_cfg)
 

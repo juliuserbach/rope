@@ -1,0 +1,92 @@
+defaults:
+  - trainer: base
+  - model: ffhq256
+  - data: ffhq256_images_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - vae: island16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+trainer:
+  training_mode: vae_only
+  batch_size: 16
+  max_steps: 500000
+  online_encoding: false
+  eval_interval: 25000
+  log_img_interval: 500
+  num_eval_samples: 4
+  num_vae_eval_images: 2048
+  vae_eval_lpips_net: alex
+  eval_metrics:
+    fid: false
+    inception_score: false
+    rfid: true
+    psnr: true
+    lpips: true
+  vae_lr: 5.76e-4
+  vae_weight_decay: 0.0
+  loss:
+    recon_type: l1
+    recon_weight: 1.0
+    lpips_weight: 1.0
+    lpips_net: alex
+    kl_beta: 0.000001
+    kl_beta_start: 0.000001
+    kl_warmup_steps: 0
+    kl_free_bits: 0.0
+    kl_normalize_spatial: true
+    patchgan:
+      enabled: true
+      weight: 0.5
+      disc_factor: 1.0
+      start_step: 5000
+      loss_type: hinge
+      use_sigmoid_output: false
+      adaptive_weight: true
+      adaptive_include_kl: false
+      adaptive_eps: 1.0e-4
+      adaptive_min: 0.0
+      adaptive_max: 1.0e4
+      in_channels: 3
+      cond_channels: 0
+      hidden_channels: 512
+      depth: 6
+      use_spectral_norm: true
+      lr: 5.76e-4
+      weight_decay: 0.0
+      betas: [0.5, 0.9]
+      eps: 1.0e-8
+
+optim:
+  lr: 5.76e-4
+  weight_decay: 0.0
+  scheduler: null
+
+logging:
+  name: ffhq_vae_island16
+
+env:
+  prefill: none
+
+# expose frequently used fields at the root for legacy modules
+img_size: ${model.img_size}
+image_size: ${env.image_size}
+patch_size: ${env.patch_size}
+dim_latent: ${model.dim_latent}
+n_classes: ${model.n_classes}
+num_diffusion_steps: ${model.generator.num_diffusion_steps}
+img_chs: ${model.img_chs}
+
+batch_size: ${trainer.batch_size}
+train_steps: ${trainer.max_steps}
+device: ${run.device}
+
+latent: ${env.latent}
+use_lpips: ${env.use_lpips}
+pointer_d: ${env.pointer_d}

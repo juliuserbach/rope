@@ -1,0 +1,87 @@
+name: imagenet2012_wds
+
+# Root containing ILSVRC2012_img_train.tar and ILSVRC2012_img_val.tar.
+root: ${oc.env:IMAGENET_ROOT,/cluster/work/igp_psr/erbachj/datasets/imagenet_data}
+
+# Train shards are the class-level TAR files extracted from ILSVRC2012_img_train.tar.
+# Example:
+#   tar -xf ${data.root}/ILSVRC2012_img_train.tar -C ${data.root}/train_class_tars
+train_shard_pattern: ${oc.env:IMAGENET_TRAIN_WDS_PATTERN,${data.root}/train_class_tars/*.tar}
+
+# Validation TAR can be streamed directly.
+val_shard_pattern: ${oc.env:IMAGENET_VAL_WDS_PATTERN,${data.root}/ILSVRC2012_img_val.tar}
+
+# Optional FID settings for generator evaluation (not required for VAE rFID).
+fid_dataset: ${oc.env:IMAGENET_FID_DATASET,${data.root}/imagenet_val_images}
+fid_cache_root: ${oc.env:IMAGENET_FID_CACHE_ROOT,${hydra:run.dir}/fid_cache}
+fid_real_cache_name: ${oc.env:IMAGENET_FID_CACHE_NAME,imagenet2012_val_real}
+
+latent: false
+image_resolution: ${oc.decode:${oc.env:IMAGENET_IMAGE_RESOLUTION,256}}
+train_epoch_length: ${oc.decode:${oc.env:IMAGENET_TRAIN_EPOCH_LENGTH,1281167}}
+val_epoch_length: ${oc.decode:${oc.env:IMAGENET_VAL_EPOCH_LENGTH,50000}}
+train_shuffle_buffer: ${oc.decode:${oc.env:IMAGENET_TRAIN_SHUFFLE_BUFFER,8000}}
+val_shuffle_buffer: ${oc.decode:${oc.env:IMAGENET_VAL_SHUFFLE_BUFFER,1}}
+
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetImages
+    shard_pattern: ${data.train_shard_pattern}
+    image_key: null
+    image_exts:
+      - png
+      - jpg
+      - jpeg
+      - webp
+    shuffle_buffer: ${data.train_shuffle_buffer}
+    target_transform: null
+    epoch_length: ${data.train_epoch_length}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.RandomCrop
+          size: ${data.image_resolution}
+          pad_if_needed: true
+        - _target_: torchvision.transforms.RandomHorizontalFlip
+          p: 0.5
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+    pin_memory: true
+
+val:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetImages
+    shard_pattern: ${data.val_shard_pattern}
+    image_key: null
+    image_exts:
+      - png
+      - jpg
+      - jpeg
+      - webp
+    shuffle_buffer: ${data.val_shuffle_buffer}
+    target_transform: null
+    epoch_length: ${data.val_epoch_length}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.Resize
+          size: ${data.image_resolution}
+        - _target_: torchvision.transforms.CenterCrop
+          size: ${data.image_resolution}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: 1
+    pin_memory: true

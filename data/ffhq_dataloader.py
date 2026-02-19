@@ -1,5 +1,7 @@
+import glob
 import json
 import os
+import re
 import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -30,6 +32,48 @@ def find_images_in_subfolders(base_path, extensions=(".png", ".jpg", ".jpeg")):
             if file.lower().endswith(extensions):
                 image_files.append(os.path.join(root, file))
     return image_files
+
+
+def _looks_like_remote_url(spec: str) -> bool:
+    if "://" in spec:
+        return True
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", spec))
+
+
+def _resolve_shard_pattern(shard_pattern: str) -> str:
+    parts = [part.strip() for part in str(shard_pattern).split("::") if part.strip()]
+    if not parts:
+        raise ValueError("shard_pattern must not be empty.")
+    base_dir = os.environ.get("HYDRA_ORIG_CWD") or os.getcwd()
+    resolved: list[str] = []
+    for part in parts:
+        if _looks_like_remote_url(part) or os.path.isabs(part):
+            resolved.append(part)
+        else:
+            resolved.append(str((Path(base_dir) / part).resolve()))
+    return "::".join(resolved)
+
+
+def _expand_shard_urls(wds_module, shard_pattern: str) -> list[str]:
+    expand_urls = getattr(getattr(wds_module, "shardlists", None), "expand_urls", None)
+    expanded_specs = expand_urls(shard_pattern) if callable(expand_urls) else [shard_pattern]
+    urls: list[str] = []
+    for spec in expanded_specs:
+        if _looks_like_remote_url(spec):
+            urls.append(spec)
+            continue
+        if any(ch in spec for ch in "*?[]"):
+            matches = sorted(glob.glob(spec))
+            urls.extend(matches)
+        else:
+            if Path(spec).is_file():
+                urls.append(spec)
+    if urls:
+        return urls
+    raise FileNotFoundError(
+        f"No WebDataset shards found for pattern '{shard_pattern}'. "
+        "Set the shard pattern to an absolute path or verify shard files."
+    )
 
 
 def _extract_nested(metadata: Any, key_path: str) -> Any:
@@ -550,6 +594,358 @@ class ImageDataset(torch.utils.data.Dataset):
             metadata_filter=filter_fn,
             **kwargs,
         )
+
+
+class WebDatasetLatents(torch.utils.data.IterableDataset):
+    """
+    WebDataset-based loader for FFHQ latents, optimized for LUSTRE filesystems.
+
+    This loader reads pre-converted WebDataset shards containing latents,
+    using sequential I/O patterns that are much more efficient on LUSTRE
+    than random access to many small files.
+
+    The shards should be created using scripts/convert_to_webdataset.py.
+
+    Parameters
+    ----------
+    shard_pattern : str
+        Glob pattern for tar shards, e.g. "data/FFHQ_latents_wds/shard-{000000..000069}.tar"
+        or "data/FFHQ_latents_wds/*.tar"
+    latents_key : str
+        Key for latent tensor in the shard (default: "moments")
+    latents_flip_key : str, optional
+        Key for flipped latent tensor (default: "moments_flip")
+    latents_random_flip : bool
+        Whether to randomly choose between normal and flipped latents (default: True)
+    latent_scale : float
+        Scale factor applied to sampled latents (default: 0.2325)
+    shuffle_buffer : int
+        Size of the shuffle buffer (default: 1000)
+    target_transform : callable, optional
+        Transform applied to attributes to produce labels
+    epoch_length : int, optional
+        If set, limits the number of samples per epoch (for compatibility with
+        non-iterable dataset expectations)
+    """
+
+    def __init__(
+        self,
+        shard_pattern: str,
+        latents_key: str = "moments",
+        latents_flip_key: Optional[str] = "moments_flip",
+        latents_random_flip: bool = True,
+        latent_scale: float = 0.2325,
+        shuffle_buffer: int = 1000,
+        target_transform: Optional[Callable[[Any], Any]] = None,
+        epoch_length: Optional[int] = None,
+    ):
+        super().__init__()
+        try:
+            import webdataset as wds
+        except ImportError as e:
+            raise ImportError(
+                "webdataset is required for WebDatasetLatents. "
+                "Install with: pip install webdataset"
+            ) from e
+
+        self._wds = wds
+        self.shard_pattern = _resolve_shard_pattern(shard_pattern)
+        self.shard_urls = _expand_shard_urls(self._wds, self.shard_pattern)
+        self.latents_key = latents_key
+        self.latents_flip_key = latents_flip_key
+        self.latents_random_flip = bool(latents_random_flip)
+        self.latent_scale = latent_scale
+        self.shuffle_buffer = shuffle_buffer
+        self.target_transform = target_transform
+        self.epoch_length = epoch_length
+
+    def _process_sample(self, sample: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Process a single sample from WebDataset."""
+        # Get latent array - choose between normal and flipped
+        moments_key = f"{self.latents_key}.npy"
+        flip_key = f"{self.latents_flip_key}.npy" if self.latents_flip_key else None
+
+        if self.latents_random_flip and flip_key and flip_key in sample:
+            if torch.rand(1).item() < 0.5:
+                moments_key = flip_key
+
+        latent_array = sample[moments_key]
+        if isinstance(latent_array, np.ndarray):
+            latent_tensor = torch.from_numpy(latent_array).float()
+        else:
+            latent_tensor = latent_array.float()
+
+        # Apply DiagonalGaussianDistribution sampling (same as ImageDataset)
+        posterior = DiagonalGaussianDistribution(latent_tensor.unsqueeze(0))
+        latent_tensor = posterior.sample().mul_(self.latent_scale)[0]
+
+        # Process attributes/labels
+        if self.target_transform is not None:
+            attrs = sample.get("attributes.json")
+            label = self.target_transform(attrs)
+            if label is None:
+                label = torch.full((), -1, dtype=torch.long)
+        else:
+            label = torch.full((), -1, dtype=torch.long)
+
+        return latent_tensor, label
+
+    def _make_pipeline(self):
+        """Create the WebDataset pipeline."""
+        wds = self._wds
+        shard_shuffle = max(1, int(self.shuffle_buffer))
+        nodesplitter = getattr(getattr(wds, "shardlists", None), "split_by_node", None)
+        dataset_kwargs = {"shardshuffle": shard_shuffle}
+        if nodesplitter is not None:
+            dataset_kwargs["nodesplitter"] = nodesplitter
+        pipeline = (
+            wds.WebDataset(self.shard_urls, **dataset_kwargs)
+            .shuffle(self.shuffle_buffer)
+            .decode()
+            .map(self._process_sample)
+        )
+        if self.epoch_length is not None:
+            pipeline = pipeline.with_length(self.epoch_length)
+        return pipeline
+
+    def __iter__(self):
+        return iter(self._make_pipeline())
+
+    def __len__(self) -> int:
+        """Return epoch length if set, otherwise raise TypeError."""
+        if self.epoch_length is not None:
+            return self.epoch_length
+        raise TypeError(
+            "WebDatasetLatents has no len() by default. "
+            "Set epoch_length to enable len() for progress bars."
+        )
+
+
+class WebDatasetImages(torch.utils.data.IterableDataset):
+    """
+    WebDataset-based loader for FFHQ raw images.
+
+    This loader reads image shards from tar files and yields `(image, label)`
+    pairs with the same interface as `ImageDataset`.
+
+    Parameters
+    ----------
+    shard_pattern : str
+        Glob/brace pattern for tar shards, e.g. "data/FFHQ_images_wds/shard-*.tar".
+    image_key : str, optional
+        Explicit key for image payload in each sample (e.g. "png", "jpg").
+        When omitted, the loader auto-detects common image extensions.
+    image_exts : tuple[str, ...]
+        Extensions used for auto-detection when `image_key` is not provided.
+    shuffle_buffer : int
+        Size of the shuffle buffer.
+    transform : callable, optional
+        Transform applied to decoded image data.
+    target_transform : callable, optional
+        Transform applied to `attributes.json` to produce labels.
+    epoch_length : int, optional
+        If set, limits the number of samples per epoch for progress bars.
+    """
+
+    def __init__(
+        self,
+        shard_pattern: str,
+        image_key: Optional[str] = None,
+        image_exts: tuple[str, ...] = ("png", "jpg", "jpeg", "webp"),
+        shuffle_buffer: int = 1000,
+        transform: Optional[Callable[[Any], Any]] = None,
+        target_transform: Optional[Callable[[Any], Any]] = None,
+        epoch_length: Optional[int] = None,
+    ):
+        super().__init__()
+        try:
+            import webdataset as wds
+        except ImportError as e:
+            raise ImportError(
+                "webdataset is required for WebDatasetImages. "
+                "Install with: pip install webdataset"
+            ) from e
+
+        if image_key is not None and not str(image_key).strip():
+            image_key = None
+        ext_values = tuple(str(ext).strip().lower().lstrip(".") for ext in image_exts if str(ext).strip())
+        if not ext_values:
+            raise ValueError("image_exts must include at least one extension.")
+
+        self._wds = wds
+        self.shard_pattern = _resolve_shard_pattern(shard_pattern)
+        self.shard_urls = _expand_shard_urls(self._wds, self.shard_pattern)
+        self.image_key = image_key
+        self.image_exts = ext_values
+        self.shuffle_buffer = int(shuffle_buffer)
+        self.transform = transform
+        self.target_transform = target_transform
+        self.epoch_length = epoch_length
+
+    def _extract_image(self, sample: dict) -> Any:
+        if self.image_key:
+            if self.image_key in sample:
+                return sample[self.image_key]
+            raise KeyError(
+                f"Configured image_key '{self.image_key}' not found in sample keys: "
+                f"{sorted(sample.keys())}"
+            )
+
+        for ext in self.image_exts:
+            if ext in sample:
+                return sample[ext]
+
+        for key, value in sample.items():
+            lowered = str(key).lower()
+            if lowered in self.image_exts:
+                return value
+            if any(lowered.endswith(f".{ext}") for ext in self.image_exts):
+                return value
+
+        raise KeyError(f"No image payload found in sample keys: {sorted(sample.keys())}")
+
+    @staticmethod
+    def _to_tensor(image: Any) -> torch.Tensor:
+        if isinstance(image, torch.Tensor):
+            tensor = image.float()
+            if tensor.ndim == 3 and tensor.max().item() > 1.0:
+                tensor = tensor / 255.0
+            return tensor
+
+        if isinstance(image, Image.Image):
+            pil_image = image.convert("RGB")
+            array = np.asarray(pil_image, dtype=np.float32)
+        elif isinstance(image, np.ndarray):
+            array = image
+            if array.ndim == 2:
+                array = np.repeat(array[..., None], 3, axis=2)
+            if array.ndim != 3:
+                raise ValueError(f"Expected image ndarray with 3 dims, got shape {array.shape}.")
+            if array.shape[2] == 1:
+                array = np.repeat(array, 3, axis=2)
+            elif array.shape[2] > 3:
+                array = array[:, :, :3]
+            if array.dtype != np.float32:
+                array = array.astype(np.float32)
+        else:
+            raise TypeError(f"Unsupported image type {type(image)!r}")
+
+        tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous().float()
+        if tensor.max().item() > 1.0:
+            tensor = tensor / 255.0
+        return tensor
+
+    def _process_sample(self, sample: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        image = self._extract_image(sample)
+        if isinstance(image, Image.Image):
+            image = image.convert("RGB")
+        elif isinstance(image, np.ndarray):
+            if image.ndim == 3 and image.shape[2] > 3:
+                image = image[:, :, :3]
+
+        if self.transform is not None:
+            image = self.transform(image)
+        image_tensor = self._to_tensor(image)
+
+        if self.target_transform is not None:
+            attrs = sample.get("attributes.json")
+            label = self.target_transform(attrs)
+            if label is None:
+                label = torch.full((), -1, dtype=torch.long)
+        else:
+            label = torch.full((), -1, dtype=torch.long)
+
+        return image_tensor, label
+
+    def _make_pipeline(self):
+        wds = self._wds
+        shard_shuffle = max(1, int(self.shuffle_buffer))
+        nodesplitter = getattr(getattr(wds, "shardlists", None), "split_by_node", None)
+        dataset_kwargs = {"shardshuffle": shard_shuffle}
+        if nodesplitter is not None:
+            dataset_kwargs["nodesplitter"] = nodesplitter
+
+        pipeline = (
+            wds.WebDataset(self.shard_urls, **dataset_kwargs)
+            .shuffle(self.shuffle_buffer)
+            .decode("pil")
+            .map(self._process_sample)
+        )
+        if self.epoch_length is not None:
+            pipeline = pipeline.with_length(self.epoch_length)
+        return pipeline
+
+    def __iter__(self):
+        return iter(self._make_pipeline())
+
+    def __len__(self) -> int:
+        if self.epoch_length is not None:
+            return self.epoch_length
+        raise TypeError(
+            "WebDatasetImages has no len() by default. "
+            "Set epoch_length to enable len() for progress bars."
+        )
+
+
+def make_webdataset_loader(
+    shard_pattern: str,
+    batch_size: int,
+    num_workers: int = 4,
+    latents_key: str = "moments",
+    latents_flip_key: Optional[str] = "moments_flip",
+    latents_random_flip: bool = True,
+    latent_scale: float = 0.2325,
+    shuffle_buffer: int = 1000,
+    target_transform: Optional[Callable[[Any], Any]] = None,
+    epoch_length: Optional[int] = None,
+    pin_memory: bool = True,
+    drop_last: bool = True,
+) -> torch.utils.data.DataLoader:
+    """
+    Create a DataLoader using WebDataset for FFHQ latents.
+
+    This is a convenience function that creates the dataset and wraps it
+    in a DataLoader with appropriate settings for distributed training.
+
+    Parameters
+    ----------
+    shard_pattern : str
+        Glob pattern for tar shards
+    batch_size : int
+        Batch size per worker
+    num_workers : int
+        Number of data loading workers
+    latents_key, latents_flip_key, latents_random_flip, latent_scale, shuffle_buffer,
+    target_transform, epoch_length : see WebDatasetLatents
+    pin_memory : bool
+        Whether to pin memory for faster GPU transfer
+    drop_last : bool
+        Whether to drop the last incomplete batch
+
+    Returns
+    -------
+    DataLoader
+        Configured DataLoader for training
+    """
+    dataset = WebDatasetLatents(
+        shard_pattern=shard_pattern,
+        latents_key=latents_key,
+        latents_flip_key=latents_flip_key,
+        latents_random_flip=latents_random_flip,
+        latent_scale=latent_scale,
+        shuffle_buffer=shuffle_buffer,
+        target_transform=target_transform,
+        epoch_length=epoch_length,
+    )
+
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=drop_last,
+        # Note: shuffle=False because WebDataset handles shuffling internally
+    )
 
 
 if __name__ == "__main__":

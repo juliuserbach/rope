@@ -1,0 +1,24 @@
+defaults:
+  - ffhq
+  - override data: ffhq256_images_wds
+  - override vae: island16
+  - _self_
+
+logging:
+  name: ffhq_island16_pretrain
+
+trainer:
+  training_mode: generator_only
+  online_encoding: true
+  batch_size: 64
+
+data:
+  # Keep image shards but force latent-mode training through online VAE encoding.
+  latent: true
+
+model:
+  # Match generator patch dimensionality to VAE latent channel count.
+  img_chs: ${vae.latent_dim}
+
+vae:
+  ckpt_path: ${oc.env:ISLAND16_VAE_CKPT,/cluster/work/igp_psr/erbachj/projects/kosmos/outputs/vae_pretraining/mlp_encoder_10m_ema_disc_start_50k/checkpoints/checkpoint_step_325000.pt}
