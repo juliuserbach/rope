@@ -6,7 +6,6 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 from jaxtyping import Integer, Bool
 from src import mnist_sudoku_evaluation
-from src.utils import decode
 
 
 
@@ -93,14 +92,11 @@ class GreedyPolicy(nn.Module):
         if sudoku_grid.dim() == 3:
             grid_for_classifier = sudoku_grid.unsqueeze(1)  # B,1,H,W
         elif sudoku_grid.dim() == 4:
-            if sudoku_grid.size(1) == 1:
-                grid_for_classifier = sudoku_grid
-            else:
-                grid_for_classifier = sudoku_grid[:, :1]  # use first channel if multi-channel
+            grid_for_classifier = sudoku_grid
         else:
             raise ValueError(f"Unexpected sudoku_grid shape {sudoku_grid.shape}")
 
-        pred_digits = self.evaluator.classify_digits(grid_for_classifier.float())
+        pred_digits = self.evaluator.classify_latents(grid_for_classifier)
         # shape: (batch, grid_size, grid_size)
 
         if mask.dim() == 2:
@@ -230,8 +226,6 @@ class GreedySudokuPlanner(nn.Module):
 
         canvas = self._scatter_history(history, history_idx, num_patches)
         sudoku_grid = self._unpatchify(canvas, grid_size).float()
-        if self.vae is not None:
-            sudoku_grid = decode(self.vae, sudoku_grid, output_range="unit")
 
         # build mask over missing cells
         mask_grid = candidate_mask.view(batch, grid_size, grid_size)

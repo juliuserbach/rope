@@ -344,13 +344,7 @@ def evaluate(
                     initial_state=initial_state,
                 )
 
-                if vae is not None:
-                    recon = decode(vae, generated, output_range="unit")
-                else:
-                    recon = generated.clamp(-1.0, 1.0)
-                    recon = (recon + 1.0) * 0.5
-
-                pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
+                pred_digits = mnist_sudoku_evaluator.classify_latents(generated)
                 valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
                 valid_list.append(valid)
                 progress_bar.update(1)
@@ -519,12 +513,16 @@ def log_eval_samples(
     uses_vae = latent_mode and vae is not None
     dataset_in_latent_space = latent_mode and not online_encoding
     originals: torch.Tensor | None = None
+    originals_latent: torch.Tensor | None = None
 
     if uses_vae:
         if batch is not None:
             images, _ = batch
-            originals = images.to(device=device, dtype=param_dtype)
-            originals = decode(vae, originals, output_range="unit").cpu()
+            originals_latent = images.to(device=device, dtype=param_dtype)
+            if online_encoding:
+                with torch.no_grad():
+                    originals_latent = vae.encode(originals_latent).sample() * vae_scale_factor
+            originals = decode(vae, originals_latent, output_range="unit").cpu()
 
         reconstructions = decode(vae, recon, output_range="unit").cpu().clone()
     else:
@@ -546,14 +544,19 @@ def log_eval_samples(
         and given_sudoku_numbers is not None
         and given_cell_mask is not None
     ):
-        recon_for_eval = reconstructions.to(device=device) 
-        originals_for_eval = originals.to(
-            device=device, dtype=recon_for_eval.dtype
-        ) 
+        recon_for_eval = reconstructions.to(device=device)
+        if originals_latent is None:
+            raise RuntimeError(
+                "Latent classifier requested but originals are not available in latent space."
+            )
+        recon_latents = recon.to(device=device)
+        originals_for_eval = originals_latent.to(
+            device=device, dtype=recon_latents.dtype
+        )
 
         mask = given_cell_mask.to(device=device)
-        pred_digits = sudoku_evaluator.classify_digits(recon_for_eval.to(device=device))
-        original_digits = sudoku_evaluator.classify_digits(originals_for_eval.to(device=device))
+        pred_digits = sudoku_evaluator.classify_latents(recon_latents)
+        original_digits = sudoku_evaluator.classify_latents(originals_for_eval)
         givens_grid = torch.zeros_like(original_digits)
         givens_grid[mask] = original_digits[mask]
         violation_visuals_cpu = sudoku_evaluator.visualize_predictions(
