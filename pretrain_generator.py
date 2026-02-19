@@ -170,9 +170,16 @@ def evaluate_vae_reconstruction(
     distributed_eval = (
         dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
     )
+    world_size = dist.get_world_size() if distributed_eval else 1
     rank = dist.get_rank() if distributed_eval else 0
-    if distributed_eval and rank != 0:
-        return {}
+
+    local_target = int(num_images)
+    local_offset = 0
+    if distributed_eval:
+        base = int(num_images) // world_size
+        remainder = int(num_images) % world_size
+        local_target = base + (1 if rank < remainder else 0)
+        local_offset = rank * base + min(rank, remainder)
 
     vae_module = unwrap_model(vae)
     vae_was_training = bool(getattr(vae_module, "training", False))
@@ -189,14 +196,24 @@ def evaluate_vae_reconstruction(
     real_dir: Path | None = None
     if want_rfid:
         if fid_tmp_dir is None:
-            rfid_root = Path(tempfile.mkdtemp(prefix="vae_rfid_"))
-            own_tmp = True
+            if distributed_eval:
+                tmp_root_str = tempfile.mkdtemp(prefix="vae_rfid_") if rank == 0 else ""
+                tmp_root_payload = [tmp_root_str]
+                dist.broadcast_object_list(tmp_root_payload, src=0)
+                rfid_root = Path(tmp_root_payload[0])
+                own_tmp = rank == 0
+            else:
+                rfid_root = Path(tempfile.mkdtemp(prefix="vae_rfid_"))
+                own_tmp = True
         else:
             rfid_root = Path(fid_tmp_dir) / "vae_rfid"
         recon_dir = rfid_root / "recon"
         real_dir = rfid_root / "real"
-        _reset_eval_image_dir(recon_dir)
-        _reset_eval_image_dir(real_dir)
+        if rank == 0:
+            _reset_eval_image_dir(recon_dir)
+            _reset_eval_image_dir(real_dir)
+        if distributed_eval:
+            dist.barrier()
 
     for batch in loader:
         images = _extract_images_from_batch(batch)
@@ -204,7 +221,7 @@ def evaluate_vae_reconstruction(
         if images.ndim != 4:
             raise ValueError(f"Expected image tensor of shape (B,C,H,W), got {tuple(images.shape)}.")
 
-        remaining = int(num_images - total_count)
+        remaining = int(local_target - total_count)
         if remaining <= 0:
             break
         if images.size(0) > remaining:
@@ -247,21 +264,39 @@ def evaluate_vae_reconstruction(
         if want_rfid and recon_dir is not None and real_dir is not None:
             width = max(6, len(str(max(0, num_images - 1))))
             for idx in range(batch_size):
-                image_idx = total_count + idx
+                image_idx = local_offset + total_count + idx
                 file_name = f"{image_idx:0{width}d}.png"
                 _save_image_tensor_unit(recon_unit[idx], recon_dir / file_name)
                 _save_image_tensor_unit(originals_unit[idx], real_dir / file_name)
 
         total_count += batch_size
-        if total_count >= num_images:
+        if total_count >= local_target:
             break
 
+    global_count = total_count
+    global_psnr_sum = psnr_sum
+    global_lpips_sum = lpips_sum
+    if distributed_eval:
+        reduction = torch.tensor(
+            [
+                float(total_count),
+                float(psnr_sum) if want_psnr else 0.0,
+                float(lpips_sum) if want_lpips else 0.0,
+            ],
+            device=device,
+            dtype=torch.float64,
+        )
+        dist.all_reduce(reduction, op=dist.ReduceOp.SUM)
+        global_count = int(reduction[0].item())
+        global_psnr_sum = float(reduction[1].item())
+        global_lpips_sum = float(reduction[2].item())
+
     output: dict[str, float] = {}
-    if total_count > 0:
+    if global_count > 0:
         if want_psnr:
-            output["psnr"] = psnr_sum / float(total_count)
+            output["psnr"] = global_psnr_sum / float(global_count)
         if want_lpips:
-            output["lpips"] = lpips_sum / float(total_count)
+            output["lpips"] = global_lpips_sum / float(global_count)
     else:
         if want_psnr:
             output["psnr"] = float("nan")
@@ -269,25 +304,38 @@ def evaluate_vae_reconstruction(
             output["lpips"] = float("nan")
 
     if want_rfid and recon_dir is not None and real_dir is not None:
-        if total_count <= 0:
-            output["rfid"] = float("nan")
+        if distributed_eval:
+            dist.barrier()
+        rfid_value = float("nan")
+        if global_count <= 0:
+            rfid_value = float("nan")
         else:
-            metrics_fid = fid_eval.evaluate_fid_paths(
-                generated_path=recon_dir,
-                real_dataset_path=real_dir,
-                # Reconstruction targets change every eval call; disable cache to
-                # avoid stale real-feature reuse when a fixed tmp directory is used.
-                cache_root=None,
-                real_cache_name=None,
-                samples_find_deep=bool(fid_samples_find_deep),
-            )
-            output["rfid"] = metrics_fid.get("frechet_inception_distance", float("nan"))
+            if rank == 0:
+                metrics_fid = fid_eval.evaluate_fid_paths(
+                    generated_path=recon_dir,
+                    real_dataset_path=real_dir,
+                    # Reconstruction targets change every eval call; disable cache to
+                    # avoid stale real-feature reuse when a fixed tmp directory is used.
+                    cache_root=None,
+                    real_cache_name=None,
+                    samples_find_deep=bool(fid_samples_find_deep),
+                )
+                rfid_value = metrics_fid.get("frechet_inception_distance", float("nan"))
+        if distributed_eval:
+            rfid_tensor = torch.tensor([rfid_value], device=device, dtype=torch.float64)
+            dist.broadcast(rfid_tensor, src=0)
+            rfid_value = float(rfid_tensor.item())
+        output["rfid"] = rfid_value
 
+    if distributed_eval:
+        dist.barrier()
     if own_tmp and rfid_root is not None:
         try:
             shutil.rmtree(rfid_root)
         except OSError:
             pass
+    if distributed_eval:
+        dist.barrier()
 
     if vae_was_training:
         vae_module.train()
@@ -440,7 +488,6 @@ def evaluate(
                 else:
                     recon = generated.clamp(-1.0, 1.0)
                     recon = (recon + 1.0) * 0.5
-
                 pred_digits = mnist_sudoku_evaluator.classify_digits(recon)
                 valid = mnist_sudoku_evaluator.is_valid_sudoku(pred_digits).float() # size B, 
                 valid_list.append(valid)
@@ -579,12 +626,25 @@ def log_eval_samples(
     uses_vae = latent_mode and vae_module is not None
     dataset_in_latent_space = latent_mode and not online_encoding
     originals: torch.Tensor | None = None
+    originals_latent: torch.Tensor | None = None
 
     if uses_vae:
         if batch is not None:
             images, _ = batch
-            originals = images.to(device=device, dtype=param_dtype)
-            originals = decode(vae_module, originals, output_range="unit").cpu()
+            originals_latent = images.to(device=device, dtype=param_dtype)
+            # Batches may already be latents (pre-encoded by caller) even when
+            # online_encoding is true. Only encode if shape indicates pixel inputs.
+            batch_looks_like_latents = dataset_in_latent_space or (
+                originals_latent.shape[1:] == recon.shape[1:]
+            )
+            if not batch_looks_like_latents:
+                originals_latent = _encode_for_generator(
+                    vae_module,
+                    originals_latent,
+                    vae_scale_factor=vae_scale_factor,
+                    use_mode=online_encoding_use_mode,
+                )
+            originals = decode(vae_module, originals_latent, output_range="unit").cpu()
 
         reconstructions = decode(vae_module, recon, output_range="unit").cpu().clone()
     else:
@@ -606,14 +666,19 @@ def log_eval_samples(
         and given_sudoku_numbers is not None
         and given_cell_mask is not None
     ):
-        recon_for_eval = reconstructions.to(device=device) 
-        originals_for_eval = originals.to(
-            device=device, dtype=recon_for_eval.dtype
-        ) 
+        recon_for_eval = reconstructions.to(device=device)
+        if originals_latent is None:
+            raise RuntimeError(
+                "Latent classifier requested but originals are not available in latent space."
+            )
+        recon_latents = recon.to(device=device)
+        originals_for_eval = originals_latent.to(
+            device=device, dtype=recon_latents.dtype
+        )
 
         mask = given_cell_mask.to(device=device)
-        pred_digits = sudoku_evaluator.classify_digits(recon_for_eval.to(device=device))
-        original_digits = sudoku_evaluator.classify_digits(originals_for_eval.to(device=device))
+        pred_digits = sudoku_evaluator.classify_latents(recon_latents)
+        original_digits = sudoku_evaluator.classify_latents(originals_for_eval)
         givens_grid = torch.zeros_like(original_digits)
         givens_grid[mask] = original_digits[mask]
         violation_visuals_cpu = sudoku_evaluator.visualize_predictions(
@@ -1193,6 +1258,26 @@ def main(cfg: DictConfig) -> None:
             default_drop_last=False,
         )
     vae_eval_loader = val_loader if val_loader is not None else train_loader
+    if vae_eval_enabled:
+        if val_dataset is not None and val_loader_cfg is not None:
+            vae_eval_sampler = None
+            if distributed and not isinstance(val_dataset, torch.utils.data.IterableDataset):
+                vae_eval_sampler = DistributedSampler(
+                    val_dataset,
+                    num_replicas=world_size,
+                    rank=rank,
+                    shuffle=False,
+                    seed=int(seed) if seed is not None else 0,
+                )
+            vae_eval_loader = build_loader(
+                val_dataset,
+                val_loader_cfg,
+                default_shuffle=False,
+                default_drop_last=False,
+                sampler=vae_eval_sampler,
+            )
+        else:
+            vae_eval_loader = train_loader
     if vae_eval_enabled and val_loader is None and is_main_process:
         print(
             "[Eval] cfg.data.val.loader not set; VAE metrics (rFID/PSNR/LPIPS) "
