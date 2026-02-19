@@ -72,6 +72,8 @@ from src.training import (
     load_ema_state,
     set_seed,
     is_rank0,
+    build_loader_from_dataset,
+    maybe_make_distributed_sampler,
 )
 from src.patch_utils import sample_permutations
 from src.training.checkpoint import CheckpointManager, _normalize_metrics
@@ -275,7 +277,6 @@ def build_dataloader(
 
     if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
         dataset = instantiate(split_cfg.dataset)
-        is_iterable_dataset = isinstance(dataset, torch.utils.data.IterableDataset)
         if overfit_enabled and split in overfit_splits:
             min_length = batch_size
             if distributed and split == "train":
@@ -289,49 +290,28 @@ def build_dataloader(
                 cache=bool(getattr(overfit_cfg, "cache", True)),
                 clone=bool(getattr(overfit_cfg, "clone", True)),
             )
-        loader_cfg = getattr(split_cfg, "loader", None)
-        loader_kwargs = (
-            OmegaConf.to_container(loader_cfg, resolve=True)
-            if loader_cfg is not None
-            else {}
+        sampler = maybe_make_distributed_sampler(
+            dataset,
+            distributed=distributed,
+            split=split,
+            world_size=world_size,
+            rank=rank,
+            shuffle=True,
+            drop_last=True,
         )
-        if not isinstance(loader_kwargs, dict):
-            raise TypeError(f"cfg.data.{split}.loader must resolve to a mapping.")
-
-        collate_cfg = loader_kwargs.pop("collate_fn", None)
-        if isinstance(collate_cfg, dict) and "_target_" in collate_cfg:
-            collate_fn = instantiate(collate_cfg)
-        else:
-            collate_fn = collate_cfg
-        if collate_fn is not None:
-            loader_kwargs["collate_fn"] = collate_fn
-
-        loader_kwargs.setdefault("batch_size", batch_size)
-        if distributed and split == "train" and not is_iterable_dataset:
-            sampler = DistributedSampler(
-                dataset,
-                num_replicas=world_size,
-                rank=rank,
-                shuffle=True,
-                drop_last=True,
-            )
-            loader_kwargs["sampler"] = sampler
-            loader_kwargs["shuffle"] = False
-        else:
-            if not is_iterable_dataset:
-                loader_kwargs.setdefault("shuffle", not (overfit_enabled and split in overfit_splits))
-            else:
-                loader_kwargs.pop("shuffle", None)
-        loader_kwargs.setdefault("drop_last", True)
-        loader_kwargs.setdefault("num_workers", num_workers)
-        loader_kwargs.setdefault("pin_memory", torch.cuda.is_available())
-        resolved_workers = int(loader_kwargs.get("num_workers", 0))
-        if resolved_workers > 0:
-            loader_kwargs.setdefault("persistent_workers", True)
-            loader_kwargs.setdefault("prefetch_factor", 2)
-        if is_iterable_dataset and "sampler" in loader_kwargs:
-            raise ValueError("IterableDataset does not support an external sampler.")
-        return DataLoader(dataset, **loader_kwargs)
+        return build_loader_from_dataset(
+            dataset,
+            getattr(split_cfg, "loader", None),
+            config_path=f"cfg.data.{split}.loader",
+            default_batch_size=batch_size,
+            default_shuffle=not (overfit_enabled and split in overfit_splits),
+            default_drop_last=True,
+            default_num_workers=num_workers,
+            default_pin_memory=torch.cuda.is_available(),
+            sampler=sampler,
+            persistent_workers_default=True,
+            prefetch_factor_default=2,
+        )
 
     # Legacy fallback
     mean = [0.5] * img_channels
@@ -366,17 +346,17 @@ def build_dataloader(
     except TypeError:
         dataset = dataset_cls(data_root=root_path, **dataset_kwargs)
 
-    if distributed and split == "train":
-        sampler = DistributedSampler(
-            dataset,
-            num_replicas=world_size,
-            rank=rank,
-            shuffle=shuffle_flag,
-            drop_last=True,
-        )
+    sampler = maybe_make_distributed_sampler(
+        dataset,
+        distributed=distributed,
+        split=split,
+        world_size=world_size,
+        rank=rank,
+        shuffle=shuffle_flag,
+        drop_last=True,
+    )
+    if sampler is not None:
         shuffle_flag = False
-    else:
-        sampler = None
 
     if overfit_enabled and split in overfit_splits:
         min_length = batch_size

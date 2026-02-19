@@ -44,6 +44,8 @@ from src.training import (
     average_gradients,
     unwrap_model,
     CheckpointManager,
+    build_loader_from_dataset,
+    maybe_make_distributed_sampler,
     make_amp_context,
     setup_wandb,
     select_model_for_eval,
@@ -457,56 +459,29 @@ def main(cfg: DictConfig) -> None:
         default_drop_last: bool,
         sampler: Optional[torch.utils.data.Sampler] = None,
     ) -> DataLoader:
-        is_iterable_dataset = isinstance(dataset, torch.utils.data.IterableDataset)
-        cfg_dict = OmegaConf.to_container(loader_cfg, resolve=True) if loader_cfg is not None else {}
-        batch_size = cfg_dict.pop("batch_size", cfg.trainer.batch_size)
-        shuffle = cfg_dict.pop("shuffle", default_shuffle)
-        drop_last = cfg_dict.pop("drop_last", default_drop_last)
-        num_workers = cfg_dict.pop("num_workers", cfg.trainer.num_workers)
-        pin_memory = cfg_dict.pop("pin_memory", device.type == "cuda")
-        collate_cfg = cfg_dict.pop("collate_fn", None)
-        if isinstance(collate_cfg, dict) and "_target_" in collate_cfg:
-            collate_fn = instantiate(collate_cfg)
-        else:
-            collate_fn = collate_cfg
-        if collate_fn is not None:
-            cfg_dict["collate_fn"] = collate_fn
-        if is_iterable_dataset and "sampler" in cfg_dict:
-            raise ValueError("IterableDataset does not support an external sampler.")
-        if sampler is not None:
-            if is_iterable_dataset:
-                raise ValueError("IterableDataset does not support an external sampler.")
-            shuffle = False
-            cfg_dict["sampler"] = sampler
-        if is_iterable_dataset:
-            return DataLoader(
-                dataset,
-                batch_size=batch_size,
-                drop_last=drop_last,
-                num_workers=num_workers,
-                pin_memory=pin_memory,
-                **cfg_dict,
-            )
-        return DataLoader(
+        return build_loader_from_dataset(
             dataset,
-            batch_size=batch_size,
-            shuffle=shuffle,
-            drop_last=drop_last,
-            num_workers=num_workers,
-            pin_memory=pin_memory,
-            **cfg_dict,
+            loader_cfg,
+            config_path="cfg.data.*.loader",
+            default_batch_size=int(cfg.trainer.batch_size),
+            default_shuffle=default_shuffle,
+            default_drop_last=default_drop_last,
+            default_num_workers=int(cfg.trainer.num_workers),
+            default_pin_memory=(device.type == "cuda"),
+            sampler=sampler,
         )
 
     train_loader_cfg = OmegaConf.select(cfg.data, "train.loader", default=None)
-    train_sampler = None
-    if distributed and not isinstance(train_dataset, torch.utils.data.IterableDataset):
-        train_sampler = DistributedSampler(
-            train_dataset,
-            num_replicas=world_size,
-            rank=rank,
-            shuffle=True,
-            seed=int(seed) if seed is not None else 0,
-        )
+    train_sampler = maybe_make_distributed_sampler(
+        train_dataset,
+        distributed=distributed,
+        split="train",
+        world_size=world_size,
+        rank=rank,
+        shuffle=True,
+        drop_last=True,
+        seed=int(seed) if seed is not None else 0,
+    )
 
     train_loader = build_loader(
         train_dataset,
@@ -531,15 +506,17 @@ def main(cfg: DictConfig) -> None:
     vae_eval_loader = val_loader if val_loader is not None else train_loader
     if vae_eval_enabled:
         if val_dataset is not None and val_loader_cfg is not None:
-            vae_eval_sampler = None
-            if distributed and not isinstance(val_dataset, torch.utils.data.IterableDataset):
-                vae_eval_sampler = DistributedSampler(
-                    val_dataset,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=False,
-                    seed=int(seed) if seed is not None else 0,
-                )
+            vae_eval_sampler = maybe_make_distributed_sampler(
+                val_dataset,
+                distributed=distributed,
+                split="val",
+                only_train_split=False,
+                world_size=world_size,
+                rank=rank,
+                shuffle=False,
+                drop_last=False,
+                seed=int(seed) if seed is not None else 0,
+            )
             vae_eval_loader = build_loader(
                 val_dataset,
                 val_loader_cfg,
