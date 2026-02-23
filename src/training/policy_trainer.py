@@ -71,6 +71,7 @@ from .checkpoint import (
     CheckpointManager,
     _normalize_metrics,
 )
+from .base_trainer import BaseTrainer
 from src.patch_utils import sample_permutations
 
 WandbRun = Any
@@ -239,7 +240,11 @@ def load_pretrained_generator(
     return generator, model_cfg, ema_state
 
 
-def run(cfg: DictConfig) -> None:
+def _run_policy_training(
+    cfg: DictConfig,
+    *,
+    trainer: "PolicyTrainer | None" = None,
+) -> None:
     inject_generator_defaults(cfg.model)
     missing_generator_checkpoint = OmegaConf.is_missing(cfg, "generator_checkpoint")
     if missing_generator_checkpoint:
@@ -260,18 +265,26 @@ def run(cfg: DictConfig) -> None:
             "or set freeze_generator=false to train from scratch."
         )
 
-    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
-    distributed, rank, world_size, local_rank = init_distributed(
-        timeout_seconds=dist_timeout_seconds
-    )
-    device_str = cfg.run.device
-    if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
-        device_str = "cpu"
-    if distributed and device_str.startswith("cuda"):
-        torch.cuda.set_device(local_rank)
-        device = torch.device(f"cuda:{local_rank}")
+    if trainer is None:
+        dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+        distributed, rank, world_size, local_rank = init_distributed(
+            timeout_seconds=dist_timeout_seconds
+        )
+        device_str = cfg.run.device
+        if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
+            device_str = "cpu"
+        if distributed and device_str.startswith("cuda"):
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+        else:
+            device = torch.device(device_str)
+        set_seed(int(cfg.run.seed) + rank)
     else:
-        device = torch.device(device_str)
+        distributed = trainer.state.distributed
+        rank = trainer.state.rank
+        world_size = trainer.state.world_size
+        local_rank = trainer.state.local_rank
+        device = trainer.state.device
 
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -292,8 +305,6 @@ def run(cfg: DictConfig) -> None:
             f"[Precision] policy={policy_precision}, generator={generator_precision} "
             f"(default={default_precision}) on device={device.type}."
         )
-
-    set_seed(int(cfg.run.seed) + rank)
 
     generator_ema_state = None
     if generator_checkpoint is None:
@@ -548,9 +559,15 @@ def run(cfg: DictConfig) -> None:
     else:
         optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    wandb_run = setup_wandb(cfg.logging, resolved_cfg, is_main_process=is_rank0(rank))
+    if trainer is None:
+        wandb_run = setup_wandb(cfg.logging, resolved_cfg, is_main_process=is_rank0(rank))
+    else:
+        wandb_run = trainer.wandb_run
     checkpoint_cfg = cfg.trainer.checkpoint
-    ckpt_manager = CheckpointManager(checkpoint_cfg)
+    if trainer is None:
+        ckpt_manager = CheckpointManager(checkpoint_cfg)
+    else:
+        ckpt_manager = trainer.ckpt_manager
 
     def build_payload(step: int) -> Dict[str, Any]:
         payload = {
@@ -692,7 +709,7 @@ def run(cfg: DictConfig) -> None:
                     )
         else:
             print("[Eval] eval_only requested but no eval_metrics configured; exiting.")
-        if wandb_run is not None:
+        if trainer is None and wandb_run is not None:
             wandb_run.finish()
         return
 
@@ -1750,14 +1767,20 @@ def run(cfg: DictConfig) -> None:
             torch.save(payload, policy_path)
         print(f"[Checkpoint] Saved policy to {policy_path}")
 
-    if wandb_run is not None:
-        wandb_run.finish()
-    if distributed and torch_dist.is_initialized():
-        torch_dist.destroy_process_group()
+    if trainer is None:
+        if wandb_run is not None:
+            wandb_run.finish()
+        if distributed and torch_dist.is_initialized():
+            torch_dist.destroy_process_group()
 
 
-class PolicyTrainer:
-    """Wrap policy training callable behind a trainer-like interface."""
+def run(cfg: DictConfig) -> None:
+    """Compatibility shim used by legacy call-sites."""
+    PolicyTrainer(cfg).train()
+
+
+class PolicyTrainer(BaseTrainer):
+    """Policy trainer using shared BaseTrainer lifecycle."""
 
     def __init__(
         self,
@@ -1765,8 +1788,15 @@ class PolicyTrainer:
         *,
         train_fn: Optional[Callable[[DictConfig], None]] = None,
     ) -> None:
-        self.cfg = cfg
-        self._train_fn = train_fn or run
+        super().__init__(cfg)
+        self._train_fn = train_fn
 
-    def train(self) -> None:
-        self._train_fn(self.cfg)
+    def _setup_components(self) -> None:
+        # Existing training logic keeps component setup inside the train loop.
+        return None
+
+    def _train_loop(self) -> None:
+        if self._train_fn is not None:
+            self._train_fn(self.cfg)
+            return
+        _run_policy_training(self.cfg, trainer=self)
