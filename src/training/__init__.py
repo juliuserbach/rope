@@ -15,5 +15,6 @@ from .checkpoint import CheckpointManager
 from .ema_helpers import select_model_for_eval, load_ema_state
 from .seed import set_seed
 from .dataloader import build_loader_from_dataset, maybe_make_distributed_sampler
+from .base_trainer import BaseTrainer
 from .generator_trainer import GeneratorTrainer
 from .policy_trainer import PolicyTrainer
