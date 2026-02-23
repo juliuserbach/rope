@@ -280,11 +280,7 @@ def _run_policy_training(
             device = torch.device(device_str)
         set_seed(int(cfg.run.seed) + rank)
     else:
-        distributed = trainer.state.distributed
-        rank = trainer.state.rank
-        world_size = trainer.state.world_size
-        local_rank = trainer.state.local_rank
-        device = trainer.state.device
+        distributed, rank, world_size, local_rank, device = trainer._runtime_values()
 
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1794,6 +1790,17 @@ class PolicyTrainer(BaseTrainer):
     def _setup_components(self) -> None:
         # Existing training logic keeps component setup inside the train loop.
         return None
+
+    def _runtime_values(
+        self,
+    ) -> tuple[bool, int, int, int, torch.device]:
+        return (
+            self.state.distributed,
+            self.state.rank,
+            self.state.world_size,
+            self.state.local_rank,
+            self.state.device,
+        )
 
     def _train_loop(self) -> None:
         if self._train_fn is not None:

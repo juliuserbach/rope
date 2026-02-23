@@ -151,12 +151,14 @@ def _run_generator_training(
             CheckpointManager(checkpoint_cfg) if checkpoint_cfg is not None else None
         )
     else:
-        distributed = trainer.state.distributed
-        rank = trainer.state.rank
-        world_size = trainer.state.world_size
-        local_rank = trainer.state.local_rank
-        is_main_process = trainer.state.is_main_process
-        device = trainer.state.device
+        (
+            distributed,
+            rank,
+            world_size,
+            local_rank,
+            is_main_process,
+            device,
+        ) = trainer._runtime_values()
         amp_context = trainer.amp_context
         wandb_run = trainer.wandb_run
         ckpt_manager = (
@@ -1448,6 +1450,18 @@ class GeneratorTrainer(BaseTrainer):
     def _setup_components(self) -> None:
         # Existing training logic keeps component setup inside the train loop.
         return None
+
+    def _runtime_values(
+        self,
+    ) -> tuple[bool, int, int, int, bool, torch.device]:
+        return (
+            self.state.distributed,
+            self.state.rank,
+            self.state.world_size,
+            self.state.local_rank,
+            self.state.is_main_process,
+            self.state.device,
+        )
 
     def _train_loop(self) -> None:
         if self._train_fn is not None:
