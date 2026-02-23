@@ -60,6 +60,7 @@ from .scheduling import (
     step_scheduler_on_step,
     step_scheduler_on_epoch,
 )
+from .base_trainer import BaseTrainer
 from src.patch_utils import (
     parameter_breakdown,
     sample_permutations,
@@ -92,58 +93,80 @@ from src.evaluation.vae_eval import evaluate_vae_reconstruction
 WandbRun = Any
 
 
-def run(cfg: DictConfig) -> None:
-    # Display the fully-resolved configuration for quick inspection.
-    dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
-    distributed, rank, world_size, local_rank = init_distributed(
-        timeout_seconds=dist_timeout_seconds
-    )
-    is_main_process = rank == 0
-
+def _run_generator_training(
+    cfg: DictConfig,
+    *,
+    trainer: "GeneratorTrainer | None" = None,
+) -> None:
     inject_generator_defaults(cfg.model)
 
-    if is_main_process:
-        print(OmegaConf.to_yaml(cfg, resolve=True))
-
-    requested_device = str(getattr(cfg, "device", "cuda"))
-    if distributed and torch.cuda.is_available():
-        torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
-    else:
-        if requested_device.startswith("cuda"):
-            if torch.cuda.is_available():
-                device = torch.device(requested_device)
-            else:
-                device = torch.device("cpu")
-        else:
-            device = torch.device(requested_device)
-
-    seed = getattr(getattr(cfg, "run", None), "seed", None)
-    if seed is not None:
-        torch.manual_seed(seed + rank)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed + rank)
-
-    precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
-    amp_context = make_amp_context(device, precision)
-    resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
-    if cfg.logging is not None:
-        wandb_run = setup_wandb(
-            cfg.logging,
-            resolved_cfg,
-            is_main_process=is_main_process,
-        )
-    else:
-        wandb_run = None
-
     checkpoint_cfg = None
-    ckpt_manager = None
     if isinstance(cfg.trainer, DictConfig) and "checkpoint" in cfg.trainer:
         checkpoint_cfg = OmegaConf.to_container(cfg.trainer.checkpoint, resolve=True)
         if not checkpoint_cfg.get("enabled", True):
             checkpoint_cfg = None
-    if checkpoint_cfg is not None:
-        ckpt_manager = CheckpointManager(checkpoint_cfg)
+
+    if trainer is None:
+        dist_timeout_seconds = int(
+            getattr(cfg.trainer, "distributed_timeout_seconds", 7200)
+        )
+        distributed, rank, world_size, local_rank = init_distributed(
+            timeout_seconds=dist_timeout_seconds
+        )
+        is_main_process = rank == 0
+        if is_main_process:
+            print(OmegaConf.to_yaml(cfg, resolve=True))
+
+        requested_device = str(getattr(cfg, "device", "cuda"))
+        if distributed and torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+        else:
+            if requested_device.startswith("cuda"):
+                if torch.cuda.is_available():
+                    device = torch.device(requested_device)
+                else:
+                    device = torch.device("cpu")
+            else:
+                device = torch.device(requested_device)
+
+        seed = getattr(getattr(cfg, "run", None), "seed", None)
+        if seed is not None:
+            torch.manual_seed(seed + rank)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed + rank)
+
+        precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
+        amp_context = make_amp_context(device, precision)
+        resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
+        if cfg.logging is not None:
+            wandb_run = setup_wandb(
+                cfg.logging,
+                resolved_cfg,
+                is_main_process=is_main_process,
+            )
+        else:
+            wandb_run = None
+        ckpt_manager = (
+            CheckpointManager(checkpoint_cfg) if checkpoint_cfg is not None else None
+        )
+    else:
+        distributed = trainer.state.distributed
+        rank = trainer.state.rank
+        world_size = trainer.state.world_size
+        local_rank = trainer.state.local_rank
+        is_main_process = trainer.state.is_main_process
+        device = trainer.state.device
+        amp_context = trainer.amp_context
+        wandb_run = trainer.wandb_run
+        ckpt_manager = (
+            trainer.ckpt_manager
+            if trainer.ckpt_manager is not None and trainer.ckpt_manager.enabled
+            else None
+        )
+        seed = getattr(getattr(cfg, "run", None), "seed", None)
+        if is_main_process:
+            print(OmegaConf.to_yaml(cfg, resolve=True))
 
     meta = resolve_model_meta(cfg.model)
     img_size = meta["img_size"]
@@ -1398,15 +1421,20 @@ def run(cfg: DictConfig) -> None:
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
         maybe_save_checkpoint(last_step, is_final=True)
 
-    if wandb_run is not None:
-        wandb_run.finish()
+    if trainer is None:
+        if wandb_run is not None:
+            wandb_run.finish()
+        if distributed and dist.is_initialized():
+            dist.destroy_process_group()
 
-    if distributed and dist.is_initialized():
-        dist.destroy_process_group()
+
+def run(cfg: DictConfig) -> None:
+    """Compatibility shim used by legacy call-sites."""
+    GeneratorTrainer(cfg).train()
 
 
-class GeneratorTrainer:
-    """Wrap generator training callable behind a trainer-like interface."""
+class GeneratorTrainer(BaseTrainer):
+    """Generator trainer using shared BaseTrainer lifecycle."""
 
     def __init__(
         self,
@@ -1414,8 +1442,15 @@ class GeneratorTrainer:
         *,
         train_fn: Optional[Callable[[DictConfig], None]] = None,
     ) -> None:
-        self.cfg = cfg
-        self._train_fn = train_fn or run
+        super().__init__(cfg)
+        self._train_fn = train_fn
 
-    def train(self) -> None:
-        self._train_fn(self.cfg)
+    def _setup_components(self) -> None:
+        # Existing training logic keeps component setup inside the train loop.
+        return None
+
+    def _train_loop(self) -> None:
+        if self._train_fn is not None:
+            self._train_fn(self.cfg)
+            return
+        _run_generator_training(self.cfg, trainer=self)
