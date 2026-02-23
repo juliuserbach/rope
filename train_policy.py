@@ -388,8 +388,7 @@ def build_dataloader(
 
 
 
-@hydra.main(config_path="config", config_name="policy_train", version_base=None)
-def main(cfg: DictConfig) -> None:
+def run(cfg: DictConfig) -> None:
     inject_generator_defaults(cfg.model)
     missing_generator_checkpoint = OmegaConf.is_missing(cfg, "generator_checkpoint")
     if missing_generator_checkpoint:
@@ -1904,6 +1903,13 @@ def main(cfg: DictConfig) -> None:
         wandb_run.finish()
     if distributed and torch_dist.is_initialized():
         torch_dist.destroy_process_group()
+
+
+@hydra.main(config_path="config", config_name="policy_train", version_base=None)
+def main(cfg: DictConfig) -> None:
+    from src.training import PolicyTrainer
+
+    PolicyTrainer(cfg, train_fn=run).train()
 
 
 if __name__ == "__main__":

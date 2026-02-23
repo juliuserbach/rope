@@ -85,8 +85,7 @@ from src.evaluation.vae_eval import evaluate_vae_reconstruction
 WandbRun = Any
 
 
-@hydra.main(config_path="config", config_name="default", version_base=None)
-def main(cfg: DictConfig) -> None:
+def run(cfg: DictConfig) -> None:
     # Display the fully-resolved configuration for quick inspection.
     dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
     distributed, rank, world_size, local_rank = init_distributed(
@@ -1397,6 +1396,14 @@ def main(cfg: DictConfig) -> None:
 
     if distributed and dist.is_initialized():
         dist.destroy_process_group()
+
+
+@hydra.main(config_path="config", config_name="default", version_base=None)
+def main(cfg: DictConfig) -> None:
+    from src.training import GeneratorTrainer
+
+    GeneratorTrainer(cfg, train_fn=run).train()
+
 
 if __name__ == "__main__":
     main()
