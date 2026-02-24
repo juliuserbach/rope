@@ -8,8 +8,8 @@ root: ${oc.env:IMAGENET_ROOT,/cluster/work/igp_psr/erbachj/datasets/imagenet_dat
 #   tar -xf ${data.root}/ILSVRC2012_img_train.tar -C ${data.root}/train_class_tars
 train_shard_pattern: ${oc.env:IMAGENET_TRAIN_WDS_PATTERN,${data.root}/train_class_tars/*.tar}
 
-# Validation TAR can be streamed directly.
-val_shard_pattern: ${oc.env:IMAGENET_VAL_WDS_PATTERN,${data.root}/ILSVRC2012_img_val.tar}
+# Validation data should be sharded for distributed eval.
+val_shard_pattern: ${oc.env:IMAGENET_VAL_WDS_PATTERN,${data.root}/val_wds/shard-*.tar}
 
 # Optional FID settings for generator evaluation (not required for VAE rFID).
 fid_dataset: ${oc.env:IMAGENET_FID_DATASET,${data.root}/imagenet_val_images}

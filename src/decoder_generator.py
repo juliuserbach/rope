@@ -8,8 +8,13 @@ import torch
 from torch import Tensor, nn
 
 from x_transformers.attend import Intermediates
-from x_transformers.x_transformers import Attention, FeedForward, Encoder, ViTransformerWrapper
-from rotary_embedding_torch import RotaryEmbedding
+from x_transformers.x_transformers import (
+    Attention,
+    FeedForward,
+    Encoder,
+    RotaryEmbedding,
+    ViTransformerWrapper,
+)
 from src import diffusion_loss
 from src.vae import AutoencoderKL
 
@@ -86,6 +91,8 @@ class ArbitraryOrderDecoder(nn.Module):
         attn_mask: Optional[Tensor] = None,
         mask: Optional[Tensor] = None,
         context_mask: Optional[Tensor] = None,
+        rotary_pos_emb=None,
+        context_rotary_pos_emb=None,
         return_attn: bool = False,
         cache: DecoderKVCache | None = None,
     ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
@@ -129,6 +136,8 @@ class ArbitraryOrderDecoder(nn.Module):
                 attn_mask=attn_mask,
                 mask=mask,
                 context_mask=new_context_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                context_rotary_pos_emb=context_rotary_pos_emb,
                 record_attn=return_attn,
                 cache=layer_cache,
                 need_cache=use_cache,
@@ -190,7 +199,8 @@ class _DecoderBlock(nn.Module):
         record_attn: bool = False,
         cache: Intermediates | None = None,
         need_cache: bool = False,
-        rotary_pos_emb = None,
+        rotary_pos_emb=None,
+        context_rotary_pos_emb=None,
     ) -> Tuple[Tensor, Optional[Intermediates], Intermediates | None]:
         # Cross-attention
         attn_inputs = dict(
@@ -212,6 +222,7 @@ class _DecoderBlock(nn.Module):
             attn_result = self.attn(
                 self.norm_attn(queries),
                 rotary_pos_emb=rotary_pos_emb,
+                context_rotary_pos_emb=context_rotary_pos_emb,
                 **attn_inputs,
             )
         finally:
@@ -346,6 +357,7 @@ class CausalSequenceDecoder(nn.Module):
         *,
         attn_mask: Optional[Tensor] = None,
         mask: Optional[Tensor] = None,
+        rotary_pos_emb=None,
         return_attn: bool = False,
         cache: DecoderKVCache | None = None,
     ) -> Tuple[Tensor, Optional[List[Intermediates]]]:
@@ -384,6 +396,7 @@ class CausalSequenceDecoder(nn.Module):
                     new_x,
                     attn_mask=new_attn_mask,
                     mask=new_mask,
+                    rotary_pos_emb=rotary_pos_emb,
                     record_attn=return_attn,
                     cache=layer_cache,
                     need_cache=True,
@@ -399,6 +412,7 @@ class CausalSequenceDecoder(nn.Module):
                     x,
                     attn_mask=attn_mask,
                     mask=mask,
+                    rotary_pos_emb=rotary_pos_emb,
                     record_attn=return_attn,
                     cache=layer_cache,
                     need_cache=use_cache,
@@ -458,17 +472,38 @@ class ArbitraryOrderGenerator(nn.Module):
             )
         self.positional_embedding = pos_embed_type
 
+        self.position_embeddings = None
+        self.register_buffer("sinusoidal_positions", None, persistent=False)
+        self.rotary_pos_emb = None
+        self.history_rotary_pos_emb = None
+        self.register_parameter("query_token", None)
+
         if self.positional_embedding == "learned":
             self.position_embeddings = nn.Embedding(N_patches, dim_latent)
-            self.register_buffer("sinusoidal_positions", None, persistent=False)
         elif self.positional_embedding == "rope":
             dim_head = decoder.layers[0].attn.dim_head
+            if dim_head % 2 != 0:
+                raise ValueError(
+                    f"RoPE requires an even attention head dimension, got dim_head={dim_head}."
+                )
             self.rotary_pos_emb = RotaryEmbedding(dim_head)
-            
+            self.query_token = nn.Parameter(
+                torch.randn(1, 1, dim_latent) * (dim_latent ** -0.5)
+            )
+            if self.history_encoder is not None:
+                history_dim_head = self.history_encoder.layers[0].attn.dim_head
+                if history_dim_head % 2 != 0:
+                    raise ValueError(
+                        "RoPE for history encoder requires an even attention head dimension, "
+                        f"got dim_head={history_dim_head}."
+                    )
+                if history_dim_head == dim_head:
+                    self.history_rotary_pos_emb = self.rotary_pos_emb
+                else:
+                    self.history_rotary_pos_emb = RotaryEmbedding(history_dim_head)
         else:
             sinusoidal = self._build_sinusoidal_embeddings(N_patches, dim_latent)
-            self.register_buffer("sinusoidal_positions", sinusoidal, persistent=False)
-            self.position_embeddings = None
+            self.sinusoidal_positions = sinusoidal
 
         # projection to dim (dim_latent of decoder)
         self.to_latent = nn.Linear(dim_patch, dim_latent)
@@ -526,7 +561,48 @@ class ArbitraryOrderGenerator(nn.Module):
         embeddings[:, 1::2] = torch.cos(position * div_term)
         return embeddings
 
+    def _is_rope(self) -> bool:
+        return self.positional_embedding == "rope"
+
+    @staticmethod
+    def _rope_positions_from_patch_indices(
+        patch_indices: Tensor,
+        valid_mask: Optional[Tensor],
+        *,
+        num_patches: int,
+    ) -> Tensor:
+        if patch_indices.ndim != 2:
+            raise ValueError(
+                f"patch_indices must have shape (B, L), got {tuple(patch_indices.shape)}."
+            )
+        if valid_mask is None:
+            valid_mask = patch_indices >= 0
+        valid_mask = valid_mask.to(device=patch_indices.device, dtype=torch.bool)
+        safe_max = max(int(num_patches) - 1, 0)
+        safe_idx = patch_indices.clamp(min=0, max=safe_max)
+        pos = safe_idx + 1
+        return torch.where(valid_mask, pos, torch.zeros_like(pos))
+
+    def _rope_embedding_from_positions(
+        self,
+        positions: Optional[Tensor],
+        *,
+        rotary_module: Optional[RotaryEmbedding] = None,
+    ) -> tuple[Tensor, Tensor] | None:
+        if positions is None or positions.numel() == 0:
+            return None
+        if positions.ndim != 2:
+            raise ValueError(
+                f"RoPE positions must have shape (B, L), got {tuple(positions.shape)}."
+            )
+        rotary = self.rotary_pos_emb if rotary_module is None else rotary_module
+        if rotary is None:
+            raise RuntimeError("RoPE embeddings requested, but RotaryEmbedding is not initialized.")
+        return rotary(positions)
+
     def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "rope":
+            raise RuntimeError("RoPE mode does not use additive positional lookup.")
         if self.positional_embedding == "learned":
             return self.position_embeddings(indices)
         assert self.sinusoidal_positions is not None
@@ -684,14 +760,40 @@ class ArbitraryOrderGenerator(nn.Module):
             raise ValueError("history_idx length must match history sequence length.")
 
         safe_history_idx = history_idx.clamp(min=0)
-        if safe_history_idx.numel():
-            history_pos_embeddings = self._positional_lookup(safe_history_idx)
-            history = history_latents + history_pos_embeddings
-        else:
+        history_patch_positions = None
+        if self._is_rope():
+            history_patch_positions = self._rope_positions_from_patch_indices(
+                history_idx,
+                history_mask,
+                num_patches=int(self.N_patches),
+            )
             history = history_latents
+        else:
+            if safe_history_idx.numel():
+                history_pos_embeddings = self._positional_lookup(safe_history_idx)
+                history = history_latents + history_pos_embeddings
+            else:
+                history = history_latents
         # mask out padded history entries when provided
         history = torch.where(history_mask.unsqueeze(-1), history, torch.zeros_like(history))
-        query_pos_embeddings = self._positional_lookup(query_idx)
+        query_mask = query_idx >= 0
+        safe_query_idx = query_idx.clamp(min=0)
+        query_patch_positions = None
+        if self._is_rope():
+            if self.query_token is None:
+                raise RuntimeError("RoPE mode requires query_token to be initialized.")
+            query_embeddings = self.query_token.expand(history.shape[0], query_idx.shape[1], -1)
+            query_embeddings = torch.where(
+                query_mask.unsqueeze(-1), query_embeddings, torch.zeros_like(query_embeddings)
+            )
+            query_patch_positions = self._rope_positions_from_patch_indices(
+                query_idx,
+                query_mask,
+                num_patches=int(self.N_patches),
+            )
+        else:
+            query_embeddings = self._positional_lookup(safe_query_idx)
+
         history_cache = None
         decoder_cache = None
         if isinstance(cache, GeneratorKVCache):
@@ -717,22 +819,51 @@ class ArbitraryOrderGenerator(nn.Module):
             n_cond = 0
             context_mask = history_mask
 
+        decoder_rotary_pos_emb = None
+        context_rotary_pos_emb = None
+        history_rotary_pos_emb = None
+        if self._is_rope():
+            context_positions = history_patch_positions
+            if n_cond > 0:
+                special = torch.zeros(
+                    B, n_cond, device=history.device, dtype=history_idx.dtype
+                )
+                context_positions = torch.cat([special, context_positions], dim=1)
+            context_rotary_pos_emb = self._rope_embedding_from_positions(context_positions)
+            history_rotary_pos_emb = self._rope_embedding_from_positions(
+                context_positions,
+                rotary_module=self.history_rotary_pos_emb,
+            )
+
         # add buffer tokens to query if enabled
+        n_buffer = 0
         if self.buffer_tokens is not None:
             n_buffer = self.buffer_tokens.shape[0]
             buffer_tokens = self.buffer_tokens.unsqueeze(0).expand(B, -1, -1)  # (B, n_buffer, dim_latent)
-            query_pos_embeddings = torch.cat([buffer_tokens, query_pos_embeddings], dim=1)  # (B, N_patches + n_buffer, dim_latent)
+            query_embeddings = torch.cat([buffer_tokens, query_embeddings], dim=1)  # (B, N_patches + n_buffer, dim_latent)
+            if self._is_rope():
+                buffer_positions = torch.zeros(
+                    B, n_buffer, device=history.device, dtype=history_idx.dtype
+                )
+                query_patch_positions = torch.cat(
+                    [buffer_positions, query_patch_positions],
+                    dim=1,
+                )
+        if self._is_rope():
+            decoder_rotary_pos_emb = self._rope_embedding_from_positions(query_patch_positions)
+
         if self.history_encoder is not None and history.shape[1] > 0:
             history, _ = self.history_encoder(
                 x=history,
                 attn_mask=None,
                 mask=context_mask,
+                rotary_pos_emb=history_rotary_pos_emb,
                 return_attn=False,
                 cache=history_cache,
             )
 
         # prepare query embeddings (x)
-        query_embeddings = query_pos_embeddings  # (B, N_patches, dim_latent)
+        # (B, N_patches, dim_latent)
         # build permutation-causal mask to block self-attends
         B, q_len, _ = query_embeddings.shape
         context_len = history.shape[1]
@@ -782,6 +913,8 @@ class ArbitraryOrderGenerator(nn.Module):
             context=history,
             attn_mask=attn_mask,
             context_mask=context_mask,
+            rotary_pos_emb=decoder_rotary_pos_emb,
+            context_rotary_pos_emb=context_rotary_pos_emb,
             return_attn=return_attn,
             cache=decoder_cache,
         )  # (B, N_patches, dim_latent)
@@ -1104,24 +1237,47 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         if history_idx.shape[1] != history_latents.shape[1]:
             raise ValueError("history_idx length must match history sequence length.")
 
+        B = history.shape[0]
         safe_history_idx = history_idx.clamp(min=0)
-        if safe_history_idx.numel():
-            history_pos_embeddings = self._positional_lookup(safe_history_idx)
-            history_tokens = history_latents + history_pos_embeddings
-        else:
+        history_patch_positions = None
+        if self._is_rope():
+            history_patch_positions = self._rope_positions_from_patch_indices(
+                history_idx,
+                history_mask,
+                num_patches=int(self.N_patches),
+            )
             history_tokens = history_latents
+        else:
+            if safe_history_idx.numel():
+                history_pos_embeddings = self._positional_lookup(safe_history_idx)
+                history_tokens = history_latents + history_pos_embeddings
+            else:
+                history_tokens = history_latents
         history_tokens = torch.where(history_mask.unsqueeze(-1), history_tokens, torch.zeros_like(history_tokens))
 
         # build query embeddings (positional only)
         query_mask = query_idx >= 0
         safe_query_idx = query_idx.clamp(min=0)
-        query_pos_embeddings = self._positional_lookup(safe_query_idx)
-        query_tokens = torch.where(query_mask.unsqueeze(-1), query_pos_embeddings, torch.zeros_like(query_pos_embeddings))
+        query_patch_positions = None
+        if self._is_rope():
+            if self.query_token is None:
+                raise RuntimeError("RoPE mode requires query_token to be initialized.")
+            query_tokens = self.query_token.expand(B, query_idx.shape[1], -1)
+            query_tokens = torch.where(query_mask.unsqueeze(-1), query_tokens, torch.zeros_like(query_tokens))
+            query_patch_positions = self._rope_positions_from_patch_indices(
+                query_idx,
+                query_mask,
+                num_patches=int(self.N_patches),
+            )
+        else:
+            query_pos_embeddings = self._positional_lookup(safe_query_idx)
+            query_tokens = torch.where(
+                query_mask.unsqueeze(-1), query_pos_embeddings, torch.zeros_like(query_pos_embeddings)
+            )
 
         # class conditioning token
         tokens = []
         token_mask = []
-        B = history.shape[0]
         n_cond = 0
         if condition is not None and self.use_class_conditioning:
             class_token = self.class_token(condition)  # (B, dim_latent)
@@ -1145,6 +1301,22 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
 
         tokens_cat = torch.cat(tokens, dim=1)
         token_mask_cat = torch.cat(token_mask, dim=1)
+        rotary_pos_emb = None
+        if self._is_rope():
+            token_positions = []
+            if n_cond > 0:
+                token_positions.append(
+                    torch.zeros(B, n_cond, device=history.device, dtype=history_idx.dtype)
+                )
+            token_positions.append(history_patch_positions)
+            if n_buffer > 0:
+                token_positions.append(
+                    torch.zeros(B, n_buffer, device=history.device, dtype=history_idx.dtype)
+                )
+            token_positions.append(query_patch_positions)
+            rotary_pos_emb = self._rope_embedding_from_positions(
+                torch.cat(token_positions, dim=1)
+            )
 
         attn_mask = None
         if causal:
@@ -1156,6 +1328,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             x=tokens_cat,
             attn_mask=attn_mask,
             mask=token_mask_cat,
+            rotary_pos_emb=rotary_pos_emb,
             return_attn=return_attn,
         )
 

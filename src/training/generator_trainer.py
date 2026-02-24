@@ -98,6 +98,7 @@ def _run_generator_training(
     trainer: "GeneratorTrainer | None" = None,
 ) -> None:
     inject_generator_defaults(cfg.model)
+    resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
 
     checkpoint_cfg = None
     if isinstance(cfg.trainer, DictConfig) and "checkpoint" in cfg.trainer:
@@ -137,7 +138,6 @@ def _run_generator_training(
 
         precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
         amp_context = make_amp_context(device, precision)
-        resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
         if cfg.logging is not None:
             wandb_run = setup_wandb(
                 cfg.logging,
@@ -228,6 +228,7 @@ def _run_generator_training(
         if log_img_interval <= 0:
             log_img_interval = None
     log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
+    save_eval_samples_to_disk = bool(getattr(cfg.trainer, "save_eval_samples_to_disk", True))
     training_mode = str(getattr(cfg.trainer, "training_mode", "generator_only")).lower()
     supported_training_modes = {"generator_only", "vae_only", "joint", "vae_then_joint"}
     if training_mode not in supported_training_modes:
@@ -1171,6 +1172,7 @@ def _run_generator_training(
                 save_dir=samples_dir,
                 num_images=num_eval_images,
                 wandb_run=wandb_run,
+                save_to_disk=save_eval_samples_to_disk,
             )
 
         if should_eval:
@@ -1272,6 +1274,7 @@ def _run_generator_training(
                             given_sudoku_numbers=given_sudoku_numbers_for_samples,
                             log_attention_heatmaps=log_attention_heatmaps,
                             sudoku_evaluator=sudoku_evaluator,
+                            save_to_disk=save_eval_samples_to_disk,
                         )
 
             if phase_trains_vae and vae_eval_enabled:
@@ -1414,6 +1417,7 @@ def _run_generator_training(
                     given_sudoku_numbers=given_sudoku_numbers_for_samples,
                     log_attention_heatmaps=log_attention_heatmaps,
                     sudoku_evaluator=sudoku_evaluator,
+                    save_to_disk=save_eval_samples_to_disk,
                 )
         maybe_save_checkpoint(global_step)
 

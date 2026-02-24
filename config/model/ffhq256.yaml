@@ -39,7 +39,7 @@ generator:
   diffusion_depth: 3
   diffusion_batch_mul: 4
   logit_sampling:
-    enabled: false
+    enabled: true
     mean: 0.0
     std: 1.0
   use_class_conditioning: ${..use_class_conditioning}

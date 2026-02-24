@@ -28,6 +28,10 @@ generator:
     dropout: 0.0
     flash: true
     causal: true
+  logit_sampling:
+    enabled: true
+    mean: 0.0
+    std: 1.0
   N_patches: ???
   patch_size: ${..patch_size}
   n_classes: ${..n_classes}

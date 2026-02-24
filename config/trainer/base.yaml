@@ -2,13 +2,14 @@ _target_: src.trainer.Trainer
 batch_size: 256
 max_steps: 1000000
 grad_accum_steps: 1
-num_workers: 16
+num_workers: 4
 precision: float32
 online_encoding: false
 online_encoding_use_mode: true
 log_interval: 50
 eval_interval: 10000
 log_img_interval: 1000
+save_eval_samples_to_disk: true
 log_attention_heatmaps: True
 num_fid_eval_images: 50000
 num_vae_eval_images: 2048

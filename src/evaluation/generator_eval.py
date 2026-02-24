@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
-from torchvision.utils import save_image
+from torchvision.utils import make_grid, save_image
 from tqdm import tqdm
 import wandb
 
@@ -205,7 +205,7 @@ def log_eval_samples(
     dim_patch: int,
     patch_size: int,
     img_size: int,
-    save_dir: Path,
+    save_dir: Path | None,
     num_classes: int | None = None,
     batch: tuple[torch.Tensor, Optional[torch.Tensor]] | None = None,
     num_images: int = 4,
@@ -219,8 +219,11 @@ def log_eval_samples(
     given_sudoku_numbers: int | None = None,
     log_attention_heatmaps: bool = False,
     sudoku_evaluator: mnist_sudoku_evaluation.MNISTSudokuEvaluation | None = None,
+    save_to_disk: bool = True,
 ) -> None:
-    if save_dir is None:
+    if not save_to_disk and wandb_run is None:
+        return
+    if save_to_disk and save_dir is None:
         return
     vae_module = unwrap_model(vae) if isinstance(vae, torch.nn.Module) else vae
     vae_was_training = bool(getattr(vae_module, "training", False)) if vae_module is not None else False
@@ -314,8 +317,10 @@ def log_eval_samples(
     if num_to_save == 0:
         return
 
-    save_dir_step = save_dir / f"step_{global_step:06d}"
-    save_dir_step.mkdir(parents=True, exist_ok=True)
+    save_dir_step: Path | None = None
+    if save_to_disk:
+        save_dir_step = save_dir / f"step_{global_step:06d}"
+        save_dir_step.mkdir(parents=True, exist_ok=True)
 
     uses_vae = latent_mode and vae_module is not None
     dataset_in_latent_space = latent_mode and not online_encoding
@@ -396,23 +401,32 @@ def log_eval_samples(
         else:
             panels.append(reconstructions[idx].expand(3, -1, -1))
         comparison = torch.stack(panels, dim=0)
-        sample_path = save_dir_step / f"sample_{idx:02d}.png"
-        save_image(comparison, sample_path, nrow=len(panels))
-        if logged_images is not None:
-            logged_images.append(wandb.Image(str(sample_path)))
+        if save_to_disk and save_dir_step is not None:
+            sample_path = save_dir_step / f"sample_{idx:02d}.png"
+            save_image(comparison, sample_path, nrow=len(panels))
+            if logged_images is not None:
+                logged_images.append(wandb.Image(str(sample_path)))
+        elif logged_images is not None:
+            grid = make_grid(comparison, nrow=len(panels))
+            logged_images.append(wandb.Image(grid, caption=f"sample {idx:02d}"))
 
-    print(f"[Eval] Saved {num_to_save} sample pairs to {save_dir_step}")
+    if save_to_disk and save_dir_step is not None:
+        print(f"[Eval] Saved {num_to_save} sample pairs to {save_dir_step}")
+    elif logged_images is not None:
+        print(f"[Eval] Logged {num_to_save} sample pairs to W&B (no local files).")
 
     heatmaps_saved = 0
+    heatmap_dir: Path | None = None
     if log_attention_heatmaps and attention_records is not None:
-        heatmap_dir = save_dir_step / "attention"
         for source, record in attention_records.items():
             heatmaps = record.get("heatmaps", None)
             if not heatmaps:
                 continue
             query_indices = record.get("query_indices", None)
             title_prefix = record.get("title_prefix", f"{source.title()} attention")
-            heatmap_dir.mkdir(parents=True, exist_ok=True)
+            if save_to_disk and save_dir_step is not None:
+                heatmap_dir = save_dir_step / "attention"
+                heatmap_dir.mkdir(parents=True, exist_ok=True)
             available = min(num_to_save, len(heatmaps))
             for idx in range(available):
                 heatmap = heatmaps[idx]
@@ -424,21 +438,33 @@ def log_eval_samples(
                     title = f"{title_prefix} | patch {query_idx_val} ({row}, {col})"
                 else:
                     title = title_prefix
-                heatmap_path = heatmap_dir / f"sample_{idx:02d}_{source}_attention.png"
-                save_attention_heatmap(
-                    heatmap,
-                    heatmap_path,
-                    title,
-                    grid_side=grid_side,
-                    query_idx=query_idx_val,
-                )
+                if save_to_disk and heatmap_dir is not None:
+                    heatmap_path = heatmap_dir / f"sample_{idx:02d}_{source}_attention.png"
+                    save_attention_heatmap(
+                        heatmap,
+                        heatmap_path,
+                        title,
+                        grid_side=grid_side,
+                        query_idx=query_idx_val,
+                    )
                 heatmaps_saved += 1
                 if attention_logged_images is not None:
-                    attention_logged_images.append(
-                        wandb.Image(str(heatmap_path), caption=title)
-                    )
+                    if save_to_disk and heatmap_dir is not None:
+                        attention_logged_images.append(
+                            wandb.Image(str(heatmap_path), caption=title)
+                        )
+                    else:
+                        attention_image = heatmap.detach().float().cpu()
+                        if attention_image.ndim == 2:
+                            attention_image = attention_image.unsqueeze(0)
+                        attention_logged_images.append(
+                            wandb.Image(attention_image, caption=title)
+                        )
         if heatmaps_saved:
-            print(f"[Eval] Saved {heatmaps_saved} attention maps to {heatmap_dir}")
+            if save_to_disk and heatmap_dir is not None:
+                print(f"[Eval] Saved {heatmaps_saved} attention maps to {heatmap_dir}")
+            else:
+                print(f"[Eval] Logged {heatmaps_saved} attention maps to W&B (no local files).")
 
     if wandb_run is not None and logged_images:
         wandb_run.log({"eval/samples": logged_images}, step=global_step)
@@ -454,11 +480,14 @@ def log_vae_reconstructions(
     global_step: int,
     originals: torch.Tensor,
     reconstructions: torch.Tensor,
-    save_dir: Path,
+    save_dir: Path | None,
     num_images: int = 4,
     wandb_run: Optional[WandbRun] = None,
+    save_to_disk: bool = True,
 ) -> None:
-    if save_dir is None:
+    if not save_to_disk and wandb_run is None:
+        return
+    if save_to_disk and save_dir is None:
         return
     if originals.ndim != 4 or reconstructions.ndim != 4:
         raise ValueError(
@@ -479,8 +508,10 @@ def log_vae_reconstructions(
     if num_to_save <= 0:
         return
 
-    save_dir_step = save_dir / "vae_recon" / f"step_{global_step:06d}"
-    save_dir_step.mkdir(parents=True, exist_ok=True)
+    save_dir_step: Path | None = None
+    if save_to_disk:
+        save_dir_step = save_dir / "vae_recon" / f"step_{global_step:06d}"
+        save_dir_step.mkdir(parents=True, exist_ok=True)
 
     logged_images: list[wandb.Image] | None = [] if wandb_run is not None else None
     for idx in range(num_to_save):
@@ -495,14 +526,22 @@ def log_vae_reconstructions(
         elif recon.shape[0] > 3:
             recon = recon[:3]
         comparison = torch.stack([original, recon], dim=0)
-        sample_path = save_dir_step / f"sample_{idx:02d}.png"
-        save_image(comparison, sample_path, nrow=2)
-        if logged_images is not None:
+        if save_to_disk and save_dir_step is not None:
+            sample_path = save_dir_step / f"sample_{idx:02d}.png"
+            save_image(comparison, sample_path, nrow=2)
+            if logged_images is not None:
+                logged_images.append(
+                    wandb.Image(str(sample_path), caption="original | reconstruction")
+                )
+        elif logged_images is not None:
+            grid = make_grid(comparison, nrow=2)
             logged_images.append(
-                wandb.Image(str(sample_path), caption="original | reconstruction")
+                wandb.Image(grid, caption="original | reconstruction")
             )
 
-    print(f"[Eval] Saved {num_to_save} VAE reconstruction pairs to {save_dir_step}")
+    if save_to_disk and save_dir_step is not None:
+        print(f"[Eval] Saved {num_to_save} VAE reconstruction pairs to {save_dir_step}")
+    elif logged_images is not None:
+        print(f"[Eval] Logged {num_to_save} VAE reconstruction pairs to W&B (no local files).")
     if wandb_run is not None and logged_images:
         wandb_run.log({"eval/vae_recon": logged_images}, step=global_step)
-

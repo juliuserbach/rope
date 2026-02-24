@@ -1,7 +1,7 @@
 defaults:
   - ffhq
   - override data: ffhq256_images_wds
-  - override vae: island16
+  - override vae: island16_ldmish_128chs
   - _self_
 
 logging:
@@ -21,4 +21,4 @@ model:
   img_chs: ${vae.latent_dim}
 
 vae:
-  ckpt_path: ${oc.env:ISLAND16_VAE_CKPT,/cluster/work/igp_psr/erbachj/projects/kosmos/outputs/vae_pretraining/mlp_encoder_10m_ema_disc_start_50k/checkpoints/checkpoint_step_325000.pt}
+  ckpt_path: ${oc.env:ISLAND16_VAE_CKPT,/cluster/work/igp_psr/erbachj/projects/kosmos/outputs/vae_pretraining/island16_ldmish_128chs/checkpoints/checkpoint_step_275000.pt}

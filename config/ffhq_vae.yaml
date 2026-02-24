@@ -19,7 +19,8 @@ trainer:
   max_steps: 500000
   online_encoding: false
   eval_interval: 25000
-  log_img_interval: 500
+  log_img_interval: 1000
+  save_eval_samples_to_disk: false
   num_eval_samples: 4
   num_vae_eval_images: 2048
   vae_eval_lpips_net: alex
@@ -35,7 +36,7 @@ trainer:
     recon_type: l1
     recon_weight: 1.0
     lpips_weight: 1.0
-    lpips_net: alex
+    lpips_net: vgg
     kl_beta: 0.000001
     kl_beta_start: 0.000001
     kl_warmup_steps: 0

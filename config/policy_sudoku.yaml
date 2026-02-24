@@ -50,7 +50,7 @@ grpo:
   outcome_coef: 0.
   process_coef: 1.
   outcome_terminal_only: false
-  lr: 1e-5
+  lr: 5e-5
   clip_coef: 0.2
   gamma: 1.
   entropy_coef: 0.00
