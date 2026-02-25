@@ -543,69 +543,6 @@ class Environment():
         target_patches = state['gt_patches']
         target_patch = target_patches[batch_indices, flat_query_idx]
 
-        def _update_history_prefix_packed(
-            history_tensor: torch.Tensor,
-            history_latent_tensor: torch.Tensor,
-            history_idx_tensor: torch.Tensor,
-            history_mask_tensor: Optional[torch.Tensor],
-            new_patch_tensor: torch.Tensor,
-            new_latent_tensor: torch.Tensor,
-            new_idx_tensor: torch.Tensor,
-            row_active_mask: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            """
-            Keep history masks prefix-packed by filling existing padded slots first,
-            and only appending when a row has no remaining pad slot.
-            """
-            if history_mask_tensor is None:
-                history_mask_bool = torch.ones_like(history_idx_tensor, dtype=torch.bool)
-            else:
-                history_mask_bool = history_mask_tensor.to(dtype=torch.bool)
-
-            if history_mask_bool.shape[1] > 0:
-                pad_mask = ~history_mask_bool
-                has_pad = pad_mask.any(dim=1)
-            else:
-                has_pad = torch.zeros(
-                    history_idx_tensor.shape[0],
-                    device=history_idx_tensor.device,
-                    dtype=torch.bool,
-                )
-
-            fill_rows = row_active_mask & has_pad
-            if bool(fill_rows.any()):
-                first_pad_idx = (~history_mask_bool).to(torch.int64).argmax(dim=1)
-                row_idx = torch.nonzero(fill_rows, as_tuple=False).squeeze(-1)
-                col_idx = first_pad_idx[row_idx]
-                history_tensor[row_idx, col_idx] = new_patch_tensor[row_idx, 0]
-                history_latent_tensor[row_idx, col_idx] = new_latent_tensor[row_idx, 0]
-                history_idx_tensor[row_idx, col_idx] = new_idx_tensor[row_idx, 0]
-                history_mask_bool[row_idx, col_idx] = True
-
-            append_rows = row_active_mask & ~has_pad
-            if bool(append_rows.any()):
-                append_patch = torch.zeros_like(new_patch_tensor)
-                append_patch[append_rows] = new_patch_tensor[append_rows]
-                append_latent = torch.zeros_like(new_latent_tensor)
-                append_latent[append_rows] = new_latent_tensor[append_rows]
-                append_idx = torch.full_like(new_idx_tensor, -1)
-                append_idx[append_rows] = new_idx_tensor[append_rows]
-                append_mask = append_rows.view(history_idx_tensor.shape[0], 1)
-
-                history_tensor = torch.cat([history_tensor, append_patch], dim=1)
-                history_latent_tensor = torch.cat(
-                    [history_latent_tensor, append_latent], dim=1
-                )
-                history_idx_tensor = torch.cat([history_idx_tensor, append_idx], dim=1)
-                history_mask_bool = torch.cat([history_mask_bool, append_mask], dim=1)
-
-            return (
-                history_tensor,
-                history_latent_tensor,
-                history_idx_tensor,
-                history_mask_bool,
-            )
-
         if fast_rollout:
             fast_rollout_timer = _timing_start(timing, mask.device)
             # Fast teacher-forced rollout: skip generator/log-prob/reward computation.
@@ -621,20 +558,27 @@ class Environment():
 
             new_patch = target_patch.unsqueeze(1)
             target_latent_patch = self.generator.to_latent(new_patch)
-            (
-                history,
-                history_latent,
-                history_idx,
-                history_mask,
-            ) = _update_history_prefix_packed(
-                history,
-                history_latent,
-                history_idx,
-                history_mask,
-                new_patch,
+            active_patch_mask = active_mask.view(batch_size, 1, 1)
+            new_patch = torch.where(
+                active_patch_mask, new_patch, torch.zeros_like(new_patch)
+            )
+            target_latent_patch = torch.where(
+                active_patch_mask,
                 target_latent_patch,
+                torch.zeros_like(target_latent_patch),
+            )
+            history = torch.cat([history, new_patch], dim=1)
+            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+            appended_idx = torch.where(
+                active_mask.view(batch_size, 1),
                 safe_query_idx,
-                active_mask,
+                torch.full_like(safe_query_idx, -1),
+            )
+            history_idx = torch.cat([history_idx, appended_idx], dim=1)
+            if history_mask is None:
+                history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+            history_mask = torch.cat(
+                [history_mask, active_mask.view(batch_size, 1)], dim=1
             )
 
             done_by_horizon = mask.sum(dim=1) == 0
@@ -1266,21 +1210,21 @@ class Environment():
         else:
             new_patch = sampled_patch
             target_latent_patch = sampled_patch_latent
-        (
-            history,
-            history_latent,
-            history_idx,
-            history_mask,
-        ) = _update_history_prefix_packed(
-            history,
-            history_latent,
-            history_idx,
-            history_mask,
-            new_patch,
-            target_latent_patch,
+        # avoid updating samples that were already done before this step
+        active_patch_mask = active_mask.view(batch_size, 1, 1)
+        new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
+        target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
+        history = torch.cat([history, new_patch], dim=1)
+        history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+        appended_idx = torch.where(
+            active_mask.view(batch_size, 1),
             safe_query_idx,
-            active_mask,
+            torch.full_like(safe_query_idx, -1),
         )
+        history_idx = torch.cat([history_idx, appended_idx], dim=1)
+        if history_mask is None:
+            history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+        history_mask = torch.cat([history_mask, active_mask.view(batch_size, 1)], dim=1)
 
         # once invalid, remain invalid
         valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)
