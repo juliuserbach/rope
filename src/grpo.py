@@ -74,6 +74,21 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
     return ~non_prefix
 
 
+def _active_rows_have_history_padding(
+    history_mask: Optional[Tensor],
+    active_mask: Tensor,
+) -> bool:
+    if history_mask is None:
+        return False
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.numel() == 0:
+        return False
+    active_bool = active_mask.to(device=mask_bool.device, dtype=torch.bool)
+    if not bool(active_bool.any()):
+        return False
+    return bool((~mask_bool[active_bool]).any().item())
+
+
 def compute_group_advantages(
     returns: Tensor,
     group_size: int,
@@ -404,6 +419,10 @@ def collect_episode(
             if prefix_rows is not None and not bool(prefix_rows.all()):
                 # Mixed given-ratio batches can create non-prefix history masks.
                 # Disable incremental cache to avoid cache/sequence drift.
+                disable_policy_cache = True
+                policy_cache = None
+            elif _active_rows_have_history_padding(history_mask, active_mask):
+                # Prefix-packed in-place fills also break append-only cache semantics.
                 disable_policy_cache = True
                 policy_cache = None
 

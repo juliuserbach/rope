@@ -21,6 +21,21 @@ def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
     return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
 
 
+def _active_rows_have_history_padding(
+    history_mask: Optional[torch.Tensor],
+    active_mask: torch.Tensor,
+) -> bool:
+    if history_mask is None:
+        return False
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.numel() == 0:
+        return False
+    active_bool = active_mask.to(device=mask_bool.device, dtype=torch.bool)
+    if not bool(active_bool.any()):
+        return False
+    return bool((~mask_bool[active_bool]).any().item())
+
+
 def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
     if stats is None:
         return
@@ -490,8 +505,13 @@ class Environment():
         given_mask = state.get('given_mask')
         kv_cache = state.get('kv_cache', None)
         active_kv_cache = kv_cache
-        if active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
-            active_kv_cache = None
+        if active_kv_cache is not None:
+            if _has_non_prefix_history_mask(history_mask):
+                active_kv_cache = None
+            elif _active_rows_have_history_padding(history_mask, active_mask):
+                # Cache assumes append-only growth. Rows with padded history can
+                # be updated in-place by prefix packing, which invalidates cache.
+                active_kv_cache = None
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
