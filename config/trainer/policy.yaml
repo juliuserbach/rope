@@ -48,3 +48,8 @@ signal_noise:
   mode: sample
   include_policy_action: true
   share_noise_across_actions: false
+
+rollout_timing:
+  # Enables synchronized per-phase rollout profiling (adds overhead).
+  enabled: false
+  interval: ${grpo.log_interval}

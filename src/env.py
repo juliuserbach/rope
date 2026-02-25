@@ -21,6 +21,35 @@ def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
     return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
 
 
+def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
+    if stats is None:
+        return
+    stats[key] = float(stats.get(key, 0.0) + float(value))
+
+
+def _timing_start(
+    stats: Optional[Dict[str, float]], device: torch.device
+) -> Optional[float]:
+    if stats is None:
+        return None
+    if device.type == "cuda":
+        torch.cuda.synchronize(device=device)
+    return time.perf_counter()
+
+
+def _timing_end(
+    stats: Optional[Dict[str, float]],
+    key: str,
+    start: Optional[float],
+    device: torch.device,
+) -> None:
+    if stats is None or start is None:
+        return
+    if device.type == "cuda":
+        torch.cuda.synchronize(device=device)
+    _add_timing(stats, key, time.perf_counter() - start)
+
+
 class Environment():
     """
     Reinforcement learning environment class for image generation.
@@ -433,7 +462,15 @@ class Environment():
         return state
 
 
-    def step(self, state, action, t, *, fast_rollout: bool = False):
+    def step(
+        self,
+        state,
+        action,
+        t,
+        *,
+        fast_rollout: bool = False,
+        timing: Optional[Dict[str, float]] = None,
+    ):
         """
         Take a step in the environment by applying the action (which patch to generate)
         at time step t to the canvas.
@@ -443,6 +480,7 @@ class Environment():
         # history are the patches generated so far (in latent space)
         # history_idx are the indices of the generated patches
         mask = state['mask']
+        step_timer = _timing_start(timing, mask.device)
         history_latent = state['history_latent']
         history = state['history']
         history_idx = state['history_idx']
@@ -486,6 +524,7 @@ class Environment():
         target_patch = target_patches[batch_indices, flat_query_idx]
 
         if fast_rollout:
+            fast_rollout_timer = _timing_start(timing, mask.device)
             # Fast teacher-forced rollout: skip generator/log-prob/reward computation.
             flat_query_idx = flat_query_idx.to(device=mask.device)
             update_idx = flat_query_idx.unsqueeze(1)
@@ -553,7 +592,209 @@ class Environment():
                 'final_l1': final_l1,
             }
             self.mask = mask
+            _timing_end(timing, "env/fast_rollout_step", fast_rollout_timer, mask.device)
+            _timing_end(timing, "env/step_total", step_timer, mask.device)
             return next_state, reward, done, None
+
+        # When some samples have already terminated, run the expensive model path
+        # only on active rows and merge back to the full batch.
+        if active_mask.any() and not bool(active_mask.all()):
+            compact_active_timer = _timing_start(timing, mask.device)
+            active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+            active_action = (
+                action[active_indices]
+                if action.dim() == 1
+                else action[active_indices, ...]
+            )
+
+            def _slice_batch_tensor(value: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+                if value is None:
+                    return None
+                return value[active_indices]
+
+            compact_state = {
+                "mask": mask[active_indices],
+                "gt_image": state["gt_image"][active_indices],
+                "gt": state["gt"][active_indices],
+                "gt_patches": state["gt_patches"][active_indices],
+                "condition": _slice_batch_tensor(condition),
+                "gt_digits": _slice_batch_tensor(gt_digits),
+                "given_mask": _slice_batch_tensor(given_mask),
+                "history": history[active_indices],
+                "history_latent": history_latent[active_indices],
+                "history_idx": history_idx[active_indices],
+                "history_mask": _slice_batch_tensor(history_mask),
+                # Cache tensors are batch-shaped; disable cache in compacted mode.
+                "kv_cache": None,
+                "solution_set": _slice_batch_tensor(solution_set),
+                "solution_mask": _slice_batch_tensor(solution_mask),
+                "valid": prev_valid[active_indices].to(mask.dtype),
+                "done_mask": torch.zeros_like(done_mask[active_indices]),
+                "accumulated_log_probs": accumulated_log_probs[active_indices],
+                "log_prob_noise_by_index": (
+                    log_prob_noise_by_index[:, active_indices]
+                    if torch.is_tensor(log_prob_noise_by_index)
+                    else None
+                ),
+                "final_l1": (
+                    final_l1[active_indices] if torch.is_tensor(final_l1) else final_l1
+                ),
+            }
+            compact_next_state, compact_reward, _, compact_diffusion = self.step(
+                compact_state,
+                active_action,
+                t,
+                fast_rollout=False,
+                timing=None,
+            )
+            _timing_end(
+                timing, "env/compact_active_substep", compact_active_timer, mask.device
+            )
+
+            # Rebuild full-batch tensors with a padded no-op transition for rows that
+            # were already done before this step.
+            compact_merge_timer = _timing_start(timing, mask.device)
+            history_pad = torch.zeros(
+                batch_size, 1, history.shape[-1], device=history.device, dtype=history.dtype
+            )
+            history_latent_pad = torch.zeros(
+                batch_size,
+                1,
+                history_latent.shape[-1],
+                device=history_latent.device,
+                dtype=history_latent.dtype,
+            )
+            history_idx_pad = torch.full(
+                (batch_size, 1),
+                -1,
+                device=history_idx.device,
+                dtype=history_idx.dtype,
+            )
+            if history_mask is None:
+                base_history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+            else:
+                base_history_mask = history_mask.to(dtype=torch.bool)
+            history_mask_pad = torch.zeros(
+                batch_size, 1, device=base_history_mask.device, dtype=torch.bool
+            )
+
+            merged_history = torch.cat([history, history_pad], dim=1)
+            merged_history_latent = torch.cat([history_latent, history_latent_pad], dim=1)
+            merged_history_idx = torch.cat([history_idx, history_idx_pad], dim=1)
+            merged_history_mask = torch.cat([base_history_mask, history_mask_pad], dim=1)
+            merged_history[active_indices] = compact_next_state["history"]
+            merged_history_latent[active_indices] = compact_next_state["history_latent"]
+            merged_history_idx[active_indices] = compact_next_state["history_idx"]
+            merged_history_mask[active_indices] = compact_next_state["history_mask"].to(
+                dtype=torch.bool
+            )
+
+            merged_mask = mask.clone()
+            merged_mask[active_indices] = compact_next_state["mask"]
+
+            merged_valid = prev_valid.clone()
+            merged_valid[active_indices] = compact_next_state["valid"].to(torch.bool)
+
+            merged_done_mask = done_mask.clone()
+            merged_done_mask[active_indices] = compact_next_state["done_mask"].to(torch.bool)
+
+            merged_accum_log_probs = accumulated_log_probs.clone()
+            merged_accum_log_probs[active_indices] = compact_next_state[
+                "accumulated_log_probs"
+            ]
+
+            merged_solution_mask = solution_mask
+            compact_solution_mask = compact_next_state.get("solution_mask")
+            if (
+                torch.is_tensor(solution_mask)
+                and torch.is_tensor(compact_solution_mask)
+                and solution_mask.shape[1:] == compact_solution_mask.shape[1:]
+            ):
+                merged_solution_mask = solution_mask.clone()
+                merged_solution_mask[active_indices] = compact_solution_mask
+
+            merged_final_l1 = final_l1
+            compact_final_l1 = compact_next_state.get("final_l1")
+            if torch.is_tensor(compact_final_l1):
+                if (
+                    torch.is_tensor(final_l1)
+                    and final_l1.shape[0] == batch_size
+                ):
+                    merged_final_l1 = final_l1.clone()
+                else:
+                    merged_final_l1 = torch.zeros(
+                        batch_size,
+                        device=compact_final_l1.device,
+                        dtype=compact_final_l1.dtype,
+                    )
+                merged_final_l1[active_indices] = compact_final_l1
+            elif compact_final_l1 is not None and not torch.is_tensor(final_l1):
+                merged_final_l1 = compact_final_l1
+
+            reward = torch.zeros(
+                batch_size,
+                device=compact_reward.device,
+                dtype=compact_reward.dtype,
+            )
+            reward[active_indices] = compact_reward
+
+            merged_sample_var = None
+            compact_sample_var = compact_next_state.get("log_prob_sample_var")
+            if compact_sample_var is not None:
+                merged_sample_var = torch.zeros(
+                    batch_size,
+                    device=compact_sample_var.device,
+                    dtype=compact_sample_var.dtype,
+                )
+                merged_sample_var[active_indices] = compact_sample_var
+
+            merged_mean_var = None
+            compact_mean_var = compact_next_state.get("log_prob_mean_var")
+            if compact_mean_var is not None:
+                merged_mean_var = torch.zeros(
+                    batch_size,
+                    device=compact_mean_var.device,
+                    dtype=compact_mean_var.dtype,
+                )
+                merged_mean_var[active_indices] = compact_mean_var
+
+            diffusion_loss = None
+            if torch.is_tensor(compact_diffusion):
+                diffusion_loss = torch.zeros(
+                    batch_size,
+                    device=compact_diffusion.device,
+                    dtype=compact_diffusion.dtype,
+                )
+                diffusion_loss[active_indices] = compact_diffusion
+
+            done = bool(merged_done_mask.all() or t == self.seq_len - 1)
+            next_state = {
+                "history": merged_history,
+                "history_latent": merged_history_latent,
+                "history_idx": merged_history_idx,
+                "history_mask": merged_history_mask,
+                "mask": merged_mask,
+                "gt_image": state["gt_image"],
+                "gt": state["gt_image"],
+                "gt_patches": state["gt_patches"],
+                "condition": condition,
+                "gt_digits": gt_digits,
+                "given_mask": given_mask,
+                "kv_cache": None,
+                "solution_set": solution_set,
+                "solution_mask": merged_solution_mask,
+                "valid": merged_valid,
+                "done_mask": merged_done_mask,
+                "accumulated_log_probs": merged_accum_log_probs,
+                "log_prob_noise_by_index": log_prob_noise_by_index,
+                "log_prob_sample_var": merged_sample_var,
+                "log_prob_mean_var": merged_mean_var,
+                "final_l1": merged_final_l1,
+            }
+            self.mask = merged_mask
+            _timing_end(timing, "env/compact_merge", compact_merge_timer, mask.device)
+            _timing_end(timing, "env/step_total", step_timer, mask.device)
+            return next_state, reward, done, diffusion_loss
 
         # reward-mode flags (computed early to decide if we need a sampled patch)
         accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
@@ -579,6 +820,7 @@ class Environment():
             log_prob_target = target_patch.unsqueeze(1)
         if self.log_prob_reward and self.log_prob_reward_mode == "per_step":
             num_samples = int(self.log_prob_reward_num_samples)
+            decoder_forward_timer = _timing_start(timing, mask.device)
             decoder_out = self.generator.forward(
                 history_latent,
                 history_idx,
@@ -587,6 +829,9 @@ class Environment():
                 history_mask=history_mask,
                 causal=True,
                 cache=active_kv_cache,
+            )
+            _timing_end(
+                timing, "env/logprob_decoder_forward", decoder_forward_timer, mask.device
             )
             query_len = safe_query_idx.shape[1] if safe_query_idx.dim() > 1 else 1
             decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
@@ -597,6 +842,7 @@ class Environment():
                 else nullcontext()
             )
             # Optionally force fp32 for the flow/log-prob divergence block.
+            logprob_flow_timer = _timing_start(timing, mask.device)
             with disable_autocast:
                 working_dtype = (
                     torch.float32 if force_fp32_logprob else decoder_out_flat.dtype
@@ -706,7 +952,9 @@ class Environment():
                     sampled_patch = sampled_all[0]
                     sampled_patch_latent = self.generator.to_latent(sampled_patch)
                     log_prob = log_prob_all.mean(dim=0)
+            _timing_end(timing, "env/logprob_flow_block", logprob_flow_timer, mask.device)
         else:
+            generate_timer = _timing_start(timing, mask.device)
             sampled_patch, sampled_patch_latent = self.generator.generate(
                 history_latent,
                 history_idx,
@@ -715,6 +963,7 @@ class Environment():
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )
+            _timing_end(timing, "env/generator_generate", generate_timer, mask.device)
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)
         update_idx = flat_query_idx.unsqueeze(1)
@@ -733,6 +982,7 @@ class Environment():
 
 
         if self.diffusion_reward and self.diffusion_reward_mode == "per_step":
+            diffusion_timer = _timing_start(timing, mask.device)
             # compute diffusion model reward for the generated patch
             diffusion_loss = self.generator.train_step(
                 history_latent,
@@ -745,6 +995,7 @@ class Environment():
                 return_per_sample=True,
             )
             reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            _timing_end(timing, "env/diffusion_reward", diffusion_timer, mask.device)
         if self.log_prob_reward and log_prob is not None:
             log_prob_per_sample = log_prob.sum(dim=1)
             reward = reward + log_prob_per_sample * self.log_prob_reward_scale
@@ -756,6 +1007,7 @@ class Environment():
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
         # match the ground truth". In structural mode, validity means either
         # solvability ("solvable") or local row/col/box consistency ("local").
+        validity_timer = _timing_start(timing, mask.device)
         if solution_set_mode and digit_mode:
             raise ValueError(
                 "Solution-set validation cannot be combined with digit-accuracy rewards."
@@ -902,8 +1154,10 @@ class Environment():
                 reward = reward + done_by_invalid.float() * self.config.reward.negative_accuracy_penalty
         else:
             done_by_invalid = torch.zeros_like(done_mask)
+        _timing_end(timing, "env/validity_checks", validity_timer, mask.device)
 
         # update history
+        history_update_timer = _timing_start(timing, mask.device)
         if self.config.teacher_forcing:
             new_patch = target_patch.unsqueeze(1)
             # encode target patch to latent space
@@ -936,9 +1190,11 @@ class Environment():
 
         # zero out rewards for samples that were already finished before this step
         reward = torch.where(active_mask, reward, torch.zeros_like(reward))
+        _timing_end(timing, "env/history_update", history_update_timer, mask.device)
 
         done = bool(done_mask.all() or t == self.seq_len - 1)
         if done and sudoku_mode:
+            final_eval_timer = _timing_start(timing, mask.device)
             if solution_set_mode and solution_mask is not None:
                 final_valid = solution_mask.any(dim=1)
             else:
@@ -989,6 +1245,7 @@ class Environment():
             if self.config.reward.get("negative_accuracy_penalty", 0.0):
                 remaining_invalid = torch.logical_and(torch.logical_not(valid_bool), torch.logical_not(done_by_invalid))
                 reward = reward + remaining_invalid.float() * self.config.reward.negative_accuracy_penalty
+            _timing_end(timing, "env/final_sudoku_eval", final_eval_timer, mask.device)
 
         next_state = {
             'history': history,
@@ -1015,6 +1272,7 @@ class Environment():
         }
 
         self.mask = mask
+        _timing_end(timing, "env/step_total", step_timer, mask.device)
         return next_state, reward, done, diffusion_loss
     
     def rand_action(self):

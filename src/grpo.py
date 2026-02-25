@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
@@ -12,6 +13,32 @@ from torch import Tensor, nn
 from src.env import Environment
 from src.policy import PointerPlanner
 from src.evaluation.policy_eval import _compare_cache_vs_sequence_logprobs
+
+
+def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
+    if stats is None:
+        return
+    stats[key] = float(stats.get(key, 0.0) + float(value))
+
+
+def _timed_call(
+    fn: Callable[[], Any],
+    *,
+    device: torch.device,
+    stats: Optional[Dict[str, float]],
+    key: str,
+) -> Any:
+    if stats is None:
+        return fn()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device=device)
+    start = time.perf_counter()
+    out = fn()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device=device)
+    _add_timing(stats, key, time.perf_counter() - start)
+    return out
+
 
 def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> Tensor:
     """
@@ -279,6 +306,7 @@ def collect_episode(
     generator_amp_context: Callable[[], Any] | None = None,
     store_step_states: bool = True,
     fast_rollout: bool = False,
+    collect_timing: bool = False,
 ) -> Dict[str, Any]:
 
     # Reset environment
@@ -333,6 +361,7 @@ def collect_episode(
     valids: List[Tensor] = []
     log_prob_sample_vars: List[Tensor] = []
     log_prob_mean_vars: List[Tensor] = []
+    timing_stats: Dict[str, float] | None = {"rollout/steps": 0.0} if collect_timing else None
 
     given_mask = state.get("given_mask")
     if torch.is_tensor(given_mask) and given_mask.ndim == 2:
@@ -362,6 +391,13 @@ def collect_episode(
         if bool(done_mask.all()) and len(actions) > 0:
             break
         active_mask = ~done_mask
+        if timing_stats is not None:
+            _add_timing(timing_stats, "rollout/steps", 1.0)
+            _add_timing(
+                timing_stats,
+                "rollout/active_rows",
+                float(active_mask.to(torch.float32).sum().item()),
+            )
         policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
         if (not disable_policy_cache) and policy_cache is not None:
             prefix_rows = _prefix_history_rows(history_mask)
@@ -383,23 +419,49 @@ def collect_episode(
             conditions.append(condition.detach().clone())
 
         with policy_context_factory():
-            policy_out = policy(
-                history,
-                history_idx,
-                policy_mask,
-                condition,
-                cache=policy_cache,
+            policy_out = _timed_call(
+                lambda: policy(
+                    history,
+                    history_idx,
+                    policy_mask,
+                    condition,
+                    cache=policy_cache,
+                ),
+                device=device,
+                stats=timing_stats,
+                key="rollout/policy_forward",
             )
 
         if isinstance(policy_out, tuple):
             dist = policy_out[0]
         else:
             dist = policy_out
-        action = dist.sample()  # (B, dim_patch)
-        log_prob = dist.log_prob(action)  # (B,)
+        action = _timed_call(
+            lambda: dist.sample(),
+            device=device,
+            stats=timing_stats,
+            key="rollout/policy_sample",
+        )  # (B,)
+        log_prob = _timed_call(
+            lambda: dist.log_prob(action),
+            device=device,
+            stats=timing_stats,
+            key="rollout/policy_log_prob",
+        )  # (B,)
 
         with generator_context_factory():
-            next_state, reward, done, _ = env.step(state, action, t, fast_rollout=fast_rollout)
+            next_state, reward, done, _ = _timed_call(
+                lambda: env.step(
+                    state,
+                    action,
+                    t,
+                    fast_rollout=fast_rollout,
+                    timing=timing_stats,
+                ),
+                device=device,
+                stats=timing_stats,
+                key="rollout/env_step_total",
+            )
         step_log_prob_sample_var = next_state.get("log_prob_sample_var")
         if step_log_prob_sample_var is not None:
             log_prob_sample_vars.append(step_log_prob_sample_var.detach())
@@ -456,6 +518,8 @@ def collect_episode(
     accumulated_log_probs = state.get("accumulated_log_probs")
     if accumulated_log_probs is not None:
         trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
+    if timing_stats is not None:
+        trajectory["timing"] = timing_stats
     trajectory["start_t"] = start_t
     trajectory["start_t_per_sample"] = start_t_per_sample.detach().clone()
     diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")

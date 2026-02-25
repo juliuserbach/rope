@@ -493,7 +493,7 @@ def _run_policy_training(
         )
     prefill_mode = getattr(env, "prefill_mode", "sudoku")
     given_ratio_cfg = OmegaConf.select(cfg, "env.given_ratio", default=None)
-    if given_ratio_cfg is not None:
+    if given_ratio_cfg is not None and OmegaConf.is_config(given_ratio_cfg):
         given_ratio_cfg = OmegaConf.to_object(given_ratio_cfg)
     given_ratio_sampling = _normalize_given_ratio_sampling_mode(
         getattr(cfg.env, "given_ratio_sampling", "per_update")
@@ -806,6 +806,15 @@ def _run_policy_training(
         else log_interval
     )
     signal_noise_interval = max(1, signal_noise_interval)
+    rollout_timing_cfg = getattr(cfg.trainer, "rollout_timing", None)
+    rollout_timing_enabled = bool(
+        rollout_timing_cfg and rollout_timing_cfg.get("enabled", False)
+    )
+    rollout_timing_interval = (
+        max(1, int(rollout_timing_cfg.get("interval", log_interval)))
+        if rollout_timing_cfg is not None
+        else log_interval
+    )
     log_prob_logging_enabled = bool(getattr(env, "log_prob_reward", False))
     log_logprob_by_step = log_prob_logging_enabled and bool(
         cfg.trainer.get("log_logprob_by_step", False)
@@ -875,6 +884,7 @@ def _run_policy_training(
                     policy_amp_context=policy_amp_context,
                     generator_amp_context=generator_amp_context,
                     store_step_states=need_step_states,
+                    collect_timing=rollout_timing_enabled,
                 )
         greedy_rate_value = None
         if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
@@ -1041,6 +1051,47 @@ def _run_policy_training(
         else:
             collection_time = time.time() - tic
         print(f"[Timing] Episode collection took {collection_time:.3f}s")
+        rollout_timing_stats = trajectory.get("timing")
+        rollout_timing_metrics: Dict[str, float] = {}
+        if (
+            rollout_timing_enabled
+            and isinstance(rollout_timing_stats, dict)
+            and (
+                update_idx % rollout_timing_interval == 0
+                or update_idx == start_update
+            )
+        ):
+            steps_value = float(rollout_timing_stats.get("rollout/steps", 0.0))
+            active_rows_value = float(
+                rollout_timing_stats.get("rollout/active_rows", 0.0)
+            )
+            rollout_timing_metrics = {
+                f"rollout_timing/{key}": float(value)
+                for key, value in rollout_timing_stats.items()
+                if isinstance(value, (int, float))
+            }
+            if steps_value > 0.0:
+                rollout_timing_metrics[
+                    "rollout_timing/rollout_ms_per_step"
+                ] = 1000.0 * float(collection_time) / steps_value
+                if active_rows_value > 0.0:
+                    rollout_timing_metrics[
+                        "rollout_timing/rollout_ms_per_active_row"
+                    ] = (
+                        1000.0 * float(collection_time) / active_rows_value
+                    )
+            top_timing = sorted(
+                (
+                    (k, float(v))
+                    for k, v in rollout_timing_stats.items()
+                    if isinstance(v, (int, float)) and k != "rollout/steps"
+                ),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:6]
+            if top_timing and is_rank0(rank):
+                summary = " | ".join(f"{k}={v:.3f}s" for k, v in top_timing)
+                print(f"[Timing][Rollout Breakdown] {summary}")
 
         rewards = trajectory["rewards"]
         active_mask = trajectory.get("active")
@@ -1330,6 +1381,8 @@ def _run_policy_training(
             ),
             "running_return_mean": float(running_return_mean),
         }
+        if rollout_timing_metrics:
+            metrics.update(rollout_timing_metrics)
         given_ratio_logged = trajectory.get("given_ratio")
         if torch.is_tensor(given_ratio_logged) and given_ratio_logged.numel() > 0:
             given_ratio_logged = given_ratio_logged.to(dtype=torch.float32)
@@ -1503,6 +1556,8 @@ def _run_policy_training(
                 "timing/collection_time": collection_time,
                 "timing/update_time": update_time,
             }
+            if rollout_timing_metrics:
+                wandb_metrics.update(rollout_timing_metrics)
             if "cache_seq_logprob_abs_mean" in stats:
                 wandb_metrics["train/cache_seq_logprob_abs_mean"] = float(
                     stats["cache_seq_logprob_abs_mean"]
