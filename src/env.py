@@ -654,59 +654,34 @@ class Environment():
             # Rebuild full-batch tensors with a padded no-op transition for rows that
             # were already done before this step.
             compact_merge_timer = _timing_start(timing, mask.device)
+            history_pad = torch.zeros(
+                batch_size, 1, history.shape[-1], device=history.device, dtype=history.dtype
+            )
+            history_latent_pad = torch.zeros(
+                batch_size,
+                1,
+                history_latent.shape[-1],
+                device=history_latent.device,
+                dtype=history_latent.dtype,
+            )
+            history_idx_pad = torch.full(
+                (batch_size, 1),
+                -1,
+                device=history_idx.device,
+                dtype=history_idx.dtype,
+            )
             if history_mask is None:
                 base_history_mask = torch.ones_like(history_idx, dtype=torch.bool)
             else:
                 base_history_mask = history_mask.to(dtype=torch.bool)
-            compact_history = compact_next_state["history"]
-            target_history_len = int(compact_history.shape[1])
-            base_history_len = int(history.shape[1])
-            if target_history_len < base_history_len:
-                raise RuntimeError(
-                    "Compacted history length unexpectedly shrank "
-                    f"({target_history_len} < {base_history_len})."
-                )
-            pad_len = target_history_len - base_history_len
-            if pad_len > 0:
-                history_pad = torch.zeros(
-                    batch_size,
-                    pad_len,
-                    history.shape[-1],
-                    device=history.device,
-                    dtype=history.dtype,
-                )
-                history_latent_pad = torch.zeros(
-                    batch_size,
-                    pad_len,
-                    history_latent.shape[-1],
-                    device=history_latent.device,
-                    dtype=history_latent.dtype,
-                )
-                history_idx_pad = torch.full(
-                    (batch_size, pad_len),
-                    -1,
-                    device=history_idx.device,
-                    dtype=history_idx.dtype,
-                )
-                history_mask_pad = torch.zeros(
-                    batch_size,
-                    pad_len,
-                    device=base_history_mask.device,
-                    dtype=torch.bool,
-                )
-                merged_history = torch.cat([history, history_pad], dim=1)
-                merged_history_latent = torch.cat(
-                    [history_latent, history_latent_pad], dim=1
-                )
-                merged_history_idx = torch.cat([history_idx, history_idx_pad], dim=1)
-                merged_history_mask = torch.cat(
-                    [base_history_mask, history_mask_pad], dim=1
-                )
-            else:
-                merged_history = history.clone()
-                merged_history_latent = history_latent.clone()
-                merged_history_idx = history_idx.clone()
-                merged_history_mask = base_history_mask.clone()
+            history_mask_pad = torch.zeros(
+                batch_size, 1, device=base_history_mask.device, dtype=torch.bool
+            )
+
+            merged_history = torch.cat([history, history_pad], dim=1)
+            merged_history_latent = torch.cat([history_latent, history_latent_pad], dim=1)
+            merged_history_idx = torch.cat([history_idx, history_idx_pad], dim=1)
+            merged_history_mask = torch.cat([base_history_mask, history_mask_pad], dim=1)
             merged_history[active_indices] = compact_next_state["history"]
             merged_history_latent[active_indices] = compact_next_state["history_latent"]
             merged_history_idx[active_indices] = compact_next_state["history_idx"]
