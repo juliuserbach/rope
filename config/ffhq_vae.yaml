@@ -5,7 +5,7 @@ defaults:
   - optim: adamw
   - logging: wandb
   - env: base
-  - vae: island16
+  - vae: island16_ldmish_128chs
   - _self_
 
 run:

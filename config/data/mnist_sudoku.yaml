@@ -3,7 +3,6 @@ dataset: data.sudoku_dataloader.SimpleMnistSudokuDataset
 data_root: ${oc.env:SUDOKU_ROOT,data/sudoku_data/datasets/mnist_sudoku}
 latent: true
 given_numbers: 
-  - [0, 0]
   - [0, 26]
   - [27, 53]
   - [54, 80]

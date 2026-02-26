@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from src.combined_generator import CombinedGenerator
 from src.env import Environment
@@ -131,6 +133,10 @@ def evaluate_policy_metrics(
     if accuracy_ckpt and eval_loader is not None and given_sudoku_numbers:
         results["accuracy"] = {}
         results["accuracy_l1"] = {}
+        distributed_eval = (
+            dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        )
+        show_progress = not (distributed_eval and dist.get_rank() != 0)
         for given_numbers in given_sudoku_numbers:
             evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
                 classifier_path=str(accuracy_ckpt),
@@ -146,54 +152,63 @@ def evaluate_policy_metrics(
             valid_scores: list[torch.Tensor] = []
             l1_scores: list[torch.Tensor] = []
             max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
-            for batch_idx, batch in enumerate(eval_loader):
-                if batch_idx >= max_batches or processed >= num_eval_images:
-                    break
-                images, labels = batch
-                images = images.to(device=device, dtype=combo.dtype, non_blocking=True)
-                batch_size = images.size(0)
-                if batch_size == 0:
-                    continue
-                labels_tensor = None
-                if labels is not None and hasattr(labels, "to"):
-                    labels_tensor = labels.to(device=device, dtype=torch.long, non_blocking=True)
+            loader_len = len(eval_loader) if hasattr(eval_loader, "__len__") else None
+            total_batches = min(max_batches, loader_len) if loader_len is not None else max_batches
+            with tqdm(
+                total=total_batches,
+                desc=f"Policy eval accuracy ({given_numbers} givens)",
+                disable=not show_progress,
+            ) as progress_bar:
+                for batch_idx, batch in enumerate(eval_loader):
+                    if batch_idx >= max_batches or processed >= num_eval_images:
+                        break
+                    images, labels = batch
+                    images = images.to(device=device, dtype=combo.dtype, non_blocking=True)
+                    batch_size = images.size(0)
+                    if batch_size == 0:
+                        progress_bar.update(1)
+                        continue
+                    labels_tensor = None
+                    if labels is not None and hasattr(labels, "to"):
+                        labels_tensor = labels.to(device=device, dtype=torch.long, non_blocking=True)
 
-                initial_state, _ = build_prefill_state(
-                    combo,
-                    images=images,
-                    given_numbers=given_numbers,
-                    online_encoding=online_encoding,
-                    vae=vae,
-                    vae_scale_factor=vae_scale_factor,
-                    condition=labels_tensor,
-                )
-                generated, _, _, _ = combo.sample(
-                    batch_size=batch_size,
-                    greedy=greedy_sampling,
-                    initial_state=initial_state,
-                )
+                    initial_state, _ = build_prefill_state(
+                        combo,
+                        images=images,
+                        given_numbers=given_numbers,
+                        online_encoding=online_encoding,
+                        vae=vae,
+                        vae_scale_factor=vae_scale_factor,
+                        condition=labels_tensor,
+                    )
+                    generated, _, _, _ = combo.sample(
+                        batch_size=batch_size,
+                        greedy=greedy_sampling,
+                        initial_state=initial_state,
+                    )
 
-                if getattr(evaluator, "uses_latent_classifier", False):
-                    pred_digits = evaluator.classify_latents(generated)
-                else:
-                    if vae is None:
-                        raise ValueError("Pixel classifier requires a VAE to decode latents.")
-                    latents = generated
-                    scale = getattr(vae, "scale_factor", None)
-                    if scale is None:
-                        scale = vae_scale_factor if vae_scale_factor else None
-                    if scale is not None:
-                        latents = latents / scale
-                    decoded = vae.decode(latents)
-                    decoded = decoded.add(1).div(2).clamp(0, 1)
-                    pred_digits = evaluator.classify_digits(decoded)
-                valid, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
-                valid = valid.float()
-                valid_scores.append(valid)
-                l1_scores.append(l1.to(dtype=torch.float32))
-                processed += batch_size
-                if processed >= num_eval_images:
-                    break
+                    if getattr(evaluator, "uses_latent_classifier", False):
+                        pred_digits = evaluator.classify_latents(generated)
+                    else:
+                        if vae is None:
+                            raise ValueError("Pixel classifier requires a VAE to decode latents.")
+                        latents = generated
+                        scale = getattr(vae, "scale_factor", None)
+                        if scale is None:
+                            scale = vae_scale_factor if vae_scale_factor else None
+                        if scale is not None:
+                            latents = latents / scale
+                        decoded = vae.decode(latents)
+                        decoded = decoded.add(1).div(2).clamp(0, 1)
+                        pred_digits = evaluator.classify_digits(decoded)
+                    valid, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
+                    valid = valid.float()
+                    valid_scores.append(valid)
+                    l1_scores.append(l1.to(dtype=torch.float32))
+                    processed += batch_size
+                    progress_bar.update(1)
+                    if processed >= num_eval_images:
+                        break
 
             if valid_scores:
                 accuracy = (

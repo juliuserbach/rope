@@ -32,6 +32,10 @@ generator:
     enabled: true
     mean: 0.0
     std: 1.0
+  uncertainty_head:
+    enabled: false
+    logvar_min: -7.0
+    logvar_max: 7.0
   N_patches: ???
   patch_size: ${..patch_size}
   n_classes: ${..n_classes}

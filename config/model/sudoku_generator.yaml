@@ -32,5 +32,9 @@ generator:
     enabled: false
     mean: 0.0
     std: 1.0
+  uncertainty_head:
+    enabled: false
+    logvar_min: -7.0
+    logvar_max: 7.0
   use_class_conditioning: ${..use_class_conditioning}
   n_buffer_tokens: 0

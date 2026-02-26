@@ -7,3 +7,6 @@
 [submodule "external/rotary_embedding_torch"]
 	path = external/rotary_embedding_torch
 	url = git@github.com:lucidrains/rotary-embedding-torch.git
+[submodule "external/mar"]
+	path = external/mar
+	url = https://github.com/LTH14/mar.git

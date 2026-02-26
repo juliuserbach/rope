@@ -32,6 +32,8 @@ class VizResult:
     dataset_name: str
     out_dir: Path
     recon_path: Path
+    pca_path: Path | None
+    tsne_path: Path | None
     prior_path: Path | None
     num_images: int
     mode_psnr: float
@@ -42,7 +44,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Visualize VAE reconstructions for ImageNet and FFHQ. "
-            "Saves grids with columns: original | recon(mode) | recon(sample)."
+            "Saves recon grids with columns: original | recon(mode) | recon(sample), "
+            "plus latent RGB maps where PCA/t-SNE reduce channel dimension to 3."
         )
     )
     parser.add_argument("--imagenet-ckpt", type=Path, default=None)
@@ -52,6 +55,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/vae_viz"))
     parser.add_argument("--num-images", type=int, default=8)
     parser.add_argument("--num-prior-samples", type=int, default=8)
+    parser.add_argument(
+        "--tsne-perplexity",
+        type=float,
+        default=30.0,
+        help="Target t-SNE perplexity (auto-clamped based on num-images).",
+    )
+    parser.add_argument(
+        "--tsne-steps",
+        type=int,
+        default=750,
+        help="Number of optimization steps for t-SNE.",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument(
@@ -190,6 +205,129 @@ def _compute_psnr(recon: torch.Tensor, target: torch.Tensor) -> float:
     return float(psnr.mean().item())
 
 
+def _pca_nd(features: torch.Tensor, n_components: int) -> torch.Tensor:
+    if features.shape[0] < 2:
+        raise ValueError("Need at least 2 samples for PCA.")
+    if n_components <= 0:
+        raise ValueError("n_components must be > 0.")
+    q = min(int(n_components), int(features.shape[0]), int(features.shape[1]))
+    centered = features - features.mean(dim=0, keepdim=True)
+    _, _, v = torch.pca_lowrank(centered, q=q, center=False)
+    coords = centered @ v[:, :q]
+    if q < n_components:
+        pad = torch.zeros((coords.shape[0], n_components - q), dtype=coords.dtype)
+        coords = torch.cat([coords, pad], dim=1)
+    return coords
+
+
+def _pairwise_sq_dist(x: torch.Tensor) -> torch.Tensor:
+    x2 = (x * x).sum(dim=1, keepdim=True)
+    dist = x2 + x2.t() - (2.0 * (x @ x.t()))
+    return dist.clamp_min_(0.0)
+
+
+def _tsne_joint_probabilities(dist_sq: torch.Tensor, perplexity: float, max_iter: int = 50) -> torch.Tensor:
+    n = int(dist_sq.shape[0])
+    log_perp = float(torch.log(torch.tensor(float(perplexity))).item())
+    p_cond = torch.zeros((n, n), dtype=dist_sq.dtype)
+    inf = float("inf")
+
+    for i in range(n):
+        mask = torch.ones(n, dtype=torch.bool)
+        mask[i] = False
+        d = dist_sq[i, mask]
+        beta = 1.0
+        beta_min = -inf
+        beta_max = inf
+        this_p = torch.zeros_like(d)
+
+        for _ in range(max_iter):
+            this_p = torch.exp(-d * beta)
+            sum_p = this_p.sum()
+            if float(sum_p.item()) <= 0.0:
+                sum_p = torch.tensor(1.0e-12, dtype=d.dtype)
+            entropy = torch.log(sum_p) + beta * (d * this_p).sum() / sum_p
+            hdiff = float(entropy.item()) - log_perp
+            if abs(hdiff) < 1.0e-5:
+                break
+            if hdiff > 0.0:
+                beta_min = beta
+                beta = beta * 2.0 if beta_max == inf else 0.5 * (beta + beta_max)
+            else:
+                beta_max = beta
+                beta = beta * 0.5 if beta_min == -inf else 0.5 * (beta + beta_min)
+
+        this_p = this_p / torch.clamp(this_p.sum(), min=1.0e-12)
+        p_cond[i, mask] = this_p
+
+    p = (p_cond + p_cond.t()) / (2.0 * n)
+    return p.clamp_min_(1.0e-12)
+
+
+def _tsne_nd(
+    features: torch.Tensor,
+    *,
+    n_components: int,
+    perplexity: float,
+    steps: int,
+    seed: int,
+    early_exaggeration: float = 12.0,
+) -> torch.Tensor:
+    n = int(features.shape[0])
+    if n < 3:
+        raise ValueError("Need at least 3 samples for t-SNE.")
+    if steps <= 0:
+        raise ValueError("t-SNE steps must be > 0.")
+
+    x = features - features.mean(dim=0, keepdim=True)
+    x = x / torch.clamp(x.std(dim=0, keepdim=True), min=1.0e-6)
+
+    dist_sq = _pairwise_sq_dist(x)
+    effective_perp = float(min(max(2.0, perplexity), (n - 1) - 1.0e-3))
+    p = _tsne_joint_probabilities(dist_sq, perplexity=effective_perp)
+
+    generator = torch.Generator(device=x.device)
+    generator.manual_seed(int(seed))
+    if n_components <= 0:
+        raise ValueError("n_components must be > 0.")
+    y = 1.0e-4 * torch.randn((n, n_components), generator=generator, dtype=x.dtype)
+    velocity = torch.zeros_like(y)
+    gains = torch.ones_like(y)
+    lr = 200.0
+    exag_steps = min(250, steps // 2)
+
+    for step in range(steps):
+        y_sq = (y * y).sum(dim=1, keepdim=True)
+        num = 1.0 / torch.clamp(1.0 + y_sq + y_sq.t() - (2.0 * (y @ y.t())), min=1.0e-12)
+        num.fill_diagonal_(0.0)
+        q = num / torch.clamp(num.sum(), min=1.0e-12)
+        q = q.clamp_min(1.0e-12)
+
+        p_use = p * early_exaggeration if step < exag_steps else p
+        pq = (p_use - q) * num
+        grad = 4.0 * ((torch.diag(pq.sum(dim=1)) - pq) @ y)
+
+        momentum = 0.5 if step < 250 else 0.8
+        sign_change = grad.sign() != velocity.sign()
+        gains = torch.where(sign_change, gains + 0.2, gains * 0.8).clamp_min_(0.01)
+        velocity = (momentum * velocity) - (lr * gains * grad)
+        y = y + velocity
+        y = y - y.mean(dim=0, keepdim=True)
+
+    return y
+
+
+def _coords_to_unit_rgb(coords: torch.Tensor, h: int, w: int) -> torch.Tensor:
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise ValueError(f"Expected [N,3] coords, got {tuple(coords.shape)}")
+    mins = coords.min(dim=0, keepdim=True).values
+    maxs = coords.max(dim=0, keepdim=True).values
+    denom = (maxs - mins).clamp_min(1.0e-8)
+    unit = (coords - mins) / denom
+    rgb = unit.reshape(h, w, 3).permute(2, 0, 1).contiguous()
+    return rgb.clamp(0.0, 1.0)
+
+
 @torch.no_grad()
 def visualize_dataset(
     *,
@@ -203,6 +341,9 @@ def visualize_dataset(
     num_workers: int,
     num_images: int,
     num_prior_samples: int,
+    tsne_perplexity: float,
+    tsne_steps: int,
+    seed: int,
 ) -> VizResult:
     loader = _build_loader(cfg, split=split, batch_size=batch_size, num_workers=num_workers)
     vae = _build_vae(cfg, checkpoint_path=checkpoint_path, device=device)
@@ -232,6 +373,47 @@ def visualize_dataset(
     recon_path = out_dir / "recon_grid.png"
     save_image(recon_grid, recon_path, nrow=3)
 
+    pca_path: Path | None = None
+    tsne_path: Path | None = None
+    if latents_mode.ndim == 4:
+        b, c, h, w = latents_mode.shape
+        num_points = int(h * w)
+        pca_tiles: list[torch.Tensor] = []
+        tsne_tiles: list[torch.Tensor] = []
+        for idx in range(int(b)):
+            z = latents_mode[idx].detach().float().cpu()
+            points = z.permute(1, 2, 0).reshape(h * w, c)
+
+            if num_points >= 2:
+                pca_coords = _pca_nd(points, n_components=3)
+                pca_tiles.append(_coords_to_unit_rgb(pca_coords, int(h), int(w)))
+
+            if num_points >= 3:
+                tsne_coords = _tsne_nd(
+                    points,
+                    n_components=3,
+                    perplexity=float(tsne_perplexity),
+                    steps=int(tsne_steps),
+                    seed=int(seed) + idx,
+                )
+                tsne_tiles.append(_coords_to_unit_rgb(tsne_coords, int(h), int(w)))
+
+        if pca_tiles:
+            pca_path = out_dir / "latent_pca_rgb.png"
+            save_image(torch.stack(pca_tiles, dim=0), pca_path, nrow=min(4, int(b)))
+        else:
+            print(f"[Warn] Skipping PCA latent RGB maps for '{dataset_name}': need H*W >= 2.")
+        if tsne_tiles:
+            tsne_path = out_dir / "latent_tsne_rgb.png"
+            save_image(torch.stack(tsne_tiles, dim=0), tsne_path, nrow=min(4, int(b)))
+        else:
+            print(f"[Warn] Skipping t-SNE latent RGB maps for '{dataset_name}': need H*W >= 3.")
+    else:
+        print(
+            f"[Warn] Skipping PCA/t-SNE latent RGB maps for '{dataset_name}': "
+            f"expected latent shape [B,C,H,W], got {tuple(latents_mode.shape)}."
+        )
+
     prior_path: Path | None = None
     if num_prior_samples > 0:
         z_shape = tuple(latents_mode.shape[1:])
@@ -252,6 +434,8 @@ def visualize_dataset(
         dataset_name=dataset_name,
         out_dir=out_dir,
         recon_path=recon_path,
+        pca_path=pca_path,
+        tsne_path=tsne_path,
         prior_path=prior_path,
         num_images=int(images.shape[0]),
         mode_psnr=_compute_psnr(recon_mode, images),
@@ -267,6 +451,8 @@ def main() -> None:
         raise ValueError("--num-images must be > 0.")
     if args.batch_size < args.num_images:
         raise ValueError("--batch-size must be >= --num-images.")
+    if args.tsne_perplexity <= 0:
+        raise ValueError("--tsne-perplexity must be > 0.")
 
     _seed_everything(int(args.seed))
     device = _resolve_device(args.device)
@@ -294,6 +480,9 @@ def main() -> None:
             num_workers=int(args.num_workers),
             num_images=int(args.num_images),
             num_prior_samples=int(args.num_prior_samples),
+            tsne_perplexity=float(args.tsne_perplexity),
+            tsne_steps=int(args.tsne_steps),
+            seed=int(args.seed),
         )
         results.append(result)
 
@@ -304,6 +493,10 @@ def main() -> None:
             f"PSNR(mode)={res.mode_psnr:.2f} dB, PSNR(sample)={res.sample_psnr:.2f} dB"
         )
         print(f"  recon: {res.recon_path}")
+        if res.pca_path is not None:
+            print(f"  pca: {res.pca_path}")
+        if res.tsne_path is not None:
+            print(f"  tsne: {res.tsne_path}")
         if res.prior_path is not None:
             print(f"  prior: {res.prior_path}")
 
