@@ -208,9 +208,11 @@ def compute_signal_noise_diagnostics(
                 continue
             selected_actions: List[int] = []
             if include_policy_action:
-                policy_action = int(actions_step[b].item())
-                if mask_b[policy_action]:
-                    selected_actions.append(policy_action)
+                policy_actions = actions_step[b].reshape(-1).tolist()
+                for policy_action in policy_actions:
+                    action_int = int(policy_action)
+                    if action_int >= 0 and mask_b[action_int]:
+                        selected_actions.append(action_int)
             remaining = max(0, num_actions - len(selected_actions))
             if remaining > 0:
                 candidates = candidate_indices.tolist()
@@ -638,11 +640,19 @@ def grpo_update(
     *,
     policy_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, float]:
-    actions: Tensor = trajectory["actions"]  # (T, B)
+    actions: Tensor = trajectory["actions"]  # (T, B) or (T, B, K)
     old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
     masks: List[Tensor] = trajectory["masks"]
 
-    T, batch_size = actions.shape
+    if actions.ndim == 2:
+        T, batch_size = actions.shape
+        multi_action = False
+        action_k = 1
+    elif actions.ndim == 3:
+        T, batch_size, action_k = actions.shape
+        multi_action = True
+    else:
+        raise ValueError("trajectory['actions'] must have shape (T,B) or (T,B,K).")
     device = actions.device
 
     candidate_masks = torch.stack(masks, dim=0).to(device=device, dtype=torch.bool)
@@ -657,7 +667,7 @@ def grpo_update(
 
     active_mask_tensor: Tensor = trajectory.get("active")
     if active_mask_tensor is None:
-        active_mask = torch.ones_like(actions, dtype=torch.bool, device=device)
+        active_mask = torch.ones((T, batch_size), dtype=torch.bool, device=device)
     else:
         active_mask = active_mask_tensor.to(device=device, dtype=torch.bool)
 
@@ -732,15 +742,17 @@ def grpo_update(
                     condition,
                     history_mask=history_mask_full,
                 )
-            if logits_seq.ndim != 3:
-                raise ValueError("sequence_logits must return (B, T, N) logits.")
+            if logits_seq.ndim not in {3, 4}:
+                raise ValueError("sequence_logits must return (B, T, N) or (B, T, K, N) logits.")
             if logits_seq.shape[1] < T:
                 raise ValueError(
                     "Sequence logits shorter than action sequence; check history length."
                 )
             if logits_seq.shape[1] > T:
                 logits_seq = logits_seq[:, -T:]
-            return logits_seq.transpose(0, 1)  # (T, B, N)
+            if logits_seq.ndim == 3:
+                return logits_seq.transpose(0, 1)  # (T, B, N)
+            return logits_seq.permute(1, 0, 2, 3)  # (T, B, K, N)
 
         cache = init_kv_cache() if callable(init_kv_cache) else None
         logits_steps: List[Tensor] = []
@@ -768,9 +780,8 @@ def grpo_update(
             )
             dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
             logits_steps.append(dist.logits)
-        return torch.stack(logits_steps, dim=0)  # (T, B, N)
+        return torch.stack(logits_steps, dim=0)  # (T, B, N) or (T, B, K, N)
 
-    actions_flat = actions.reshape(-1)
     old_log_flat = old_log_probs.reshape(-1).detach()
     adv_flat = advantages.reshape(-1).detach()
     active_mask_flat = active_mask.reshape(-1)
@@ -792,6 +803,65 @@ def grpo_update(
     updates_done = 0
     context_factory = policy_amp_context or nullcontext
 
+    def _joint_logprob_entropy_k(
+        logits_k: Tensor, actions_k: Tensor, base_mask: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """
+        Compute per-step joint log-prob and entropy terms for K no-replacement heads.
+        logits_k: (T, B, K, N), actions_k: (T, B, K), base_mask: (T, B, N)
+        """
+        if logits_k.ndim != 4:
+            raise ValueError("Expected logits_k shape (T, B, K, N).")
+        if actions_k.ndim != 3:
+            raise ValueError("Expected actions_k shape (T, B, K).")
+        if base_mask.ndim != 3:
+            raise ValueError("Expected base_mask shape (T, B, N).")
+        if logits_k.shape[:3] != actions_k.shape:
+            raise ValueError("logits_k/action_k shape mismatch.")
+        if logits_k.shape[0] != base_mask.shape[0] or logits_k.shape[1] != base_mask.shape[1]:
+            raise ValueError("logits_k/base_mask shape mismatch.")
+        if logits_k.shape[3] != base_mask.shape[2]:
+            raise ValueError("Action dimension mismatch between logits and candidate mask.")
+
+        mask_fill = torch.finfo(logits_k.dtype).min
+        avail = base_mask.clone()
+        joint_logprob = torch.zeros(logits_k.shape[:2], device=logits_k.device, dtype=logits_k.dtype)
+        entropy_raw = torch.zeros_like(joint_logprob)
+        entropy_norm = torch.zeros_like(joint_logprob)
+        entropy_mask = torch.zeros_like(joint_logprob, dtype=torch.bool)
+
+        for head in range(logits_k.shape[2]):
+            logits_h = logits_k[:, :, head, :].masked_fill(~avail, mask_fill)
+            log_probs_h = torch.log_softmax(logits_h, dim=-1)
+            probs_h = log_probs_h.exp()
+            actions_h = actions_k[:, :, head]
+            has_avail = avail.any(dim=-1)
+            valid_h = has_avail & (actions_h >= 0)
+            safe_actions_h = actions_h.clamp(min=0, max=logits_k.shape[-1] - 1)
+
+            picked_h = log_probs_h.gather(-1, safe_actions_h.unsqueeze(-1)).squeeze(-1)
+            joint_logprob = joint_logprob + torch.where(
+                valid_h, picked_h, torch.zeros_like(picked_h)
+            )
+
+            entropy_h = -(probs_h * log_probs_h).sum(dim=-1)
+            n_valid_h = avail.sum(dim=-1).to(dtype=entropy_h.dtype)
+            entropy_h_norm = entropy_h / n_valid_h.log().clamp_min(1e-8)
+            entropy_raw = entropy_raw + torch.where(
+                valid_h, entropy_h, torch.zeros_like(entropy_h)
+            )
+            entropy_norm = entropy_norm + torch.where(
+                valid_h, entropy_h_norm, torch.zeros_like(entropy_h_norm)
+            )
+            entropy_mask = entropy_mask | (valid_h & (n_valid_h > 1))
+
+            chosen_mask = torch.zeros_like(avail)
+            chosen_mask.scatter_(2, safe_actions_h.unsqueeze(-1), True)
+            chosen_mask = chosen_mask & valid_h.unsqueeze(-1)
+            avail = avail & (~chosen_mask)
+
+        return joint_logprob, entropy_raw, entropy_norm, entropy_mask
+
     for step_idx in range(num_grpo_steps):
         with context_factory():
             logits = compute_logits()
@@ -799,36 +869,47 @@ def grpo_update(
         if logits.shape[0] != candidate_masks.shape[0]:
             raise ValueError("Candidate masks do not align with sequence logits.")
 
-        mask_fill = torch.finfo(logits.dtype).min
-        logits = logits.masked_fill(~candidate_masks, mask_fill)
-
-        logits_flat = logits.reshape(-1, logits.shape[-1])
-        log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
-
-        if debug_cache_compare and step_idx == 0:
-            log_probs_raw = torch.log_softmax(logits, dim=-1)
-            stats.update(
-                _compare_cache_vs_sequence_logprobs(
-                    policy,
-                    trajectory,
-                    log_probs_raw,
-                    actions,
-                    active_mask,
-                    condition,
-                    candidate_masks,
-                    max_steps=debug_steps,
-                    max_batch=debug_batch,
-                )
+        if multi_action:
+            if logits.ndim != 4:
+                raise ValueError("For multi-action updates, expected logits with shape (T, B, K, N).")
+            if logits.shape[2] != action_k:
+                raise ValueError("Policy logits K dimension does not match action tensor K.")
+            logprob_all, entropy_all, entropy_norm, entropy_mask = _joint_logprob_entropy_k(
+                logits_k=logits,
+                actions_k=actions.long(),
+                base_mask=candidate_masks,
             )
-        logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
-        entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
-        entropy_all = entropy_all.view(logits.shape[0], logits.shape[1])
-        n_valid = candidate_masks.sum(dim=-1).to(dtype=entropy_all.dtype)
-        norm = n_valid.log().clamp_min(1e-8)
-        entropy_norm = entropy_all / norm
-        entropy_mask = active_mask & (n_valid > 1)
+            logprob = logprob_all.reshape(-1)[active_mask_flat]
+        else:
+            mask_fill = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(~candidate_masks, mask_fill)
+            logits_flat = logits.reshape(-1, logits.shape[-1])
+            log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
 
-        logprob = logprob_all[active_mask_flat]
+            if debug_cache_compare and step_idx == 0:
+                log_probs_raw = torch.log_softmax(logits, dim=-1)
+                stats.update(
+                    _compare_cache_vs_sequence_logprobs(
+                        policy,
+                        trajectory,
+                        log_probs_raw,
+                        actions,
+                        active_mask,
+                        condition,
+                        candidate_masks,
+                        max_steps=debug_steps,
+                        max_batch=debug_batch,
+                    )
+                )
+            actions_flat = actions.reshape(-1)
+            logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
+            entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
+            entropy_all = entropy_all.view(logits.shape[0], logits.shape[1])
+            n_valid = candidate_masks.sum(dim=-1).to(dtype=entropy_all.dtype)
+            norm = n_valid.log().clamp_min(1e-8)
+            entropy_norm = entropy_all / norm
+            entropy_mask = active_mask & (n_valid > 1)
+            logprob = logprob_all[active_mask_flat]
 
         ratio = torch.exp(logprob - old_log)
         clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)

@@ -517,17 +517,20 @@ class Environment():
 
         batch_size = mask.shape[0]
         batch_indices = torch.arange(batch_size, device=mask.device)
-        flat_query_idx = safe_query_idx.squeeze(-1)
-        if flat_query_idx.ndim == 0:
-            flat_query_idx = flat_query_idx.unsqueeze(0)
+        query_len = safe_query_idx.shape[1]
+        flat_query_idx = safe_query_idx[:, 0]
         target_patches = state['gt_patches']
-        target_patch = target_patches[batch_indices, flat_query_idx]
+        target_patch = torch.gather(
+            target_patches,
+            dim=1,
+            index=safe_query_idx.unsqueeze(-1).expand(-1, -1, target_patches.shape[-1]),
+        )
 
         if fast_rollout:
             fast_rollout_timer = _timing_start(timing, mask.device)
             # Fast teacher-forced rollout: skip generator/log-prob/reward computation.
             flat_query_idx = flat_query_idx.to(device=mask.device)
-            update_idx = flat_query_idx.unsqueeze(1)
+            update_idx = safe_query_idx
             current_vals = mask.gather(1, update_idx)
             updated_vals = torch.where(
                 active_mask.unsqueeze(1),
@@ -536,7 +539,7 @@ class Environment():
             )
             mask.scatter_(1, update_idx, updated_vals)
 
-            new_patch = target_patch.unsqueeze(1)
+            new_patch = target_patch
             target_latent_patch = self.generator.to_latent(new_patch)
             active_patch_mask = active_mask.view(batch_size, 1, 1)
             new_patch = torch.where(
@@ -556,9 +559,14 @@ class Environment():
             )
             history_idx = torch.cat([history_idx, appended_idx], dim=1)
             if history_mask is None:
-                history_mask = torch.ones_like(history_idx, dtype=torch.bool)
+                history_mask = torch.ones(
+                    history_idx.shape[0],
+                    history_idx.shape[1] - query_len,
+                    device=history_idx.device,
+                    dtype=torch.bool,
+                )
             history_mask = torch.cat(
-                [history_mask, active_mask.view(batch_size, 1)], dim=1
+                [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
             )
 
             done_by_horizon = mask.sum(dim=1) == 0
@@ -654,18 +662,21 @@ class Environment():
             # Rebuild full-batch tensors with a padded no-op transition for rows that
             # were already done before this step.
             compact_merge_timer = _timing_start(timing, mask.device)
+            step_growth = compact_next_state["history"].shape[1] - history[active_indices].shape[1]
+            if step_growth < 1:
+                raise ValueError("Expected compact step to append at least one history entry.")
             history_pad = torch.zeros(
-                batch_size, 1, history.shape[-1], device=history.device, dtype=history.dtype
+                batch_size, step_growth, history.shape[-1], device=history.device, dtype=history.dtype
             )
             history_latent_pad = torch.zeros(
                 batch_size,
-                1,
+                step_growth,
                 history_latent.shape[-1],
                 device=history_latent.device,
                 dtype=history_latent.dtype,
             )
             history_idx_pad = torch.full(
-                (batch_size, 1),
+                (batch_size, step_growth),
                 -1,
                 device=history_idx.device,
                 dtype=history_idx.dtype,
@@ -675,7 +686,7 @@ class Environment():
             else:
                 base_history_mask = history_mask.to(dtype=torch.bool)
             history_mask_pad = torch.zeros(
-                batch_size, 1, device=base_history_mask.device, dtype=torch.bool
+                batch_size, step_growth, device=base_history_mask.device, dtype=torch.bool
             )
 
             merged_history = torch.cat([history, history_pad], dim=1)
@@ -817,7 +828,7 @@ class Environment():
         log_prob_sample_var = None
         log_prob_mean_var = None
         if self.log_prob_reward_target == "ground_truth":
-            log_prob_target = target_patch.unsqueeze(1)
+            log_prob_target = target_patch
         if self.log_prob_reward and self.log_prob_reward_mode == "per_step":
             num_samples = int(self.log_prob_reward_num_samples)
             decoder_forward_timer = _timing_start(timing, mask.device)
@@ -833,7 +844,7 @@ class Environment():
             _timing_end(
                 timing, "env/logprob_decoder_forward", decoder_forward_timer, mask.device
             )
-            query_len = safe_query_idx.shape[1] if safe_query_idx.dim() > 1 else 1
+            query_len = safe_query_idx.shape[1]
             decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
             force_fp32_logprob = self.log_prob_reward_precision == "fp32"
             disable_autocast = (
@@ -903,10 +914,7 @@ class Environment():
                             raise ValueError("log_prob_noise_by_index sequence length mismatch.")
                         if log_prob_noise_by_index.shape[3] != self.generator.dim_patch:
                             raise ValueError("log_prob_noise_by_index patch dimension mismatch.")
-                        if safe_query_idx.dim() == 1:
-                            query_idx_tensor = safe_query_idx.unsqueeze(1)
-                        else:
-                            query_idx_tensor = safe_query_idx
+                        query_idx_tensor = safe_query_idx
                         index = query_idx_tensor.unsqueeze(0).unsqueeze(-1).expand(
                             num_samples,
                             batch_size,
@@ -966,7 +974,7 @@ class Environment():
             _timing_end(timing, "env/generator_generate", generate_timer, mask.device)
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)
-        update_idx = flat_query_idx.unsqueeze(1)
+        update_idx = safe_query_idx
         current_vals = mask.gather(1, update_idx)
         updated_vals = torch.where(
             active_mask.unsqueeze(1),
@@ -976,7 +984,7 @@ class Environment():
         mask.scatter_(1, update_idx, updated_vals)
 
         # per-step reward kept per sample (B,)
-        predicted_patch = sampled_patch.squeeze(1)
+        predicted_patch = sampled_patch
         reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
         diffusion_loss = None
 
@@ -989,7 +997,7 @@ class Environment():
                 history_idx,
                 safe_query_idx,
                 condition=condition,
-                target=target_patch.unsqueeze(1),
+                target=target_patch,
                 history_mask=history_mask,
                 deterministic_loss=True,
                 return_per_sample=True,
@@ -1002,6 +1010,18 @@ class Environment():
             # accumulate log probs for diagnostics (only for active samples)
             accumulated_log_probs = accumulated_log_probs + torch.where(
                 active_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+            )
+
+        if query_len > 1 and (
+            needs_digit_check
+            or needs_structural_check
+            or self.terminate_on_invalid
+            or positive_accuracy_reward
+            or positive_digit_accuracy_reward
+            or self.config.reward.get("negative_accuracy_penalty", 0.0)
+        ):
+            raise NotImplementedError(
+                "K-action policy mode currently supports log-prob and diffusion rewards only."
             )
 
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
@@ -1159,7 +1179,7 @@ class Environment():
         # update history
         history_update_timer = _timing_start(timing, mask.device)
         if self.config.teacher_forcing:
-            new_patch = target_patch.unsqueeze(1)
+            new_patch = target_patch
             # encode target patch to latent space
             target_latent_patch = self.generator.to_latent(new_patch)
         else:
@@ -1178,8 +1198,15 @@ class Environment():
         )
         history_idx = torch.cat([history_idx, appended_idx], dim=1)
         if history_mask is None:
-            history_mask = torch.ones_like(history_idx, dtype=torch.bool)
-        history_mask = torch.cat([history_mask, active_mask.view(batch_size, 1)], dim=1)
+            history_mask = torch.ones(
+                history_idx.shape[0],
+                history_idx.shape[1] - query_len,
+                device=history_idx.device,
+                dtype=torch.bool,
+            )
+        history_mask = torch.cat(
+            [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
+        )
 
         # once invalid, remain invalid
         valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)

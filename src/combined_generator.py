@@ -247,10 +247,16 @@ class CombinedGenerator(torch.nn.Module):
             distribution, _ = planner_out  # type: ignore[misc]
 
         if greedy:
-            indices = torch.argmax(distribution.probs, dim=-1, keepdim=True)
+            if hasattr(distribution, "greedy_sample"):
+                indices = distribution.greedy_sample()
+            else:
+                indices = torch.argmax(distribution.probs, dim=-1, keepdim=True)
         else:
             sampled = distribution.sample()
-            indices = sampled.unsqueeze(-1)
+            if sampled.ndim == 1:
+                indices = sampled.unsqueeze(-1)
+            else:
+                indices = sampled
 
         generator_kwargs = dict(
             history=history_latent,
@@ -281,10 +287,12 @@ class CombinedGenerator(torch.nn.Module):
         new_history_idx = torch.cat([history_idx, indices.long()], dim=1)
 
         # update mask: set selected indices to False
-        batch_range = torch.arange(indices.shape[0], device=indices.device)
-        flat_idx = indices.squeeze(-1)
         new_mask = mask.clone()
-        new_mask[batch_range, flat_idx] = False
+        new_mask.scatter_(
+            1,
+            indices.long(),
+            torch.zeros_like(indices, dtype=new_mask.dtype),
+        )
 
         new_state = (new_history, new_history_latent, new_history_idx, new_mask, condition)
         step = (indices, patches, distribution)

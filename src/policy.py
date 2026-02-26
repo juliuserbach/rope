@@ -21,6 +21,103 @@ from x_transformers.attend import Intermediates
 from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
 
+class SequentialMaskedKDistribution:
+    """
+    Multi-head categorical sampler with no-replacement masking across heads.
+    """
+
+    def __init__(self, logits: torch.Tensor, candidate_mask: torch.Tensor):
+        if logits.ndim != 3:
+            raise ValueError("Expected logits with shape (B, K, N).")
+        if candidate_mask.ndim != 2:
+            raise ValueError("Expected candidate_mask with shape (B, N).")
+        if logits.shape[0] != candidate_mask.shape[0] or logits.shape[2] != candidate_mask.shape[1]:
+            raise ValueError("logits and candidate_mask dimensions do not match.")
+        self.logits = logits
+        self.candidate_mask = candidate_mask.to(dtype=torch.bool, device=logits.device)
+        if not torch.all(self.candidate_mask.any(dim=1)):
+            raise RuntimeError("SequentialMaskedKDistribution requires at least one candidate per row.")
+
+    @property
+    def probs(self) -> torch.Tensor:
+        mask_fill = torch.finfo(self.logits.dtype).min
+        masked_logits = self.logits.masked_fill(~self.candidate_mask.unsqueeze(1), mask_fill)
+        return torch.softmax(masked_logits, dim=-1)
+
+    def _sample_impl(self, greedy: bool) -> torch.Tensor:
+        batch_size, k_heads, _ = self.logits.shape
+        avail = self.candidate_mask.clone()
+        actions = torch.full((batch_size, k_heads), -1, device=self.logits.device, dtype=torch.long)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            valid = avail.any(dim=1)
+            if not bool(valid.any()):
+                break
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            if greedy:
+                selected = masked_logits.argmax(dim=-1)
+            else:
+                selected = Categorical(logits=masked_logits).sample()
+            actions[valid, head] = selected[valid]
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, selected.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return actions
+
+    def sample(self) -> torch.Tensor:
+        return self._sample_impl(greedy=False)
+
+    def greedy_sample(self) -> torch.Tensor:
+        return self._sample_impl(greedy=True)
+
+    def log_prob(self, actions: torch.Tensor) -> torch.Tensor:
+        if actions.ndim != 2:
+            raise ValueError("Expected actions with shape (B, K).")
+        batch_size, k_heads = actions.shape
+        if batch_size != self.logits.shape[0] or k_heads != self.logits.shape[1]:
+            raise ValueError("Action shape does not match distribution shape.")
+        avail = self.candidate_mask.clone()
+        joint_log_prob = torch.zeros(batch_size, device=self.logits.device, dtype=self.logits.dtype)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            has_avail = avail.any(dim=1)
+            action_h = actions[:, head]
+            valid = has_avail & (action_h >= 0)
+            if not bool(valid.any()):
+                continue
+            safe_action = action_h.clamp(min=0, max=self.logits.shape[2] - 1)
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            log_probs = torch.log_softmax(masked_logits, dim=-1)
+            picked = log_probs.gather(1, safe_action.unsqueeze(-1)).squeeze(-1)
+            joint_log_prob = joint_log_prob + torch.where(valid, picked, torch.zeros_like(picked))
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, safe_action.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return joint_log_prob
+
+    def entropy(self) -> torch.Tensor:
+        batch_size, k_heads, _ = self.logits.shape
+        avail = self.candidate_mask.clone()
+        entropy_sum = torch.zeros(batch_size, device=self.logits.device, dtype=self.logits.dtype)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            valid = avail.any(dim=1)
+            if not bool(valid.any()):
+                break
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            log_probs = torch.log_softmax(masked_logits, dim=-1)
+            probs = torch.exp(log_probs)
+            ent = -(probs * log_probs).sum(dim=-1)
+            entropy_sum = entropy_sum + torch.where(valid, ent, torch.zeros_like(ent))
+            greedy_choice = masked_logits.argmax(dim=-1)
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, greedy_choice.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return entropy_sum
+
 
 class PointerPolicy(nn.Module):
     def __init__(self, d=256, N_patches=None, use_value_head: bool = False):
@@ -731,8 +828,8 @@ class CausalOrderPlanner(nn.Module):
         return_sequence_logits: bool = False,
         **_: Any,
     ) -> (
-        Tuple[Categorical, torch.Tensor]
-        | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]
+        Tuple[Categorical | SequentialMaskedKDistribution, torch.Tensor]
+        | Tuple[Categorical | SequentialMaskedKDistribution, torch.Tensor, PointerAttentionSnapshot]
         | torch.Tensor
     ):
         device = history.device
@@ -1024,11 +1121,15 @@ class BidirectionalPlanner(nn.Module):
         positional_embedding: str = "sinusoidal",
         output_head: str = "linear",
         use_class_conditioning: bool = True,
+        action_k: int = 1,
     ) -> None:
         super().__init__()
         self.dim_model = int(pointer_d)
         self.num_patches = int(N_patches)
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.action_k = int(action_k)
+        if self.action_k < 1:
+            raise ValueError("action_k must be >= 1.")
         self.n_prefix_tokens = 1  # [CLS]-like state token
         self.n_condition_tokens = 1 if self.use_class_conditioning else 0
 
@@ -1058,10 +1159,13 @@ class BidirectionalPlanner(nn.Module):
         if head_type not in {"dot", "linear"}:
             raise ValueError("output_head must be 'dot' or 'linear'.")
         self.output_head = head_type
+        if self.action_k > 1 and self.output_head != "linear":
+            raise ValueError("action_k > 1 currently requires output_head='linear'.")
         if self.output_head == "linear":
             norm_layer = getattr(nn, "RMSNorm", nn.LayerNorm)
             self.head_norm = norm_layer(self.dim_model)
-            self.head = nn.Linear(self.dim_model, self.num_patches)
+            out_dim = self.num_patches if self.action_k == 1 else self.action_k * self.num_patches
+            self.head = nn.Linear(self.dim_model, out_dim)
         else:
             self.register_module("head_norm", None)
             self.register_module("head", None)
@@ -1094,7 +1198,10 @@ class BidirectionalPlanner(nn.Module):
             assert self.head_norm is not None
             assert self.head is not None
             normed = self.head_norm(hidden)
-            return self.head(normed)
+            logits = self.head(normed)
+            if self.action_k == 1:
+                return logits
+            return logits.view(*logits.shape[:-1], self.action_k, self.num_patches)
         if self.positional_embedding == "learned":
             pos_all = self.position_map
         else:
@@ -1227,10 +1334,12 @@ class BidirectionalPlanner(nn.Module):
         )
 
         logits = self._apply_head(state_hidden)
-        mask_fill = torch.finfo(logits.dtype).min
-        logits = logits.masked_fill(~candidate_mask, mask_fill)
-
-        dist = Categorical(logits=logits)
+        if self.action_k == 1:
+            mask_fill = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(~candidate_mask, mask_fill)
+            dist: Categorical | SequentialMaskedKDistribution = Categorical(logits=logits)
+        else:
+            dist = SequentialMaskedKDistribution(logits=logits, candidate_mask=candidate_mask)
         value = logits.new_zeros(B)
 
         if return_attn:
@@ -1262,7 +1371,9 @@ class BidirectionalPlanner(nn.Module):
         """
         B, L = history.shape[0], history.shape[1]
         if L == 0:
-            return history.new_empty(B, 0, self.num_patches)
+            if self.action_k == 1:
+                return history.new_empty(B, 0, self.num_patches)
+            return history.new_empty(B, 0, self.action_k, self.num_patches)
 
         if history_mask is None:
             history_mask = history_idx >= 0
