@@ -50,8 +50,8 @@ def evaluate(
     total_examples = 0
 
     for images, labels in loader:
-        images = images.to(device)
-        labels = labels.to(device=device, dtype=torch.long)
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device=device, dtype=torch.long, non_blocking=True)
         per_example = _flow_matching_batch_loss(model, images, labels)
         total_loss += per_example.sum().item()
         total_examples += per_example.numel()
@@ -137,6 +137,18 @@ def main(cfg: DictConfig) -> None:
 
     samples_dir = Path(cfg.run.output_dir) / "eval_samples"
     num_eval_images = int(getattr(cfg.trainer, "num_eval_samples", 4))
+    eval_interval_value = getattr(cfg.trainer, "eval_interval", 0)
+    eval_interval = int(eval_interval_value)
+    if eval_interval <= 0:
+        eval_interval = None
+
+    log_img_interval_value = getattr(cfg.trainer, "log_img_interval", None)
+    if log_img_interval_value is None:
+        log_img_interval = eval_interval
+    else:
+        log_img_interval = int(log_img_interval_value)
+        if log_img_interval <= 0:
+            log_img_interval = None
 
     dit_hidden_size = int(model_cfg.dit_hidden_size)
     dit_depth = int(model_cfg.dit_depth)
@@ -202,6 +214,9 @@ def main(cfg: DictConfig) -> None:
                 sampler = sampler_cfg
             cfg_dict["sampler"] = sampler
             shuffle = False
+        if num_workers > 0:
+            cfg_dict.setdefault("persistent_workers", True)
+            cfg_dict.setdefault("prefetch_factor", 2)
 
         return DataLoader(
             dataset,
@@ -307,8 +322,8 @@ def main(cfg: DictConfig) -> None:
             train_iter = iter(train_loader)
             images, labels = next(train_iter)
 
-        images = images.to(device)
-        labels = labels.to(device=device, dtype=torch.long)
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device=device, dtype=torch.long, non_blocking=True)
 
         per_example_loss = _flow_matching_batch_loss(model, images, labels)
         loss = per_example_loss.mean()
@@ -320,7 +335,16 @@ def main(cfg: DictConfig) -> None:
         if global_step % cfg.trainer.log_interval == 0:
             print(f"Step {global_step}: train_loss = {loss.item():.6f}")
 
-        if global_step % cfg.trainer.eval_interval == 0:
+        should_eval = eval_interval is not None and global_step % eval_interval == 0
+        should_log_images = (
+            num_eval_images > 0
+            and log_img_interval is not None
+            and global_step % log_img_interval == 0
+        )
+        logged_images_this_step = False
+
+        if should_eval:
+            logged_images_this_step = True
             val_loss = evaluate(model, val_loader, device)
             print(f"[Eval] Step {global_step}: val_loss = {val_loss:.6f}")
             if num_eval_images > 0:
@@ -334,6 +358,18 @@ def main(cfg: DictConfig) -> None:
                     save_dir=samples_dir,
                     num_images=num_eval_images,
                 )
+
+        if should_log_images and not logged_images_this_step:
+            log_eval_samples(
+                global_step=global_step,
+                model=model,
+                device=device,
+                img_size=img_size,
+                num_classes=num_classes,
+                num_steps=num_flow_steps,
+                save_dir=samples_dir,
+                num_images=num_eval_images,
+            )
 
         maybe_save_checkpoint(global_step)
 

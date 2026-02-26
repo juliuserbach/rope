@@ -19,7 +19,7 @@ from torchvision import transforms
 from torchvision.utils import save_image
 
 if TYPE_CHECKING:
-    from src.decoder_generator import ArbitraryOrderGenerator
+    from torch import nn
     from src.diffusion_loss import FlowMatchLoss
 
 
@@ -104,18 +104,22 @@ def parse_args() -> argparse.Namespace:
 def build_models_from_config(
     config: dict,
     device: torch.device,
-) -> tuple["ArbitraryOrderGenerator", "FlowMatchLoss", dict]:
-    from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+) -> tuple["nn.Module", "FlowMatchLoss", dict]:
+    from src.model_factory import build_generator_from_cfg, resolve_model_meta
     from src.diffusion_loss import FlowMatchLoss
     model_cfg = dict(config.get("model", {}))
 
     # Fall back to duplicated top-level keys if necessary.
+    gen_cfg = model_cfg.get("generator", {})
     img_size = model_cfg.get("img_size", config.get("img_size"))
     patch_size = model_cfg.get("patch_size", config.get("patch_size"))
     dim_patch_cfg = model_cfg.get("token_dim", config.get("token_dim"))
     img_channels = model_cfg.get("img_chs", config.get("img_chs"))
     dim_latent = model_cfg.get("dim_latent", config.get("dim_latent"))
-    num_diff_steps = model_cfg.get("num_diffusion_steps", config.get("num_diffusion_steps"))
+    num_diff_steps = gen_cfg.get(
+        "num_diffusion_steps",
+        model_cfg.get("num_diffusion_steps", config.get("num_diffusion_steps")),
+    )
     n_classes = model_cfg.get("n_classes", config.get("n_classes"))
     use_class_conditioning = model_cfg.get(
         "use_class_conditioning",
@@ -125,54 +129,22 @@ def build_models_from_config(
     if None in (img_size, patch_size, dim_latent, num_diff_steps, n_classes):
         raise ValueError("Checkpoint config is missing required model fields.")
 
-    num_patches_side = img_size // patch_size
-    num_patches = num_patches_side * num_patches_side
-    patch_area = patch_size * patch_size
+    meta = resolve_model_meta(model_cfg)
+    img_size = meta["img_size"]
+    patch_size = meta["patch_size"]
+    num_patches = meta["num_patches"]
+    dim_patch = meta["dim_patch"]
+    dim_latent = meta["dim_latent"]
+    img_channels = meta["img_channels"]
+    use_class_conditioning = meta["use_class_conditioning"]
 
-    inferred_dim_patch = None
-    if img_channels is not None:
-        inferred_dim_patch = img_channels * patch_area
-    if dim_patch_cfg is not None:
-        if inferred_dim_patch is None:
-            inferred_dim_patch = dim_patch_cfg
-            img_channels = dim_patch_cfg // patch_area
-        elif dim_patch_cfg != inferred_dim_patch:
-            raise ValueError(
-                "token_dim disagrees with patch_size^2 * img_chs; please ensure the checkpoint config is consistent."
-            )
-
-    if inferred_dim_patch is None:
-        raise ValueError("Unable to infer patch embedding dimension; set img_chs or token_dim in the checkpoint config.")
-
-    dim_patch = inferred_dim_patch
-    if dim_patch % patch_area != 0:
-        raise ValueError("Patch embedding dimension must be divisible by patch_size**2.")
-    img_channels = dim_patch // patch_area
-
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=model_cfg.get("decoder_depth", 6),
-        heads=model_cfg.get("decoder_num_heads", 8),
-        ff_mult=model_cfg.get("mlp_ratio", 4),
-        dropout=model_cfg.get("dropout", 0.0),
-        flash=model_cfg.get("flash_attention", False),
-    )
-    generator = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=n_classes,
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=model_cfg.get("positional_embedding", "learned"),
-        use_class_conditioning=use_class_conditioning,
-    ).to(device)
+    generator, _ = build_generator_from_cfg(model_cfg, device=device)
 
     flow_head = FlowMatchLoss(
         target_channels=dim_patch,
         z_channels=dim_latent,
-        depth=model_cfg.get("diffusion_depth", 4),
-        width=model_cfg.get("diffusion_width", 256),
+        depth=gen_cfg.get("diffusion_depth", model_cfg.get("diffusion_depth", 4)),
+        width=gen_cfg.get("diffusion_width", model_cfg.get("diffusion_width", 256)),
         num_sampling_steps=num_diff_steps,
         grad_checkpointing=model_cfg.get("grad_checkpointing", False),
     ).to(device)
@@ -248,7 +220,7 @@ def prepare_labels(
 
 @torch.no_grad()
 def sample_images(
-    model: "ArbitraryOrderGenerator",
+    model: "nn.Module",
     flow_head: "FlowMatchLoss",
     num_images: int,
     labels: Optional[torch.Tensor],

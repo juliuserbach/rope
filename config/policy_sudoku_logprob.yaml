@@ -1,0 +1,17 @@
+defaults:
+  - policy_sudoku
+  - override /policy: sudoku_policy_logprob
+  - _self_
+
+logging:
+  name: sudoku_policy_logprob_baseline
+
+trainer:
+  eval_only: true
+  # Used as generic eval sample cap (including Sudoku accuracy path).
+  num_fid_eval_images: 10000
+
+env:
+  reward:
+    # Lower-variance rank estimates are slower; 1 is much faster for baseline runs.
+    hutchinson_samples: 1

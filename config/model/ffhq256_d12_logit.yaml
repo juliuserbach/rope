@@ -1,0 +1,50 @@
+name: ffhq256
+img_size: 16
+patch_size: 2
+img_chs: 16
+dim_latent: 512
+n_classes: 0
+use_class_conditioning: false
+label_drop_prob: 0.0
+grad_checkpointing: false
+num_diffusion_steps: ${.generator.num_diffusion_steps}
+generator:
+  _target_: src.decoder_generator.ArbitraryOrderGenerator
+  decoder:
+    _target_: src.decoder_generator.ArbitraryOrderDecoder
+    dim_latent: ${..dim_latent}
+    depth: 12
+    heads: 8
+    ff_mult: 4.0
+    dropout: 0.0
+    flash: true
+    causal: true
+  history_encoder:
+    _target_: src.decoder_generator.CausalSequenceDecoder
+    dim_latent: ${..dim_latent}
+    depth: 6
+    heads: 8
+    ff_mult: 4.0
+    dropout: 0.0
+    flash: true
+    causal: true
+  N_patches: ???
+  patch_size: ${..patch_size}
+  n_classes: ${..n_classes}
+  dim_latent: ${..dim_latent}
+  dim_patch: ???
+  positional_embedding: sinusoidal
+  num_diffusion_steps: 15
+  diffusion_width: 1024
+  diffusion_depth: 3
+  diffusion_batch_mul: 4
+  logit_sampling:
+    enabled: true
+    mean: 0.0
+    std: 1.0
+  uncertainty_head:
+    enabled: false
+    logvar_min: -7.0
+    logvar_max: 7.0
+  use_class_conditioning: ${..use_class_conditioning}
+  n_buffer_tokens: 0

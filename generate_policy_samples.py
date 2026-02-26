@@ -18,6 +18,8 @@ import torch
 from torch import Tensor
 from torchvision import transforms
 from torchvision.utils import save_image
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
 
 from src.policy import PointerPlanner
 
@@ -128,38 +130,18 @@ def load_generator(checkpoint_path: Path, device: torch.device):
         raise ValueError("Checkpoint config is missing a 'model' section.")
 
     model_cfg = dict(config["model"])
-    img_size = int(model_cfg["img_size"])
-    patch_size = int(model_cfg["patch_size"])
-    img_chs = int(model_cfg["img_chs"])
-    dim_latent = int(model_cfg["dim_latent"])
-    dim_patch = patch_size * patch_size * img_chs
-    num_patches = (img_size // patch_size) ** 2
 
-    from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+    from src.model_factory import build_generator_from_cfg, resolve_model_meta
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=int(model_cfg.get("decoder_depth", 4)),
-        heads=int(model_cfg.get("decoder_num_heads", 6)),
-        ff_mult=float(model_cfg.get("mlp_ratio", 4.0)),
-        dropout=float(model_cfg.get("dropout", 0.0)),
-        flash=bool(model_cfg.get("flash_attention", True)),
-    )
-    use_class_conditioning = bool(model_cfg.get("use_class_conditioning", True))
+    model_meta = resolve_model_meta(model_cfg)
+    img_size = int(model_meta["img_size"])
+    patch_size = int(model_meta["patch_size"])
+    img_chs = int(model_meta["img_channels"])
+    dim_latent = int(model_meta["dim_latent"])
+    dim_patch = int(model_meta["dim_patch"])
+    num_patches = int(model_meta["num_patches"])
 
-    generator = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=int(model_cfg["n_classes"]),
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=model_cfg.get("positional_embedding", "learned"),
-        num_diffusion_steps=int(model_cfg.get("num_diffusion_steps", 10)),
-        diffusion_depth=int(model_cfg.get("diffusion_depth", 3)),
-        diffusion_width=int(model_cfg.get("diffusion_width", 128)),
-        use_class_conditioning=use_class_conditioning,
-    ).to(device)
+    generator, _ = build_generator_from_cfg(model_cfg, device=device)
     generator.load_state_dict(payload["model"])
     generator.eval()
 
@@ -170,8 +152,8 @@ def load_generator(checkpoint_path: Path, device: torch.device):
         "dim_latent": dim_latent,
         "dim_patch": dim_patch,
         "num_patches": num_patches,
-        "n_classes": int(model_cfg["n_classes"]),
-        "use_class_conditioning": use_class_conditioning,
+        "n_classes": int(model_meta["n_classes"]),
+        "use_class_conditioning": bool(model_meta["use_class_conditioning"]),
     }
     return generator, meta
 
@@ -180,7 +162,7 @@ def load_policy(
     checkpoint_path: Path,
     device: torch.device,
     meta: Dict[str, int],
-) -> PointerPlanner:
+) -> torch.nn.Module:
     payload = torch.load(checkpoint_path, map_location=device)
     if "policy_state" not in payload:
         raise ValueError("Policy checkpoint must include 'policy_state'.")
@@ -188,27 +170,42 @@ def load_policy(
     if cfg_dict is None or "policy" not in cfg_dict:
         raise ValueError("Policy checkpoint is missing the saved configuration.")
 
-    policy_cfg = dict(cfg_dict["policy"])
-    policy_kwargs = {
-        "pointer_d": policy_cfg.get("pointer_d", 256),
-        "pointer_n_heads": policy_cfg.get("pointer_n_heads", 8),
-        "pointer_ff_mult": policy_cfg.get("pointer_ff_mult", 4.0),
-        "pointer_dropout": policy_cfg.get("pointer_dropout", 0.0),
-        "pointer_flash": policy_cfg.get("pointer_flash", False),
-        "positional_embedding": policy_cfg.get("positional_embedding", "learned"),
-        "n_classes": policy_cfg.get("n_classes", meta["n_classes"]),
-        "use_class_conditioning": policy_cfg.get(
+    policy_cfg = cfg_dict["policy"]
+    policy_state = payload["policy_state"]
+    cfg_obj = OmegaConf.create(policy_cfg)
+    target = OmegaConf.select(cfg_obj, "_target_", default=None)
+    if target:
+        cfg_obj.N_patches = meta["num_patches"]
+        cfg_obj.dim_patch = meta["dim_patch"]
+        cfg_obj.n_classes = meta.get("n_classes", OmegaConf.select(cfg_obj, "n_classes", default=10))
+        cfg_obj.use_class_conditioning = OmegaConf.select(
+            cfg_obj,
             "use_class_conditioning",
-            meta.get("use_class_conditioning", True),
-        ),
-    }
+            default=meta.get("use_class_conditioning", True),
+        )
+        policy = instantiate(cfg_obj).to(device)
+    else:
+        policy_cfg = dict(policy_cfg)
+        policy_kwargs = {
+            "pointer_d": policy_cfg.get("pointer_d", 256),
+            "pointer_n_heads": policy_cfg.get("pointer_n_heads", 8),
+            "pointer_ff_mult": policy_cfg.get("pointer_ff_mult", 4.0),
+            "pointer_dropout": policy_cfg.get("pointer_dropout", 0.0),
+            "pointer_flash": policy_cfg.get("pointer_flash", False),
+            "positional_embedding": policy_cfg.get("positional_embedding", "learned"),
+            "n_classes": policy_cfg.get("n_classes", meta["n_classes"]),
+            "use_class_conditioning": policy_cfg.get(
+                "use_class_conditioning",
+                meta.get("use_class_conditioning", True),
+            ),
+        }
 
-    policy = PointerPlanner(
-        N_patches=meta["num_patches"],
-        dim_patch=meta["dim_patch"],
-        **policy_kwargs,
-    ).to(device)
-    policy.load_state_dict(payload["policy_state"])
+        policy = PointerPlanner(
+            N_patches=meta["num_patches"],
+            dim_patch=meta["dim_patch"],
+            **policy_kwargs,
+        ).to(device)
+    policy.load_state_dict(policy_state)
     policy.eval()
     return policy
 
@@ -239,7 +236,7 @@ def prepare_labels(
 @torch.no_grad()
 def sample_with_policy(
     generator,
-    policy: PointerPlanner,
+    policy: torch.nn.Module,
     num_images: int,
     labels: Optional[Tensor],
     meta: Dict[str, int],
@@ -264,6 +261,9 @@ def sample_with_policy(
     generator.eval()
     policy.eval()
 
+    generator_cache = generator.init_kv_cache()
+    policy_cache = policy.init_kv_cache()
+
     mask = torch.ones(batch_size, num_patches, dtype=torch.bool, device=device)
     history_patches = torch.empty(batch_size, 0, dim_patch, device=device, dtype=dtype)
     history_latents = torch.empty(batch_size, 0, generator.dim_latent, device=device, dtype=dtype)
@@ -273,7 +273,14 @@ def sample_with_policy(
 
     for _step in range(num_patches):
         policy_mask = mask.clone()
-        dist, _ = policy(history_patches, history_idx, policy_mask, labels, use_sparse_queries=True)
+        dist, _ = policy(
+            history_patches,
+            history_idx,
+            policy_mask,
+            labels,
+            use_sparse_queries=True,
+            cache=policy_cache,
+        )
         if sample_mode == "greedy":
             action = torch.argmax(dist.probs, dim=-1)
         else:
@@ -285,6 +292,7 @@ def sample_with_policy(
             history_idx,
             query_idx=query_idx,
             condition=labels,
+            cache=generator_cache,
         )
 
         batch_indices = torch.arange(batch_size, device=device)

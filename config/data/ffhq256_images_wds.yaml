@@ -1,0 +1,41 @@
+name: ffhq256_images_wds
+shard_pattern: ${oc.env:FFHQ_IMAGE_WDS_PATTERN,data/FFHQ_images_wds/shard-*.tar}
+fid_dataset: ${oc.env:FFHQ_IMAGE_ROOT,data/FFHQ/images256x256}
+fid_cache_root: ${oc.env:FFHQ_FID_CACHE_ROOT,data/FFHQ/fidelity_cache}
+fid_real_cache_name: ${oc.env:FFHQ_FID_CACHE_NAME,ffhq256_real_v1}
+latent: false
+image_resolution: ${oc.decode:${oc.env:FFHQ_IMAGE_RESOLUTION,256}}
+
+# FFHQ has 70k samples
+epoch_length: 70000
+
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetImages
+    shard_pattern: ${data.shard_pattern}
+    image_key: null
+    image_exts:
+      - png
+      - jpg
+      - jpeg
+      - webp
+    shuffle_buffer: 2000
+    target_transform: null
+    epoch_length: ${data.epoch_length}
+    transform:
+      _target_: torchvision.transforms.Compose
+      transforms:
+        - _target_: torchvision.transforms.Resize
+          size:
+            - ${data.image_resolution}
+            - ${data.image_resolution}
+        - _target_: torchvision.transforms.ToTensor
+        - _target_: torchvision.transforms.Normalize
+          mean: [0.5, 0.5, 0.5]
+          std: [0.5, 0.5, 0.5]
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+    pin_memory: true

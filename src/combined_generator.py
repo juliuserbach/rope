@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from src.policy import PointerPlanner
-from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache
+from src.decoder_generator import ArbitraryOrderGenerator, DecoderKVCache, GeneratorKVCache
 from src.visualization import build_attention_heatmaps
 
 
@@ -22,19 +22,37 @@ from src.visualization import build_attention_heatmaps
 #   'condition'      -> optional class labels tensor (B,)
 
 
+def _unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying module for common wrappers like DDP/DataParallel/torch.compile."""
+    unwrapped = module
+    while True:
+        if isinstance(
+            unwrapped,
+            (torch.nn.parallel.DistributedDataParallel, torch.nn.parallel.DataParallel),
+        ):
+            unwrapped = unwrapped.module
+            continue
+        orig_mod = getattr(unwrapped, "_orig_mod", None)
+        if isinstance(orig_mod, torch.nn.Module):
+            unwrapped = orig_mod
+            continue
+        break
+    return unwrapped
+
+
 
 class CombinedGenerator(torch.nn.Module):
     """Wraps a planner and generator to provide high-level sampling helpers."""
 
     def __init__(self, planner: PointerPlanner, generator: ArbitraryOrderGenerator, vae: Optional[torch.nn.Module] = None):
         super().__init__()
-        self.planner = planner
-        self.generator = generator
+        self.planner = _unwrap_module(planner)
+        self.generator = _unwrap_module(generator)
         self.vae = vae
-        self.num_patches = int(generator.N_patches)
-        self.dim_patch = int(generator.dim_patch)
-        self.dim_latent = int(generator.dim_latent)
-        self.patch_size = int(generator.patch_size)
+        self.num_patches = int(self.generator.N_patches)
+        self.dim_patch = int(self.generator.dim_patch)
+        self.dim_latent = int(self.generator.dim_latent)
+        self.patch_size = int(self.generator.patch_size)
 
         patch_area = self.patch_size * self.patch_size
         if self.dim_patch % patch_area != 0:
@@ -118,10 +136,14 @@ class CombinedGenerator(torch.nn.Module):
         )
         steps: List[Tuple[Tensor, Tensor, torch.distributions.Categorical]] = []
         attention_records: Optional[Dict[str, Dict[str, Any]]] = None
-        generator_attn_ctx: Optional[Dict[str, Any]] = None
-        policy_attn_ctx: Optional[Dict[str, Any]] = None
+        generator_attn_ctx_first: Optional[Dict[str, Any]] = None
+        policy_attn_ctx_first: Optional[Dict[str, Any]] = None
+        generator_attn_ctx_last: Optional[Dict[str, Any]] = None
+        policy_attn_ctx_last: Optional[Dict[str, Any]] = None
         generator_n_cond_tokens = 1 if (self.generator.use_class_conditioning and state[-1] is not None) else 0
-        policy_n_cond_tokens = 1 if (getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None) else 0
+        policy_n_cond_tokens = getattr(self.planner, "n_prefix_tokens", 0)
+        if getattr(self.planner, "use_class_conditioning", False) and state[-1] is not None:
+            policy_n_cond_tokens += getattr(self.planner, "n_condition_tokens", 1)
 
         for _ in range(self.num_patches):
             _, _, _, mask, _ = state
@@ -138,9 +160,13 @@ class CombinedGenerator(torch.nn.Module):
                 steps.append(step)
             if log_attention and attn_payload:
                 if "generator" in attn_payload:
-                    generator_attn_ctx = attn_payload["generator"]
+                    if generator_attn_ctx_first is None:
+                        generator_attn_ctx_first = attn_payload["generator"]
+                    generator_attn_ctx_last = attn_payload["generator"]
                 if "planner" in attn_payload:
-                    policy_attn_ctx = attn_payload["planner"]
+                    if policy_attn_ctx_first is None:
+                        policy_attn_ctx_first = attn_payload["planner"]
+                    policy_attn_ctx_last = attn_payload["planner"]
 
         # Build canonical canvas from history lazily and unpatchify
         history, _, history_idx, _, _ = state
@@ -149,12 +175,25 @@ class CombinedGenerator(torch.nn.Module):
         out_state = state if return_state else None
         out_steps = steps if record_steps else None
         if log_attention:
-            attention_records = self._build_attention_records(
-                generator_ctx=generator_attn_ctx,
-                policy_ctx=policy_attn_ctx,
+            combined_records: Dict[str, Dict[str, Any]] = {}
+            last_records = self._build_attention_records(
+                generator_ctx=generator_attn_ctx_last,
+                policy_ctx=policy_attn_ctx_last,
                 generator_n_cond_tokens=generator_n_cond_tokens,
                 policy_n_cond_tokens=policy_n_cond_tokens,
             )
+            if last_records:
+                combined_records.update(last_records)
+            first_records = self._build_attention_records(
+                generator_ctx=generator_attn_ctx_first,
+                policy_ctx=policy_attn_ctx_first,
+                generator_n_cond_tokens=generator_n_cond_tokens,
+                policy_n_cond_tokens=policy_n_cond_tokens,
+                label="first",
+            )
+            if first_records:
+                combined_records.update(first_records)
+            attention_records = combined_records or None
         return images, out_state, out_steps, attention_records
 
     def generate_next(
@@ -162,7 +201,7 @@ class CombinedGenerator(torch.nn.Module):
         state: Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]],
         *,
         greedy: bool = False,
-        kv_cache_generator: Optional[DecoderKVCache] = None,
+        kv_cache_generator: Optional[GeneratorKVCache] = None,
         kv_cache_planner: Optional[DecoderKVCache] = None,
         log_attention: bool = False,
     ) -> Tuple[
@@ -259,10 +298,21 @@ class CombinedGenerator(torch.nn.Module):
                     "query_indices": indices.detach().clone(),
                 }
             if planner_snapshot is not None:
+                query_positions = planner_snapshot.query_positions
+                if query_positions is None:
+                    # map chosen patch indices back to the planner query row that produced them
+                    candidate_order = candidate_mask.long().cumsum(dim=1) - 1  # (B, N)
+                    chosen_mask = candidate_mask.gather(1, indices)
+                    query_positions = candidate_order.gather(1, indices)
+                    query_positions = torch.where(chosen_mask, query_positions, torch.full_like(query_positions, -1))
+                else:
+                    query_positions = query_positions.unsqueeze(-1) if query_positions.ndim == 1 else query_positions
+
                 attention_payload["planner"] = {
                     "attn_layers": planner_snapshot.attn_layers,
                     "history_indices": planner_snapshot.history_indices,
                     "actions": indices.squeeze(-1).detach().clone(),
+                    "query_positions": query_positions.squeeze(-1).detach().clone(),
                 }
         return new_state, step, attention_payload
 
@@ -290,7 +340,12 @@ class CombinedGenerator(torch.nn.Module):
         if isinstance(condition, int):
             cond_tensor = torch.full((batch_size,), condition, device=self.device, dtype=torch.long)
         elif torch.is_tensor(condition):
-            cond_tensor = condition.to(device=self.device, dtype=torch.long)
+            cond_tensor = condition.to(device=self.device)
+            if cond_tensor.dim() >= 2:
+                if cond_tensor.size(0) != batch_size:
+                    raise ValueError("Condition batch size must match batch size.")
+                return cond_tensor
+            cond_tensor = cond_tensor.to(dtype=torch.long)
         else:
             if isinstance(condition, Sequence) and not isinstance(condition, str):
                 cond_tensor = torch.tensor(list(condition), device=self.device, dtype=torch.long)
@@ -314,12 +369,15 @@ class CombinedGenerator(torch.nn.Module):
         policy_ctx: Optional[Dict[str, Any]],
         generator_n_cond_tokens: int,
         policy_n_cond_tokens: int,
+        label: Optional[str] = None,
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         if generator_ctx is None and policy_ctx is None:
             return None
 
         records: Dict[str, Dict[str, Any]] = {}
         grid_side = self.grid_size
+        key_suffix = f"_{label}" if label else ""
+        title_suffix = f" ({label})" if label else ""
 
         if generator_ctx is not None:
             heatmaps = build_attention_heatmaps(
@@ -329,26 +387,31 @@ class CombinedGenerator(torch.nn.Module):
                 n_cond_tokens=generator_n_cond_tokens,
             )
             if heatmaps:
-                records["generator"] = {
+                records[f"generator{key_suffix}"] = {
                     "heatmaps": heatmaps,
                     "query_indices": generator_ctx["query_indices"].view(-1).cpu(),
-                    "title_prefix": "Generator query attention",
+                    "title_prefix": f"Generator query attention{title_suffix}",
                 }
 
         if policy_ctx is not None:
             actions_cpu = policy_ctx["actions"].detach().cpu()
-            
+            query_positions = policy_ctx.get("query_positions")
             heatmaps = build_attention_heatmaps(
                 policy_ctx["attn_layers"],
                 policy_ctx["history_indices"],
                 grid_side=grid_side,
                 n_cond_tokens=policy_n_cond_tokens,
+                query_positions=query_positions,
             )
+            valid_mask = None
+            if query_positions is not None:
+                valid_mask = (query_positions.detach().cpu() >= 0)
             if heatmaps:
-                records["policy"] = {
+                records[f"policy{key_suffix}"] = {
                     "heatmaps": heatmaps,
                     "query_indices": actions_cpu,
-                    "title_prefix": "Policy query attention",
+                    "title_prefix": f"Policy query attention{title_suffix}",
+                    "valid_mask": valid_mask,
                 }
 
         return records or None

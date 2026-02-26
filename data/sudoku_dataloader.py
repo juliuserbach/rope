@@ -146,4 +146,4 @@ class SimpleMnistSudokuDataset(Dataset[SimpleSudokuSample]):
             image = self.transform(image)
 
         givens_mask = self._sample_givens_mask(rng)
-        return image, 0
+        return image, grid

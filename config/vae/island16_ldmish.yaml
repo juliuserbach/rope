@@ -1,0 +1,29 @@
+enabled: true
+_target_: src.autoencoder.IslandAutoencoderKLV2
+in_channels: 3
+out_channels: 3
+patch_size: 16
+latent_dim: 16
+
+encoder_base_channels: 128
+encoder_ch_mult:
+  - 1
+  - 1
+  - 2
+  - 2
+encoder_num_res_blocks: 2
+encoder_attn_resolutions:
+  - 4
+encoder_attn_heads: 8
+
+decoder_base_channels: 256
+decoder_min_channels: 64
+decoder_num_res_blocks: 2
+decoder_attn_stages:
+  - 0
+  - 1
+decoder_attn_heads: 8
+
+use_variational: true
+scale_factor: 1.0
+ckpt_path: null

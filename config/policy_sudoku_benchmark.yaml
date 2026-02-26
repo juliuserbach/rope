@@ -1,0 +1,37 @@
+defaults:
+  - policy_sudoku
+  - _self_
+
+logging:
+  name: sudoku_policy_benchmark
+  mode: disabled
+
+trainer:
+  eval_interval: 0
+  log_policy_heatmaps: false
+  log_generator_logprob_heatmaps: false
+  rollout_timing:
+    enabled: true
+    interval: 1
+  checkpoint:
+    enabled: false
+
+qualitative:
+  enabled: false
+
+grpo:
+  # Keep benchmark runs short by default.
+  total_updates: 200
+  log_interval: 1
+
+env:
+  # Fixed worst-case rollout length for consistent timing comparisons.
+  given_ratio: null
+  given_ratio_sampling: per_update
+  givens:
+    mode: fixed
+    seed: 0
+    history_order: random
+  reward:
+    log_prob_reward_num_samples: 1
+    hutchinson_samples: 1

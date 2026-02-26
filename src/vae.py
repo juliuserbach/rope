@@ -457,12 +457,33 @@ class AutoencoderKL(nn.Module):
         self.quant_conv = torch.nn.Conv2d(2 * embed_dim, mult * embed_dim, 1)
         self.post_quant_conv = torch.nn.Conv2d(embed_dim, embed_dim, 1)
         self.embed_dim = embed_dim
+        # Default to standard LDM scaling; checkpoints can override this metadata.
+        self.scale_factor = 0.2325
+        self.scaling_factor = 0.2325
         if ckpt_path is not None:
             self.init_from_ckpt(ckpt_path)
 
     def init_from_ckpt(self, path):
-        sd = torch.load(path, map_location="cpu")["model"]
+        checkpoint = torch.load(path, map_location="cpu")
+        if isinstance(checkpoint, dict):
+            sd = checkpoint.get("model")
+            if sd is None:
+                sd = checkpoint.get("state_dict")
+            if sd is None:
+                sd = checkpoint.get("vae")
+            if sd is None:
+                sd = checkpoint
+        else:
+            sd = checkpoint
         msg = self.load_state_dict(sd, strict=False)
+        if isinstance(checkpoint, dict):
+            scale = checkpoint.get("scale_factor", checkpoint.get("scaling_factor"))
+            if scale is None and "latent_std" in checkpoint and checkpoint["latent_std"]:
+                scale = 1 / checkpoint["latent_std"]
+            if scale is not None:
+                self.scale_factor = float(scale)
+                self.scaling_factor = float(scale)
+                print(f"Loaded latent scale factor: {self.scale_factor}")
         print("Loading pre-trained KL-VAE")
         print("Missing keys:")
         print(msg.missing_keys)

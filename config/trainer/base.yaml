@@ -1,15 +1,26 @@
 _target_: src.trainer.Trainer
-batch_size: 128
+batch_size: 256
 max_steps: 1000000
 grad_accum_steps: 1
 num_workers: 4
 precision: float32
 online_encoding: false
+online_encoding_use_mode: true
 log_interval: 50
 eval_interval: 10000
 log_img_interval: 1000
+save_eval_samples_to_disk: true
 log_attention_heatmaps: True
-num_fid_eval_images: 20000
+num_fid_eval_images: 50000
+num_vae_eval_images: 2048
+num_rfid_eval_images: 50000
+fid_tmp_dir: null
+fid_cache_root: null
+fid_real_cache_name: null
+fid_samples_find_deep: false
+fid_distributed: true
+vae_eval_lpips_net: alex
+distributed_timeout_seconds: 7200
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -20,9 +31,51 @@ checkpoint:
   load_strict: true
 num_eval_samples: 4
 ema_decay: 0.99
+vae_ema_decay: ${trainer.ema_decay}
 eval_metrics:
   fid: true
   inception_score: true
+  rfid: false
+  psnr: false
+  lpips: false
 gradient_logging:
-  per_layer: true
-  enabled: true
+  per_layer: false
+  enabled: false
+training_mode: generator_only   # generator_only | vae_only | joint | vae_then_joint
+vae_pretrain_steps: 0
+vae_lr: ${optim.lr}
+vae_weight_decay: ${optim.weight_decay}
+joint_train_through_vae: false
+joint_generator_weight: 1.0
+joint_vae_weight: 1.0
+loss:
+  recon_type: l1
+  recon_weight: 1.0
+  lpips_weight: 0.0
+  lpips_net: alex
+  kl_beta: 1.0
+  kl_beta_start: 0.0
+  kl_warmup_steps: 0
+  kl_free_bits: 0.0
+  kl_normalize_spatial: true
+  patchgan:
+    enabled: false
+    weight: 0.0
+    disc_factor: 1.0
+    start_step: 0
+    loss_type: hinge
+    use_sigmoid_output: false
+    adaptive_weight: false
+    adaptive_include_kl: false
+    adaptive_eps: 1.0e-4
+    adaptive_min: 0.0
+    adaptive_max: 1.0e4
+    in_channels: 3
+    cond_channels: 0
+    hidden_channels: 512
+    depth: 6
+    use_spectral_norm: true
+    lr: ${trainer.vae_lr}
+    weight_decay: ${trainer.vae_weight_decay}
+    betas: [0.5, 0.9]
+    eps: ${optim.eps}

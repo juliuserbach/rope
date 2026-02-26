@@ -1,0 +1,11 @@
+defaults:
+  - ffhq_vae
+  - override data: datacomp_medium_dfn_20m_filtered_wds
+  - _self_
+
+logging:
+  name: datacomp_medium_dfn_20m_filtered_vae
+
+trainer:
+  batch_size: 8
+  vae_lr: 4.32e-4

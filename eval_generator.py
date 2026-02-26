@@ -20,40 +20,13 @@ from pretrain_generator import (
     unwrap_model,
 )
 from src import mnist_sudoku_evaluation
-from src.decoder_generator import ArbitraryOrderDecoder, ArbitraryOrderGenerator
+from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
 from src.vae import AutoencoderKL
 
 
 def _resolve_patch_dim(cfg: DictConfig) -> tuple[int, int, int]:
-    img_size = cfg.model.img_size
-    patch_size = cfg.model.patch_size
-    patch_area = patch_size * patch_size
-    cfg_dim_patch = getattr(cfg.model, "token_dim", None)
-    img_channels = getattr(cfg.model, "img_chs", None)
-
-    if img_channels is None and cfg_dim_patch is None:
-        raise ValueError("cfg.model must define either 'img_chs' or 'token_dim'.")
-
-    inferred_dim_patch: Optional[int] = None
-    if img_channels is not None:
-        inferred_dim_patch = patch_area * img_channels
-    if cfg_dim_patch is not None:
-        if inferred_dim_patch is None:
-            inferred_dim_patch = cfg_dim_patch
-        elif cfg_dim_patch != inferred_dim_patch:
-            raise ValueError(
-                "cfg.model.token_dim disagrees with patch_size^2 * img_chs. "
-                "Please make them consistent."
-            )
-
-    if inferred_dim_patch is None:
-        raise ValueError("Unable to infer patch embedding dimension.")
-
-    if inferred_dim_patch % patch_area != 0:
-        raise ValueError("Patch embedding dimension must be divisible by patch_size^2.")
-
-    img_channels = inferred_dim_patch // patch_area
-    return img_size, patch_size, img_channels
+    meta = resolve_model_meta(cfg.model)
+    return meta["img_size"], meta["patch_size"], meta["img_channels"]
 
 
 def _build_loader(
@@ -91,7 +64,7 @@ def _build_loader(
 
 def _load_checkpoint_weights(
     *,
-    model: ArbitraryOrderGenerator,
+    model: torch.nn.Module,
     checkpoint_cfg: dict[str, Any] | None,
     use_ema: bool,
     strict: bool,
@@ -155,6 +128,7 @@ def main(cfg: DictConfig) -> None:
     distributed, rank, _world_size, local_rank = init_distributed()
     is_main_process = rank == 0
 
+    inject_generator_defaults(cfg.model)
     if is_main_process:
         print(OmegaConf.to_yaml(cfg, resolve=True))
 
@@ -182,28 +156,7 @@ def main(cfg: DictConfig) -> None:
     dim_latent = cfg.model.dim_latent
     num_patches = (img_size // patch_size) ** 2
 
-    decoder = ArbitraryOrderDecoder(
-        dim_latent=dim_latent,
-        depth=cfg.model.decoder_depth,
-        heads=cfg.model.decoder_num_heads,
-        ff_mult=cfg.model.mlp_ratio,
-        dropout=getattr(cfg.model, "dropout", 0.0),
-        flash=getattr(cfg.model, "flash_attention", True),
-    )
-    model = ArbitraryOrderGenerator(
-        decoder=decoder,
-        N_patches=num_patches,
-        patch_size=patch_size,
-        n_classes=cfg.model.n_classes,
-        dim_latent=dim_latent,
-        dim_patch=dim_patch,
-        positional_embedding=getattr(cfg.model, "positional_embedding", "learned"),
-        num_diffusion_steps=cfg.model.num_diffusion_steps,
-        diffusion_depth=cfg.model.diffusion_depth,
-        diffusion_width=cfg.model.diffusion_width,
-        diffusion_batch_mul=cfg.model.diffusion_batch_mul,
-        use_class_conditioning=bool(getattr(cfg.model, "use_class_conditioning", True)),
-    ).to(device)
+    model, _ = build_generator_from_cfg(cfg.model, device=device)
     model.eval()
 
     latent_mode = bool(getattr(cfg, "latent", False))

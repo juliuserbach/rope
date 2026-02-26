@@ -1,7 +1,26 @@
 import math
+import warnings
 import torch
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
+
+
+def get_vae_scale_factor(vae: Any, *, default: float = 0.2325, warn_on_default: bool = True) -> float:
+    """Resolve latent scale from either `scale_factor` or `scaling_factor`."""
+    scale = getattr(vae, "scale_factor", None)
+    if scale is None:
+        scale = getattr(vae, "scaling_factor", None)
+    if scale is None:
+        if warn_on_default:
+            warnings.warn(
+                f"VAE has no scale_factor or scaling_factor attribute. "
+                f"Using default scale factor {default}. "
+                "Consider setting vae.scale_factor explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return float(default)
+    return float(scale)
 
 
 def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> torch.Tensor:
@@ -39,11 +58,7 @@ def decode(vae, latent: torch.Tensor, *, output_range: str = "normalized") -> to
     with torch.no_grad():
         # iterate through slices of the batch if necessary to fit in memory
         max_batch_size = 64  # adjust based on memory constraints
-        scale = getattr(vae, "scale_factor", None)
-        if scale is None:
-            scale = getattr(vae, "scaling_factor", None)
-        if scale is None:
-            scale = 0.2325
+        scale = get_vae_scale_factor(vae, warn_on_default=False)  # warning already emitted during encoding
         z = z / scale
         if z.shape[0] <= max_batch_size:
             decoded = vae.decode(z)
@@ -136,3 +151,72 @@ def fill_sudoku_patches(
     if return_cell_mask:
         return generated_patches, permuation, num_prefill, given_cell_mask.view(batch_size, 9, 9)
     return generated_patches, permuation, num_prefill
+
+
+def prefill_sudoku_history(
+    patch_tokens: torch.Tensor,
+    num_given: torch.Tensor | int,
+    *,
+    img_size: int,
+    patch_size: int,
+    device: torch.device,
+    permutation: torch.Tensor | None = None,
+    require_uniform: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Build prefilled history/masks using the same Sudoku prefill logic as eval.
+
+    Returns:
+        history: (B, K, dim_patch) prefilled patches (K = max num_given).
+        history_idx: (B, K) indices of those patches; padded with -1 when needed.
+        history_mask: (B, K) bool mask for valid prefilled entries.
+        mask: (B, N) candidate mask with givens marked unavailable.
+    """
+    batch_size, num_patches, dim_patch = patch_tokens.size()
+    if permutation is None:
+        permutation = torch.argsort(
+            torch.rand(batch_size, num_patches, device=device), dim=-1
+        )
+    else:
+        if permutation.shape != (batch_size, num_patches):
+            raise ValueError(
+                f"permutation must have shape {(batch_size, num_patches)}, got {tuple(permutation.shape)}."
+            )
+        if permutation.device != device:
+            permutation = permutation.to(device)
+        if permutation.dtype != torch.long:
+            permutation = permutation.long()
+    prefilled, permutation, prefill_counts = fill_sudoku_patches(
+        patch_tokens=patch_tokens,
+        permuation=permutation,
+        device=device,
+        given_patches=num_given,
+        img_size=img_size,
+        patch_size=patch_size,
+    )
+    if require_uniform and prefill_counts.numel():
+        if not torch.all(prefill_counts == prefill_counts[0]):
+            raise ValueError("Prefill counts must be uniform across the batch.")
+
+    max_prefill = int(prefill_counts.max().item()) if prefill_counts.numel() else 0
+    if max_prefill <= 0:
+        history = patch_tokens.new_empty(batch_size, 0, dim_patch)
+        history_idx = patch_tokens.new_empty(batch_size, 0, dtype=torch.long)
+        history_mask = patch_tokens.new_empty(batch_size, 0, dtype=torch.bool)
+        mask = torch.ones(batch_size, num_patches, device=device, dtype=torch.bool)
+        return history, history_idx, history_mask, mask
+
+    valid_mask = (
+        torch.arange(max_prefill, device=device).unsqueeze(0)
+        < prefill_counts.unsqueeze(1)
+    )
+    history = prefilled[:, :max_prefill, :]
+    history_idx = permutation[:, :max_prefill].masked_fill(~valid_mask, -1)
+    history_mask = valid_mask
+
+    mask = torch.ones(batch_size, num_patches, device=device, dtype=torch.bool)
+    if valid_mask.any():
+        batch_idx, step_idx = valid_mask.nonzero(as_tuple=True)
+        mask[batch_idx, history_idx[batch_idx, step_idx]] = False
+
+    return history, history_idx, history_mask, mask

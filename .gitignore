@@ -14,3 +14,7 @@ data/sudoku_data/datasets/mnist_sudoku/*
 !data/sudoku_data/datasets/mnist_sudoku/sudokus.npy
 data/sudoku_data/datasets.zip
 pretrained_models/
+euler_out/*
+fid_eval_tmp/*
+
+eval_samples/*

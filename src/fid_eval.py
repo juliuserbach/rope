@@ -14,8 +14,11 @@ torch_fidelity at that directory for metrics computation. Images are clamped to
 import shutil
 import tempfile
 import time
+import hashlib
+import os
+import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 import argparse
 from contextlib import contextmanager
 import numpy as np
@@ -65,6 +68,12 @@ def evaluate_fid_combined(
     tmp_dir: Optional[Path] = None,
     sample_mode: str = "sample",
     real_dataset_path: Optional[Path] = None,
+    want_fid: bool = True,
+    want_inception_score: bool = True,
+    cache_root: Optional[Path] = None,
+    real_cache_name: Optional[str] = None,
+    samples_find_deep: bool = False,
+    distributed_mode: bool = False,
 ) -> dict:
     """Generate `num_images` using planner+generator and compute FID/IS.
 
@@ -84,9 +93,13 @@ def evaluate_fid_combined(
             all GPUs for the FID computation; otherwise the fallback computes metrics
             on rank 0 only.
         real_dataset_path: optional directory of real images used as the FID reference.
-            When provided and `fid_statistics_file` is None, torch_fidelity will traverse
-            the directory, compute statistics once, and reuse them from its cache on
-            subsequent runs.
+        want_fid: whether to compute FID.
+        want_inception_score: whether to compute Inception Score.
+        cache_root: optional torch-fidelity cache directory.
+        real_cache_name: optional stable cache key for real-image features/statistics.
+        samples_find_deep: recursive file search for path inputs (torch-fidelity option).
+        distributed_mode: when True, split image generation across all ranks. Keep
+            this False when only rank 0 enters evaluation.
 
     Returns:
         metrics dict returned by `torch_fidelity.calculate_metrics`.
@@ -95,6 +108,8 @@ def evaluate_fid_combined(
         raise RuntimeError(
             "torch_fidelity is required for FID calculation. Install with: ``pip install torch-fidelity``"
         )
+    if not want_fid and not want_inception_score:
+        return {}
 
     latent_mode = vae is not None
     if latent_mode and vae is None:
@@ -102,7 +117,12 @@ def evaluate_fid_combined(
             "Generator is configured for latent_mode but no VAE was provided for decoding."
         )
 
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+    if (
+        distributed_mode
+        and dist.is_available()
+        and dist.is_initialized()
+        and dist.get_world_size() > 1
+    ):
         return _evaluate_fid_distributed(
             planner=planner,
             generator=generator,
@@ -115,6 +135,11 @@ def evaluate_fid_combined(
             tmp_dir=tmp_dir,
             sample_mode=sample_mode,
             real_dataset_path=real_dataset_path,
+            want_fid=want_fid,
+            want_inception_score=want_inception_score,
+            cache_root=cache_root,
+            real_cache_name=real_cache_name,
+            samples_find_deep=samples_find_deep,
         )
     return _evaluate_fid_single(
         planner=planner,
@@ -128,6 +153,11 @@ def evaluate_fid_combined(
         tmp_dir=tmp_dir,
         sample_mode=sample_mode,
         real_dataset_path=real_dataset_path,
+        want_fid=want_fid,
+        want_inception_score=want_inception_score,
+        cache_root=cache_root,
+        real_cache_name=real_cache_name,
+        samples_find_deep=samples_find_deep,
     )
 
 
@@ -144,6 +174,11 @@ def _evaluate_fid_single(
     tmp_dir: Optional[Path],
     sample_mode: str,
     real_dataset_path: Optional[Path],
+    want_fid: bool,
+    want_inception_score: bool,
+    cache_root: Optional[Path],
+    real_cache_name: Optional[str],
+    samples_find_deep: bool,
 ) -> dict:
     device = torch.device(device)
     planner = planner.to(device)
@@ -187,16 +222,14 @@ def _evaluate_fid_single(
     elapsed = time.time() - t0
     print(f"Generated {num_images} images in {elapsed:.2f}s -> saved to {tmp_path}")
 
-    metrics = torch_fidelity.calculate_metrics(
-        input1=str(tmp_path),
-        input2=str(real_dataset_path) if real_dataset_path is not None else None,
-        cuda=torch.cuda.is_available(),
-        isc=True,
-        fid=True,
-        kid=False,
-        prc=False,
-        verbose=False,
-        samples_find_deep=True,
+    metrics = _calculate_torch_fidelity_metrics(
+        generated_path=tmp_path,
+        real_dataset_path=Path(real_dataset_path) if real_dataset_path is not None else None,
+        want_fid=want_fid,
+        want_inception_score=want_inception_score,
+        cache_root=Path(cache_root) if cache_root is not None else None,
+        real_cache_name=real_cache_name,
+        samples_find_deep=bool(samples_find_deep),
     )
 
     if owns_tmp:
@@ -221,6 +254,11 @@ def _evaluate_fid_distributed(
     tmp_dir: Optional[Path],
     sample_mode: str,
     real_dataset_path: Optional[Path],
+    want_fid: bool,
+    want_inception_score: bool,
+    cache_root: Optional[Path],
+    real_cache_name: Optional[str],
+    samples_find_deep: bool,
 ) -> dict:
     device = torch.device(device)
     planner = planner.to(device)
@@ -274,16 +312,14 @@ def _evaluate_fid_distributed(
 
     # compute FID/IS on rank 0 only; others wait
     if rank == 0:
-        metrics = torch_fidelity.calculate_metrics(
-            input1=str(tmp_path),
-            input2=str(real_dataset_path) if real_dataset_path is not None else None,
-            cuda=torch.cuda.is_available(),
-            isc=True,
-            fid=True,
-            kid=False,
-            prc=False,
-            verbose=False,
-            samples_find_deep=True,
+        metrics = _calculate_torch_fidelity_metrics(
+            generated_path=tmp_path,
+            real_dataset_path=Path(real_dataset_path) if real_dataset_path is not None else None,
+            want_fid=want_fid,
+            want_inception_score=want_inception_score,
+            cache_root=Path(cache_root) if cache_root is not None else None,
+            real_cache_name=real_cache_name,
+            samples_find_deep=bool(samples_find_deep),
         )
     else:
         metrics = None  
@@ -301,6 +337,165 @@ def _evaluate_fid_distributed(
     return metrics
 
 
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
+
+
+def _clear_generated_images(path: Path) -> None:
+    """Remove stale generated images from previous FID passes in `path`."""
+    if not path.exists():
+        return
+    for item in path.iterdir():
+        if item.is_file() and item.suffix.lower() in _IMAGE_SUFFIXES:
+            try:
+                item.unlink()
+            except Exception:
+                pass
+
+
+def _contains_top_level_images(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    for item in path.iterdir():
+        if item.is_file() and item.suffix.lower() in _IMAGE_SUFFIXES:
+            return True
+    return False
+
+
+def _resolve_real_dataset_path(path: Path, samples_find_deep: bool) -> Path:
+    if samples_find_deep or not path.is_dir() or _contains_top_level_images(path):
+        return path
+    image_subdirs: list[Path] = []
+    for item in path.iterdir():
+        if item.is_dir() and _contains_top_level_images(item):
+            image_subdirs.append(item)
+    if len(image_subdirs) == 1:
+        return image_subdirs[0]
+    return path
+
+
+def _resolve_cache_root(cache_root: Optional[Path]) -> Optional[Path]:
+    if cache_root is None:
+        env_value = os.environ.get("KOSMOS_FID_CACHE_ROOT", "").strip()
+        if not env_value:
+            return None
+        cache_root = Path(env_value)
+    resolved = Path(cache_root).expanduser()
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def _is_truthy_env(value: Optional[str]) -> bool:
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+@contextmanager
+def _torch_load_legacy_pickle_mode():
+    """
+    torch-fidelity cache files may contain numpy objects that require
+    torch.load(..., weights_only=False) semantics on PyTorch>=2.6.
+    """
+    if _is_truthy_env(os.environ.get("TORCH_FORCE_WEIGHTS_ONLY_LOAD")):
+        raise RuntimeError(
+            "TORCH_FORCE_WEIGHTS_ONLY_LOAD is enabled, which is incompatible with "
+            "torch-fidelity cache loading. Unset it or set it to 0."
+        )
+    previous = os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
+    os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+        else:
+            os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = previous
+
+
+def _default_real_cache_name(real_dataset_path: Path) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", real_dataset_path.name or "real")
+    digest = hashlib.sha1(str(real_dataset_path.resolve()).encode("utf-8")).hexdigest()[:10]
+    return f"{stem}_{digest}"
+
+
+def _calculate_torch_fidelity_metrics(
+    *,
+    generated_path: Path,
+    real_dataset_path: Optional[Path],
+    want_fid: bool,
+    want_inception_score: bool,
+    cache_root: Optional[Path],
+    real_cache_name: Optional[str],
+    samples_find_deep: bool,
+) -> Dict[str, float]:
+    metrics: Dict[str, float] = {}
+    if not want_fid and not want_inception_score:
+        return metrics
+
+    common_kwargs: dict = {
+        "input1": str(generated_path),
+        "cuda": torch.cuda.is_available(),
+        "kid": False,
+        "prc": False,
+        "verbose": False,
+        "samples_find_deep": bool(samples_find_deep),
+    }
+    resolved_cache_root = _resolve_cache_root(cache_root)
+    if resolved_cache_root is not None:
+        common_kwargs["cache_root"] = str(resolved_cache_root)
+
+    if want_fid:
+        if real_dataset_path is None:
+            raise ValueError("real_dataset_path must be set when computing FID.")
+        resolved_real_path = _resolve_real_dataset_path(Path(real_dataset_path), samples_find_deep)
+        fid_kwargs = dict(common_kwargs)
+        fid_kwargs.update(
+            {
+                "fid": True,
+                "isc": False,
+                "input2": str(resolved_real_path),
+                "input2_cache_name": (
+                    real_cache_name
+                    if real_cache_name is not None and str(real_cache_name).strip() != ""
+                    else _default_real_cache_name(resolved_real_path)
+                ),
+            }
+        )
+        with _torch_load_legacy_pickle_mode():
+            metrics.update(torch_fidelity.calculate_metrics(**fid_kwargs))
+
+    if want_inception_score:
+        isc_kwargs = dict(common_kwargs)
+        isc_kwargs.update({"fid": False, "isc": True, "input2": None})
+        with _torch_load_legacy_pickle_mode():
+            metrics.update(torch_fidelity.calculate_metrics(**isc_kwargs))
+
+    return metrics
+
+
+def evaluate_fid_paths(
+    *,
+    generated_path: str | Path,
+    real_dataset_path: str | Path,
+    cache_root: Optional[str | Path] = None,
+    real_cache_name: Optional[str] = None,
+    samples_find_deep: bool = False,
+) -> Dict[str, float]:
+    """Compute FID between two folders of images."""
+    if torch_fidelity is None:
+        raise RuntimeError(
+            "torch_fidelity is required for FID calculation. Install with: ``pip install torch-fidelity``"
+        )
+    return _calculate_torch_fidelity_metrics(
+        generated_path=Path(generated_path),
+        real_dataset_path=Path(real_dataset_path),
+        want_fid=True,
+        want_inception_score=False,
+        cache_root=Path(cache_root) if cache_root is not None else None,
+        real_cache_name=real_cache_name,
+        samples_find_deep=bool(samples_find_deep),
+    )
+
 
 def _broadcast_metrics(metrics: Optional[dict], src: int = 0) -> dict:
     current_rank = dist.get_rank()
@@ -315,6 +510,7 @@ def _prepare_tmp_dir_single(tmp_dir: Optional[Path]) -> tuple[Path, bool]:
         return path, True
     path = Path(tmp_dir)
     path.mkdir(parents=True, exist_ok=True)
+    _clear_generated_images(path)
     return path, False
 
 
@@ -335,6 +531,7 @@ def _prepare_tmp_dir_distributed(tmp_dir: Optional[Path], rank: int) -> tuple[Pa
     path = Path(tmp_dir)
     if rank == 0:
         path.mkdir(parents=True, exist_ok=True)
+        _clear_generated_images(path)
     dist.barrier()
     return path, False
 

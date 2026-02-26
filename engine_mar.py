@@ -29,7 +29,7 @@ def cache_latents(vae,
         for i, path in enumerate(paths):
             save_path = os.path.join(args.cached_path, path + '.npz')
             os.makedirs(os.path.dirname(save_path), exist_ok=True)
-            np.savez(save_path, moments=moments[i].cpu().numpy(), moments_flip=moments_flip[i].cpu().numpy())
+            np.savez(save_path, moments=moments[i].cpu().numpy().to(np.float16), moments_flip=moments_flip[i].cpu().numpy())
 
         if misc.is_dist_avail_and_initialized():
             torch.cuda.synchronize()
