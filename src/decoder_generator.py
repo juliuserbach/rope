@@ -449,6 +449,10 @@ class ArbitraryOrderGenerator(nn.Module):
         logit_sampling_enabled: bool = False,
         logit_sampling_mean: float = 0.0,
         logit_sampling_std: float = 1.0,
+        uncertainty_head: Optional[dict] = None,
+        predict_uncertainty: bool = False,
+        uncertainty_logvar_min: float = -7.0,
+        uncertainty_logvar_max: float = 7.0,
         use_class_conditioning: bool = True,
         n_buffer_tokens: int = 0,
         history_encoder: CausalSequenceDecoder | None = None,
@@ -533,6 +537,16 @@ class ArbitraryOrderGenerator(nn.Module):
         effective_logit_sampling_std = float(
             logit_sampling_cfg.get("std", logit_sampling_std)
         )
+        uncertainty_head_cfg = uncertainty_head or {}
+        effective_predict_uncertainty = bool(
+            uncertainty_head_cfg.get("enabled", predict_uncertainty)
+        )
+        effective_uncertainty_logvar_min = float(
+            uncertainty_head_cfg.get("logvar_min", uncertainty_logvar_min)
+        )
+        effective_uncertainty_logvar_max = float(
+            uncertainty_head_cfg.get("logvar_max", uncertainty_logvar_max)
+        )
 
         # diffusion loss module
         self.flow_head = diffusion_loss.FlowMatchLoss(target_channels=dim_patch, 
@@ -542,7 +556,10 @@ class ArbitraryOrderGenerator(nn.Module):
                               width=diffusion_width,
                               logit_sampling=effective_logit_sampling_enabled,
                               logit_mean=effective_logit_sampling_mean,
-                              logit_std=effective_logit_sampling_std)
+                              logit_std=effective_logit_sampling_std,
+                              predict_uncertainty=effective_predict_uncertainty,
+                              uncertainty_logvar_min=effective_uncertainty_logvar_min,
+                              uncertainty_logvar_max=effective_uncertainty_logvar_max)
         self.latent_mode = False
         self._vae_device = None
 
@@ -1546,6 +1563,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         logit_sampling_enabled: bool = False,
         logit_sampling_mean: float = 0.0,
         logit_sampling_std: float = 1.0,
+        uncertainty_head: Optional[dict] = None,
+        predict_uncertainty: bool = False,
+        uncertainty_logvar_min: float = -7.0,
+        uncertainty_logvar_max: float = 7.0,
         use_class_conditioning: bool = True,
     ):
         super().__init__(
@@ -1564,6 +1585,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             logit_sampling_enabled=logit_sampling_enabled,
             logit_sampling_mean=logit_sampling_mean,
             logit_sampling_std=logit_sampling_std,
+            uncertainty_head=uncertainty_head,
+            predict_uncertainty=predict_uncertainty,
+            uncertainty_logvar_min=uncertainty_logvar_min,
+            uncertainty_logvar_max=uncertainty_logvar_max,
             use_class_conditioning=use_class_conditioning,
         )
         self.n_discrete_tokens = n_discrete_tokens

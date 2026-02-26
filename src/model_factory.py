@@ -131,6 +131,10 @@ def build_generator_from_cfg(
             logit_sampling_enabled=bool(cfg.get("logit_sampling_enabled", False)),
             logit_sampling_mean=float(cfg.get("logit_sampling_mean", 0.0)),
             logit_sampling_std=float(cfg.get("logit_sampling_std", 1.0)),
+            uncertainty_head=cfg.get("uncertainty_head", None),
+            predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
+            uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
+            uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
             use_class_conditioning=meta["use_class_conditioning"],
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
@@ -160,6 +164,10 @@ def build_generator_from_cfg(
             logit_sampling_enabled=bool(cfg.get("logit_sampling_enabled", False)),
             logit_sampling_mean=float(cfg.get("logit_sampling_mean", 0.0)),
             logit_sampling_std=float(cfg.get("logit_sampling_std", 1.0)),
+            uncertainty_head=cfg.get("uncertainty_head", None),
+            predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
+            uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
+            uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
             use_class_conditioning=meta["use_class_conditioning"],
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)

@@ -515,6 +515,15 @@ def _run_policy_training(
             grid_size=int(round(math.sqrt(num_patches))),
             vae=vae if needs_vae else None,
         ).to(device)
+    elif policy_target.endswith("GeneratorLogProbPlanner"):
+        policy = instantiate(
+            cfg.policy,
+            generator=generator,
+            N_patches=num_patches,
+            dim_patch=dim_patch,
+            n_classes=n_classes,
+            use_class_conditioning=use_class_conditioning,
+        ).to(device)
     else:
         policy = instantiate(
             cfg.policy,

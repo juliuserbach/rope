@@ -24,13 +24,22 @@ class FlowMatchLoss(nn.Module):
         logit_sampling: bool = False,
         logit_mean: float = 0.0,
         logit_std: float = 1.0,
+        predict_uncertainty: bool = False,
+        uncertainty_logvar_min: float = -7.0,
+        uncertainty_logvar_max: float = 7.0,
     ):
         super(FlowMatchLoss, self).__init__()
         self.in_channels = target_channels
+        self.predict_uncertainty = bool(predict_uncertainty)
+        self.uncertainty_logvar_min = float(uncertainty_logvar_min)
+        self.uncertainty_logvar_max = float(uncertainty_logvar_max)
+        if self.uncertainty_logvar_min > self.uncertainty_logvar_max:
+            raise ValueError("uncertainty_logvar_min must be <= uncertainty_logvar_max.")
+        out_channels = target_channels * (2 if self.predict_uncertainty else 1)
         self.net = SimpleMLPAdaLN(
             in_channels=target_channels,
             model_channels=width,
-            out_channels=target_channels,  # for vlb loss
+            out_channels=out_channels,
             z_channels=z_channels,
             num_res_blocks=depth,
             grad_checkpointing=grad_checkpointing
@@ -43,6 +52,18 @@ class FlowMatchLoss(nn.Module):
             raise ValueError("logit_std must be > 0.")
         self._compiled_sample_with_log_prob = {}
         self._compiled_log_prob = {}
+
+    def _split_model_output(self, model_out):
+        if not self.predict_uncertainty:
+            return model_out, None
+        velocity, logvar = model_out.chunk(2, dim=-1)
+        logvar = logvar.clamp(self.uncertainty_logvar_min, self.uncertainty_logvar_max)
+        return velocity, logvar
+
+    def _predict_velocity(self, x, t, z):
+        model_out = self.net(x, t, z)
+        velocity, _ = self._split_model_output(model_out)
+        return velocity
     
     def flow_step(self, x, t, z):
         # noise the input x
@@ -52,7 +73,12 @@ class FlowMatchLoss(nn.Module):
         # compute flow matching loss
         # conditional velocity
         u = eps - x
-        loss = ((model_out - u) ** 2)
+        velocity, logvar = self._split_model_output(model_out)
+        sq_error = (velocity - u) ** 2
+        if logvar is None:
+            loss = sq_error
+        else:
+            loss = 0.5 * (torch.exp(-logvar) * sq_error + logvar)
         return loss.mean(dim=-1)  # mean over channels
     
     def forward(self, target, z, loss_weight, deterministic=False, reduction: str = "mean"):
@@ -111,8 +137,10 @@ class FlowMatchLoss(nn.Module):
         t = torch.linspace(1.0, 0.0, self.num_sampling_steps + 1, device=device)
         for i in range(self.num_sampling_steps):
             t_cur, t_next = t[i], t[i+1]
+            t_batch = t_cur * torch.ones(x.shape[0], device=x.device)
             with torch.no_grad():
-                model_out = sample_fn(x, t_cur * torch.ones(x.shape[0], device=x.device), **model_kwargs)
+                model_out = sample_fn(x, t_batch, **model_kwargs)
+                model_out, _ = self._split_model_output(model_out)
                 # Euler step
                 x = x + (t_next - t_cur) * model_out
         return x
@@ -125,7 +153,7 @@ class FlowMatchLoss(nn.Module):
             x_single = x_single.unsqueeze(0)
             t_single = t_single.view(1)
             z_single = z_single.unsqueeze(0)
-            return self.net(x_single, t_single, z_single).squeeze(0)
+            return self._predict_velocity(x_single, t_single, z_single).squeeze(0)
 
         jac_fn = jacfwd if use_jacfwd else jacrev
         jac = vmap(jac_fn(single_vf), in_dims=(0, 0, 0))(x, t, z)
@@ -168,7 +196,9 @@ class FlowMatchLoss(nn.Module):
         params_and_buffers = {**params, **buffers}
 
         def net_fn(x_in, t_in, z_in):
-            return functional_call(self.net, params_and_buffers, (x_in, t_in, z_in))
+            model_out = functional_call(self.net, params_and_buffers, (x_in, t_in, z_in))
+            velocity, _ = self._split_model_output(model_out)
+            return velocity
 
         def v_dot_velocity(x_in, t_in, z_in, v_in):
             return (v_in * net_fn(x_in, t_in, z_in)).sum()
@@ -218,7 +248,7 @@ class FlowMatchLoss(nn.Module):
                 else:
                     raise ValueError(f"Unknown divergence_method: {divergence_method}. Use 'exact' or 'hutchinson'.")
             with torch.no_grad():
-                model_out = self.net(x, t_batch, z)
+                model_out = self._predict_velocity(x, t_batch, z)
             dt = t_next - t_cur
             logp = logp + dt * (-trace)
             x = x + dt * model_out
@@ -324,7 +354,7 @@ class FlowMatchLoss(nn.Module):
             dt = t_next - t_cur
             logp_correction = logp_correction + dt * trace
             with torch.no_grad():
-                model_out = self.net(x, t_batch, z)
+                model_out = self._predict_velocity(x, t_batch, z)
                 x = x + dt * model_out
         log2pi = math.log(2.0 * math.pi)
         logp_noise = -0.5 * (x.pow(2).sum(dim=-1) + self.in_channels * log2pi)

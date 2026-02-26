@@ -17,8 +17,10 @@ run:
 model:
   generator:
     diffusion_batch_mul: 1
+    num_diffusion_steps: 15
+    log_prob_reward_precision: bf16
 
-generator_checkpoint: ??? #outputs/2025-11-07/00-08-21/checkpoints/checkpoint_step_250000.pt
+generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
 freeze_generator: true
 
 save_policy: 
@@ -61,7 +63,10 @@ grpo:
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
 env:
-  given_ratio_sampling: per_group
+  given_ratio_sampling: per_update
+  reward:
+    log_prob_reward_num_samples: 1
+    hutchinson_samples: 2
 
 dataloader:
   num_workers: ${trainer.num_workers}

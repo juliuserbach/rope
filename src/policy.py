@@ -76,6 +76,194 @@ class PointerPolicy(nn.Module):
         return dist, value
 
 
+class GeneratorLogProbPlanner(nn.Module):
+    """
+    Non-learned baseline planner:
+    score all available patch indices by generator log-probability at the current
+    state and pick the highest-scoring action.
+    """
+
+    def __init__(
+        self,
+        generator: nn.Module,
+        N_patches: int,
+        dim_patch: int,
+        pointer_d: int | None = None,
+        pointer_depth: int | None = None,
+        pointer_n_heads: int | None = None,
+        pointer_ff_mult: float | None = None,
+        pointer_dropout: float | None = None,
+        pointer_flash: bool | None = None,
+        positional_embedding: str | None = None,
+        output_head: str | None = None,
+        n_classes: int = 10,
+        use_class_conditioning: bool = False,
+        *,
+        log_prob_use_jacfwd: bool = True,
+        divergence_method: str = "exact",
+        hutchinson_noise_type: str = "rademacher",
+        hutchinson_samples: int = 1,
+        log_prob_compile: bool = False,
+        score_num_samples: int = 1,
+        deterministic: bool = True,
+    ) -> None:
+        super().__init__()
+        del (
+            dim_patch,
+            pointer_d,
+            pointer_depth,
+            pointer_n_heads,
+            pointer_ff_mult,
+            pointer_dropout,
+            pointer_flash,
+            positional_embedding,
+            output_head,
+            n_classes,
+            use_class_conditioning,
+        )
+        if score_num_samples < 1:
+            raise ValueError("score_num_samples must be >= 1.")
+        self.generator = generator
+        self.num_patches = int(N_patches)
+        self.log_prob_use_jacfwd = bool(log_prob_use_jacfwd)
+        self.divergence_method = str(divergence_method)
+        self.hutchinson_noise_type = str(hutchinson_noise_type)
+        self.hutchinson_samples = int(hutchinson_samples)
+        self.log_prob_compile = bool(log_prob_compile)
+        self.score_num_samples = int(score_num_samples)
+        self.deterministic = bool(deterministic)
+        # Keeps optimiser construction compatible with policy-training code paths.
+        self.logit_bias = nn.Parameter(torch.zeros(1))
+
+    def _score_actions(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        history_mask: Optional[torch.Tensor],
+        cache: Optional[Any],
+    ) -> torch.Tensor:
+        batch_size, num_patches = candidate_mask.shape
+        if num_patches != self.num_patches:
+            raise ValueError(
+                f"Candidate mask width {num_patches} does not match planner "
+                f"num_patches {self.num_patches}."
+            )
+        n_candidates = candidate_mask.sum(dim=1)
+        max_candidates = int(n_candidates.max().item())
+        if max_candidates <= 0:
+            raise RuntimeError("No candidate actions available for log-prob scoring.")
+
+        # Build a padded candidate index tensor (B, max_candidates), using -1
+        # for padding so the generator can ignore non-candidate query slots.
+        query_idx = torch.full(
+            (batch_size, max_candidates),
+            -1,
+            device=history.device,
+            dtype=torch.long,
+        )
+        flat_candidates = candidate_mask.nonzero(as_tuple=False)
+        flat_positions = flat_candidates[:, 1]
+        offset = 0
+        counts = n_candidates.tolist()
+        for b, count in enumerate(counts):
+            c = int(count)
+            if c > 0:
+                query_idx[b, :c] = flat_positions[offset : offset + c]
+                offset += c
+
+        score = None
+        with torch.no_grad():
+            for _ in range(self.score_num_samples):
+                _, _, log_prob = self.generator.generate(
+                    history=history,
+                    history_idx=history_idx,
+                    query_idx=query_idx,
+                    condition=condition,
+                    history_mask=history_mask,
+                    cache=cache,
+                    return_log_prob=True,
+                    log_prob_target=None,
+                    log_prob_use_jacfwd=self.log_prob_use_jacfwd,
+                    divergence_method=self.divergence_method,
+                    hutchinson_noise_type=self.hutchinson_noise_type,
+                    hutchinson_samples=self.hutchinson_samples,
+                    log_prob_compile=self.log_prob_compile,
+                )
+                score = log_prob if score is None else (score + log_prob)
+        assert score is not None
+        if self.score_num_samples > 1:
+            score = score / float(self.score_num_samples)
+
+        # Scatter candidate scores back to full patch axis.
+        score_full = torch.full(
+            (batch_size, self.num_patches),
+            torch.finfo(score.dtype).min,
+            device=score.device,
+            dtype=score.dtype,
+        )
+        valid = query_idx >= 0
+        if bool(valid.any()):
+            batch_idx = torch.arange(batch_size, device=score.device).unsqueeze(1).expand_as(query_idx)
+            score_full[batch_idx[valid], query_idx[valid]] = score[valid]
+        return score_full
+
+    def init_kv_cache(self):
+        init_cache = getattr(self.generator, "init_kv_cache", None)
+        if callable(init_cache):
+            return init_cache()
+        return None
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        cache=None,
+        **_: Any,
+    ) -> tuple[Categorical, torch.Tensor]:
+        candidate_mask = candidate_mask.to(device=history.device, dtype=torch.bool)
+        if not torch.all(candidate_mask.any(dim=1)):
+            raise RuntimeError(
+                "GeneratorLogProbPlanner received a state with no available actions."
+            )
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(device=history.device, dtype=torch.bool)
+
+        action_scores = self._score_actions(
+            history=history,
+            history_idx=history_idx,
+            candidate_mask=candidate_mask,
+            condition=condition,
+            history_mask=history_mask,
+            cache=cache,
+        ).to(dtype=torch.float32)
+        mask_fill = torch.finfo(action_scores.dtype).min
+        action_scores = action_scores.masked_fill(~candidate_mask, mask_fill)
+
+        if self.deterministic:
+            actions = action_scores.argmax(dim=1)
+            logits = torch.full_like(action_scores, mask_fill)
+            logits = logits + self.logit_bias
+            batch_idx = torch.arange(logits.shape[0], device=logits.device)
+            logits[batch_idx, actions] = 0.0
+        else:
+            logits = action_scores + self.logit_bias
+
+        dist = Categorical(logits=logits)
+        value = torch.zeros(
+            history.shape[0],
+            device=history.device,
+            dtype=torch.float32,
+        )
+        return dist, value
+
+
 @dataclass
 class PointerAttentionSnapshot:
     attn_layers: List[Any]
@@ -289,6 +477,7 @@ class PointerPlanner(nn.Module):
             )
             return dist, value, snapshot
         return dist, value
+
 class _CausalSelfAttentionBlock(nn.Module):
     """Lightweight causal self-attention block used by CausalOrderPlanner."""
 
@@ -815,7 +1004,286 @@ class CausalOrderPlanner(nn.Module):
         logits = self._apply_head(step_hidden)
         return logits
 
-    
+
+class BidirectionalPlanner(nn.Module):
+    """ViT-style planner that scores all patch locations from bidirectional history context."""
+
+    SUPPORTED_POSITIONAL_EMBEDDINGS = {"learned", "sinusoidal"}
+
+    def __init__(
+        self,
+        N_patches: int,
+        dim_patch: int,
+        n_classes: int = 10,
+        pointer_d: int = 256,
+        pointer_depth: int = 4,
+        pointer_n_heads: int = 8,
+        pointer_ff_mult: float = 4.0,
+        pointer_dropout: float = 0.1,
+        pointer_flash: bool = False,  # unused; kept for config compatibility
+        positional_embedding: str = "sinusoidal",
+        output_head: str = "linear",
+        use_class_conditioning: bool = True,
+    ) -> None:
+        super().__init__()
+        self.dim_model = int(pointer_d)
+        self.num_patches = int(N_patches)
+        self.use_class_conditioning = bool(use_class_conditioning)
+        self.n_prefix_tokens = 1  # [CLS]-like state token
+        self.n_condition_tokens = 1 if self.use_class_conditioning else 0
+
+        self.to_latent = nn.Linear(dim_patch, self.dim_model)
+        self.state_token = nn.Parameter(
+            torch.randn(1, 1, self.dim_model) * (self.dim_model ** -0.5)
+        )
+        if self.use_class_conditioning:
+            self.class_token = nn.Embedding(n_classes, self.dim_model)
+        else:
+            self.register_parameter("class_token", None)
+
+        pos_embed_type = positional_embedding.lower()
+        if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
+            raise ValueError(
+                f"Unsupported positional embedding '{positional_embedding}'. "
+                f"Choose from {sorted(self.SUPPORTED_POSITIONAL_EMBEDDINGS)}."
+            )
+        self.positional_embedding = pos_embed_type
+        if self.positional_embedding == "learned":
+            self.position_map = nn.Parameter(torch.randn(self.num_patches, self.dim_model))
+        else:
+            sinusoidal = PointerPlanner._build_sinusoidal_embeddings(self.num_patches, self.dim_model)
+            self.register_buffer("position_map", sinusoidal, persistent=False)
+
+        head_type = str(output_head).lower()
+        if head_type not in {"dot", "linear"}:
+            raise ValueError("output_head must be 'dot' or 'linear'.")
+        self.output_head = head_type
+        if self.output_head == "linear":
+            norm_layer = getattr(nn, "RMSNorm", nn.LayerNorm)
+            self.head_norm = norm_layer(self.dim_model)
+            self.head = nn.Linear(self.dim_model, self.num_patches)
+        else:
+            self.register_module("head_norm", None)
+            self.register_module("head", None)
+
+        ff_hidden = int(self.dim_model * pointer_ff_mult)
+        self.layers = nn.ModuleList(
+            [
+                _CausalSelfAttentionBlock(
+                    dim=self.dim_model,
+                    heads=pointer_n_heads,
+                    ff_hidden=ff_hidden,
+                    dropout=pointer_dropout,
+                )
+                for _ in range(pointer_depth)
+            ]
+        )
+
+    def init_kv_cache(self) -> None:
+        # The token set changes with every new observation, so cache reuse is omitted.
+        return None
+
+    def _positional_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        if self.positional_embedding == "learned":
+            return self.position_map[indices]
+        assert self.position_map is not None
+        return self.position_map[indices]
+
+    def _apply_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.output_head == "linear":
+            assert self.head_norm is not None
+            assert self.head is not None
+            normed = self.head_norm(hidden)
+            return self.head(normed)
+        if self.positional_embedding == "learned":
+            pos_all = self.position_map
+        else:
+            pos_all = self.position_map.to(device=hidden.device, dtype=hidden.dtype)
+        scale = math.sqrt(self.dim_model)
+        return torch.matmul(hidden, pos_all.t()) / scale
+
+    def _history_tokens(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        history_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        B, L = history.shape[0], history.shape[1]
+        if L == 0:
+            return history.new_zeros(B, 0, self.dim_model)
+        history_proj = self.to_latent(history)
+        safe_idx = history_idx.clamp(min=0)
+        pos = self._positional_lookup(safe_idx).to(
+            dtype=history_proj.dtype,
+            device=history_proj.device,
+        )
+        tokens = history_proj + pos
+        tokens = torch.where(history_mask.unsqueeze(-1), tokens, torch.zeros_like(tokens))
+        return tokens
+
+    def _encode_state(
+        self,
+        history_tokens: torch.Tensor,
+        history_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        return_attn: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[List[Intermediates]], int]:
+        device = history_tokens.device
+        B = history_tokens.shape[0]
+
+        tokens: List[torch.Tensor] = []
+        token_mask: List[torch.Tensor] = []
+        cond_tokens, cond_mask = _encode_condition_tokens(
+            condition,
+            batch_size=B,
+            use_class_conditioning=self.use_class_conditioning,
+            class_token=self.class_token,
+            device=device,
+            dtype=history_tokens.dtype,
+        )
+        if cond_tokens is not None and cond_mask is not None:
+            tokens.append(cond_tokens)
+            token_mask.append(cond_mask)
+
+        state_token = self.state_token.to(device=device, dtype=history_tokens.dtype)
+        tokens.append(state_token.expand(B, 1, -1))
+        token_mask.append(torch.ones(B, 1, device=device, dtype=torch.bool))
+
+        tokens.append(history_tokens)
+        token_mask.append(history_mask)
+
+        tokens_cat = torch.cat(tokens, dim=1)
+        token_mask_cat = torch.cat(token_mask, dim=1)
+        padding_mask = ~token_mask_cat
+
+        attn_records: Optional[List[Intermediates]] = [] if return_attn else None
+        x = tokens_cat
+        for layer in self.layers:
+            x, attn = layer(
+                x,
+                attn_mask=None,
+                key_padding_mask=padding_mask,
+                return_attn=return_attn,
+                cache=None,
+            )
+            if return_attn and attn_records is not None:
+                attn_records.append(attn)
+
+        state_pos = cond_mask.size(1) if cond_mask is not None else 0
+        state_hidden = x[:, state_pos]
+        return state_hidden, attn_records, state_pos
+
+    def forward(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+        cache: Optional[Any] = None,
+        return_attn: bool = False,
+        return_sequence_logits: bool = False,
+        **_: Any,
+    ) -> (
+        Tuple[Categorical, torch.Tensor]
+        | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]
+        | torch.Tensor
+    ):
+        del cache  # kept in signature for planner API compatibility
+        device = history.device
+        B = history.shape[0]
+
+        if history.shape[1] != history_idx.shape[1]:
+            raise ValueError("history and history_idx lengths must match.")
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        if return_sequence_logits:
+            if return_attn:
+                raise ValueError(
+                    "return_attn is not supported when return_sequence_logits=True."
+                )
+            return self.sequence_logits(
+                history,
+                history_idx,
+                condition,
+                history_mask=history_mask,
+            )
+
+        candidate_mask = candidate_mask.to(torch.bool)
+        if not torch.all(candidate_mask.any(dim=1)):
+            raise RuntimeError("BidirectionalPlanner received a state with no available actions.")
+
+        history_tokens = self._history_tokens(history, history_idx, history_mask)
+        state_hidden, attn_records, state_pos = self._encode_state(
+            history_tokens,
+            history_mask,
+            condition,
+            return_attn=return_attn,
+        )
+
+        logits = self._apply_head(state_hidden)
+        mask_fill = torch.finfo(logits.dtype).min
+        logits = logits.masked_fill(~candidate_mask, mask_fill)
+
+        dist = Categorical(logits=logits)
+        value = logits.new_zeros(B)
+
+        if return_attn:
+            snapshot = PointerAttentionSnapshot(
+                attn_layers=attn_records or [],
+                history_indices=history_idx.detach().clone(),
+                query_positions=torch.full(
+                    (B,),
+                    int(state_pos),
+                    device=device,
+                    dtype=torch.long,
+                ),
+            )
+            return dist, value, snapshot
+        return dist, value
+
+    def sequence_logits(
+        self,
+        history: torch.Tensor,
+        history_idx: torch.Tensor,
+        condition: Optional[torch.Tensor],
+        *,
+        history_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Return per-step logits for the full history sequence.
+
+        Step t uses a bidirectional encoder over the observed prefix history[:t].
+        """
+        B, L = history.shape[0], history.shape[1]
+        if L == 0:
+            return history.new_empty(B, 0, self.num_patches)
+
+        if history_mask is None:
+            history_mask = history_idx >= 0
+        history_mask = history_mask.to(torch.bool)
+
+        history_tokens = self._history_tokens(history, history_idx, history_mask)
+        logits_steps: List[torch.Tensor] = []
+        for t in range(L):
+            prefix_tokens = history_tokens[:, :t, :]
+            prefix_mask = history_mask[:, :t]
+            state_hidden, _, _ = self._encode_state(
+                prefix_tokens,
+                prefix_mask,
+                condition,
+                return_attn=False,
+            )
+            logits_steps.append(self._apply_head(state_hidden).unsqueeze(1))
+
+        return torch.cat(logits_steps, dim=1)
+
+
 class RandomPlanner(nn.Module):
     """ Planner that selects patches uniformly at random.
     """
