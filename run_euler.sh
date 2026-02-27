@@ -23,7 +23,6 @@ echo "====================================="
 module load stack/2024-06 python_cuda/3.11.6
 module load eth_proxy
 source .venv/bin/activate
-pip install ema-pytorch
 # Show visible GPUs for debugging
 nvidia-smi || true
 
@@ -32,7 +31,23 @@ export WANDB__SERVICE_WAIT="${WANDB__SERVICE_WAIT:-300}"
 export WANDB_START_METHOD="${WANDB_START_METHOD:-thread}"
 export WANDB_DIR="${WANDB_DIR:-${TMPDIR:-/tmp}/wandb_${SLURM_JOB_ID:-$$}}"
 mkdir -p "${WANDB_DIR}"
-export ISLAND16_VAE_CKPT="${ISLAND16_VAE_CKPT:-/cluster/work/igp_psr/erbachj/projects/kosmos/outputs/vae_pretraining/mlp_encoder_10m_ema_disc_start_50k/checkpoints/checkpoint_step_325000.pt}"
+
+# Distributed debugging defaults (override via environment if needed).
+export PYTHONFAULTHANDLER="${PYTHONFAULTHANDLER:-1}"
+export TORCH_SHOW_CPP_STACKTRACES="${TORCH_SHOW_CPP_STACKTRACES:-1}"
+export TORCH_DISTRIBUTED_DEBUG="${TORCH_DISTRIBUTED_DEBUG:-DETAIL}"
+export TORCH_NCCL_TRACE_BUFFER_SIZE="${TORCH_NCCL_TRACE_BUFFER_SIZE:-20000}"
+export TORCH_NCCL_DUMP_ON_TIMEOUT="${TORCH_NCCL_DUMP_ON_TIMEOUT:-1}"
+export TORCH_NCCL_DESYNC_DEBUG="${TORCH_NCCL_DESYNC_DEBUG:-1}"
+export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
+export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+echo "Distributed debug env:"
+echo "  TORCH_DISTRIBUTED_DEBUG=${TORCH_DISTRIBUTED_DEBUG}"
+echo "  TORCH_NCCL_TRACE_BUFFER_SIZE=${TORCH_NCCL_TRACE_BUFFER_SIZE}"
+echo "  TORCH_NCCL_DUMP_ON_TIMEOUT=${TORCH_NCCL_DUMP_ON_TIMEOUT}"
+echo "  TORCH_NCCL_DESYNC_DEBUG=${TORCH_NCCL_DESYNC_DEBUG}"
+echo "  TORCH_NCCL_ASYNC_ERROR_HANDLING=${TORCH_NCCL_ASYNC_ERROR_HANDLING}"
+echo "  NCCL_DEBUG=${NCCL_DEBUG}"
 
 ########################################
 # Parse script-only flags
@@ -111,8 +126,6 @@ else
     NPROC=1
 fi
 
-echo "Launching torchrun with --nproc_per_node=${NPROC} (available GPUs: ${AVAILABLE_GPUS})"
-
 DEFAULT_CONFIG_NAME="${DEFAULT_CONFIG_NAME:-ffhq_island16_pretrain}"
 HAS_CONFIG_NAME=false
 for arg in "$@"; do
@@ -128,4 +141,25 @@ if [ "${HAS_CONFIG_NAME}" = false ]; then
     echo "No Hydra config name provided; defaulting to --config-name ${DEFAULT_CONFIG_NAME}"
 fi
 
-torchrun --standalone --nproc_per_node="${NPROC}" --nnodes=1 pretrain_generator.py "$@"
+HAS_HYDRA_RUN_DIR=false
+for arg in "$@"; do
+    case "$arg" in
+        hydra.run.dir=*|hydra.run.dir)
+            HAS_HYDRA_RUN_DIR=true
+            break
+            ;;
+    esac
+done
+if [ "${HAS_HYDRA_RUN_DIR}" = false ]; then
+    HYDRA_RUN_DIR_OVERRIDE="hydra.run.dir=outputs/\${now:%Y-%m-%d}/\${now:%H-%M-%S}_${SLURM_JOB_ID:-$$}"
+    set -- "$@" "${HYDRA_RUN_DIR_OVERRIDE}"
+    echo "No hydra.run.dir override provided; defaulting to ${HYDRA_RUN_DIR_OVERRIDE}"
+fi
+
+if [[ "${NPROC}" -eq 1 ]]; then
+    echo "Launching single-process run with python (available GPUs: ${AVAILABLE_GPUS})"
+    python pretrain_generator.py "$@"
+else
+    echo "Launching torchrun with --nproc_per_node=${NPROC} (available GPUs: ${AVAILABLE_GPUS})"
+    torchrun --standalone --nproc_per_node="${NPROC}" --nnodes=1 pretrain_generator.py "$@"
+fi

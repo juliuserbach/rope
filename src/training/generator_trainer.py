@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import os
 import time
+import traceback
+import faulthandler
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -42,6 +44,7 @@ from .distributed import (
     reduce_tensor,
     average_gradients,
     unwrap_model,
+    barrier_if_distributed,
 )
 from .checkpoint import CheckpointManager
 from .dataloader import (
@@ -244,6 +247,60 @@ def _run_generator_training(
     joint_vae_weight = float(getattr(cfg.trainer, "joint_vae_weight", 1.0))
     mode_uses_generator = training_mode in {"generator_only", "joint", "vae_then_joint"}
     mode_trains_vae = training_mode in {"vae_only", "joint", "vae_then_joint"}
+    diagnostics_enabled = bool(getattr(cfg.trainer, "diagnostics_enabled", True))
+    diagnostics_all_ranks = bool(getattr(cfg.trainer, "diagnostics_all_ranks", False))
+    diagnostics_interval = int(getattr(cfg.trainer, "diagnostics_interval", 200))
+    if diagnostics_interval <= 0:
+        diagnostics_interval = 1
+    stall_trace_timeout_seconds = int(getattr(cfg.trainer, "stall_trace_timeout_seconds", 900))
+    diag_state: dict[str, Any] = {"step": 0, "stage": "startup"}
+
+    def diag_should_log(step: int, *, force: bool = False) -> bool:
+        if not diagnostics_enabled:
+            return False
+        if not (is_main_process or diagnostics_all_ranks):
+            return False
+        return force or (step % diagnostics_interval == 0)
+
+    def diag_log(message: str, *, step: Optional[int] = None, force: bool = False) -> None:
+        actual_step = int(diag_state["step"] if step is None else step)
+        if not diag_should_log(actual_step, force=force):
+            return
+        print(
+            f"[Diag][rank={rank}][step={actual_step}][stage={diag_state['stage']}] {message}",
+            flush=True,
+        )
+
+    def set_diag_stage(step: int, stage: str, *, force: bool = False) -> None:
+        diag_state["step"] = int(step)
+        diag_state["stage"] = stage
+        diag_log(f"enter {stage}", step=step, force=force)
+        if diagnostics_enabled and stall_trace_timeout_seconds > 0:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+                faulthandler.dump_traceback_later(stall_trace_timeout_seconds, repeat=False)
+            except Exception:
+                # Keep training even if fault handler scheduling is unavailable.
+                pass
+
+    def run_diag_stage(
+        step: int,
+        stage: str,
+        fn: Callable[[], Any],
+        *,
+        force: bool = False,
+    ) -> Any:
+        set_diag_stage(step, stage, force=force)
+        started = time.perf_counter()
+        try:
+            result = fn()
+        except Exception as exc:
+            diag_log(f"{stage} failed with {exc.__class__.__name__}: {exc}", step=step, force=True)
+            traceback.print_exc()
+            raise
+        elapsed = time.perf_counter() - started
+        diag_log(f"{stage} finished in {elapsed:.2f}s", step=step, force=force or elapsed >= 10.0)
+        return result
 
     loss_cfg_raw = OmegaConf.to_container(getattr(cfg.trainer, "loss", None), resolve=True)
     loss_cfg = dict(loss_cfg_raw) if isinstance(loss_cfg_raw, dict) else {}
@@ -480,7 +537,8 @@ def _run_generator_training(
     val_dataset = instantiate(val_dataset_cfg) if val_dataset_cfg is not None else None
 
     if distributed:
-        dist.barrier()
+        set_diag_stage(step=0, stage="post_init_barrier", force=True)
+        barrier_if_distributed(device)
 
     def build_loader(
         dataset,
@@ -704,18 +762,27 @@ def _run_generator_training(
             return
         payload_fn = lambda step=step: build_checkpoint_payload(step)
         if is_final:
-            ckpt_manager.save_final(
+            run_diag_stage(
+                step,
+                "checkpoint_save_final",
+                lambda: ckpt_manager.save_final(
+                    step,
+                    payload_fn,
+                    metrics={},
+                    attach_metrics=False,
+                ),
+                force=True,
+            )
+            return
+        run_diag_stage(
+            step,
+            "checkpoint_save_step",
+            lambda: ckpt_manager.save_step(
                 step,
                 payload_fn,
                 metrics={},
                 attach_metrics=False,
-            )
-            return
-        ckpt_manager.save_step(
-            step,
-            payload_fn,
-            metrics={},
-            attach_metrics=False,
+            ),
         )
 
     if model is not None:
@@ -752,6 +819,14 @@ def _run_generator_training(
         print(
             f"[Checkpoint] Loaded checkpoint at step {start_step}, which meets or exceeds max_steps {cfg.trainer.max_steps}."
         )
+    if diagnostics_enabled and (is_main_process or diagnostics_all_ranks):
+        print(
+            "[Diag] diagnostics enabled "
+            f"(interval={diagnostics_interval}, stall_trace_timeout_seconds={stall_trace_timeout_seconds}, "
+            f"all_ranks={diagnostics_all_ranks}, log_interval={cfg.trainer.log_interval}, "
+            f"log_img_interval={log_img_interval}, eval_interval={eval_interval})",
+            flush=True,
+        )
 
     last_step = start_step
     step_iter = range(start_step + 1, cfg.trainer.max_steps + 1)
@@ -764,6 +839,7 @@ def _run_generator_training(
         dynamic_ncols=True,
     )
     for global_step in progress:
+        set_diag_stage(global_step, "train_step_start")
         last_step = global_step
         step_start = time.perf_counter()
         try:
@@ -1133,7 +1209,11 @@ def _run_generator_training(
                 f"lr = {current_lr:.6e}"
             )
             if wandb_run is not None:
-                wandb_run.log(train_metrics, step=global_step)
+                run_diag_stage(
+                    global_step,
+                    "wandb_log_train_metrics",
+                    lambda: wandb_run.log(train_metrics, step=global_step),
+                )
 
         
 
@@ -1158,6 +1238,14 @@ def _run_generator_training(
             and global_step % log_img_interval == 0
         )
         logged_images_this_step = False
+        if should_eval or should_log_images or should_log_vae_images:
+            diag_log(
+                "periodic hooks triggered "
+                f"(should_eval={should_eval}, should_log_images={should_log_images}, "
+                f"should_log_vae_images={should_log_vae_images})",
+                step=global_step,
+                force=True,
+            )
 
         if (
             should_log_vae_images
@@ -1165,14 +1253,19 @@ def _run_generator_training(
             and phase_trains_vae
             and reconstructions is not None
         ):
-            log_vae_reconstructions(
-                global_step=global_step,
-                originals=images,
-                reconstructions=reconstructions,
-                save_dir=samples_dir,
-                num_images=num_eval_images,
-                wandb_run=wandb_run,
-                save_to_disk=save_eval_samples_to_disk,
+            run_diag_stage(
+                global_step,
+                "log_vae_reconstructions",
+                lambda: log_vae_reconstructions(
+                    global_step=global_step,
+                    originals=images,
+                    reconstructions=reconstructions,
+                    save_dir=samples_dir,
+                    num_images=num_eval_images,
+                    wandb_run=wandb_run,
+                    save_to_disk=save_eval_samples_to_disk,
+                ),
+                force=True,
             )
 
         if should_eval:
@@ -1190,26 +1283,31 @@ def _run_generator_training(
                     given_sudoku_numbers_for_samples = resolve_log_eval_given_numbers(
                         given_sudoku_numbers
                     )
-                metrics = evaluate(
-                    ema_eval_model,
-                    val_loader,
-                    device,
-                    num_images=cfg.trainer.get("num_fid_eval_images", 50000),
-                    vae=vae,
-                    real_dataset_path=fid_reference_path,
-                    metrics=eval_metrics,
-                    img_height=img_size,
-                    img_width=img_size,
-                    batch_size=cfg.trainer.get("eval_batch_size", 64),
-                    online_encoding=online_encoding,
-                    online_encoding_use_mode=online_encoding_use_mode,
-                    vae_scale_factor=vae_scale_factor,
-                    fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
-                    fid_cache_root=cfg.trainer.get("fid_cache_root", None),
-                    fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
-                    fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
-                    fid_distributed=bool(cfg.trainer.get("fid_distributed", True)),
-                    given_sudoku_numbers=given_sudoku_numbers,
+                metrics = run_diag_stage(
+                    global_step,
+                    "evaluate_generator_metrics",
+                    lambda: evaluate(
+                        ema_eval_model,
+                        val_loader,
+                        device,
+                        num_images=cfg.trainer.get("num_fid_eval_images", 50000),
+                        vae=vae,
+                        real_dataset_path=fid_reference_path,
+                        metrics=eval_metrics,
+                        img_height=img_size,
+                        img_width=img_size,
+                        batch_size=cfg.trainer.get("eval_batch_size", 64),
+                        online_encoding=online_encoding,
+                        online_encoding_use_mode=online_encoding_use_mode,
+                        vae_scale_factor=vae_scale_factor,
+                        fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
+                        fid_cache_root=cfg.trainer.get("fid_cache_root", None),
+                        fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
+                        fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                        fid_distributed=bool(cfg.trainer.get("fid_distributed", True)),
+                        given_sudoku_numbers=given_sudoku_numbers,
+                    ),
+                    force=True,
                 )
                 fid = metrics.get("fid", None)
                 inception_score_mean = metrics.get("inception_score_mean", None)
@@ -1228,13 +1326,33 @@ def _run_generator_training(
                             print(f"[Eval] Step {global_step}: Sudoku Accuracy ({difficulty}) = {acc_value:.6f}")
                     if wandb_run is not None:
                         if fid is not None:
-                            wandb_run.log({"eval/FID": fid}, step=global_step)
+                            run_diag_stage(
+                                global_step,
+                                "wandb_log_eval_fid",
+                                lambda: wandb_run.log({"eval/FID": fid}, step=global_step),
+                            )
                         if inception_score_mean is not None:
-                            wandb_run.log({"eval/Inception_Score": inception_score_mean}, step=global_step)
-                            wandb_run.log({"eval/Inception_Score_Std": inception_score_std}, step=global_step)
+                            run_diag_stage(
+                                global_step,
+                                "wandb_log_eval_inception",
+                                lambda: wandb_run.log(
+                                    {
+                                        "eval/Inception_Score": inception_score_mean,
+                                        "eval/Inception_Score_Std": inception_score_std,
+                                    },
+                                    step=global_step,
+                                ),
+                            )
                         if accuracy is not None:
                             for difficulty, acc_value in accuracy.items():
-                                wandb_run.log({f"eval/Accuracy_{difficulty}": acc_value}, step=global_step)
+                                run_diag_stage(
+                                    global_step,
+                                    f"wandb_log_eval_accuracy_{difficulty}",
+                                    lambda difficulty=difficulty, acc_value=acc_value: wandb_run.log(
+                                        {f"eval/Accuracy_{difficulty}": acc_value},
+                                        step=global_step,
+                                    ),
+                                )
                     if num_eval_images > 0:
                         try:
                             batch = next(iter(val_loader)) if val_loader is not None else None
@@ -1251,47 +1369,57 @@ def _run_generator_training(
                                 batch = (images, labels)
                         except Exception:
                             batch = None
-                        log_eval_samples(
-                            global_step=global_step,
-                            model=ema_eval_model,
-                            vae=vae,
-                            device=device,
-                            num_patches=num_patches,
-                            dim_patch=dim_patch,
-                            patch_size=patch_size,
-                            img_size=img_size,
-                            save_dir=samples_dir,
-                            num_images=num_eval_images,
-                            batch_size=4,
-                            batch=batch,
-                            num_classes=unwrap_model(model).n_classes,
-                            amp_context=amp_context,
-                            wandb_run=wandb_run,
-                            latent_mode=latent_mode,
-                            online_encoding=online_encoding,
-                            online_encoding_use_mode=online_encoding_use_mode,
-                            vae_scale_factor=vae_scale_factor,
-                            given_sudoku_numbers=given_sudoku_numbers_for_samples,
-                            log_attention_heatmaps=log_attention_heatmaps,
-                            sudoku_evaluator=sudoku_evaluator,
-                            save_to_disk=save_eval_samples_to_disk,
+                        run_diag_stage(
+                            global_step,
+                            "log_eval_samples_during_eval",
+                            lambda: log_eval_samples(
+                                global_step=global_step,
+                                model=ema_eval_model,
+                                vae=vae,
+                                device=device,
+                                num_patches=num_patches,
+                                dim_patch=dim_patch,
+                                patch_size=patch_size,
+                                img_size=img_size,
+                                save_dir=samples_dir,
+                                num_images=num_eval_images,
+                                batch_size=4,
+                                batch=batch,
+                                num_classes=unwrap_model(model).n_classes,
+                                amp_context=amp_context,
+                                wandb_run=wandb_run,
+                                latent_mode=latent_mode,
+                                online_encoding=online_encoding,
+                                online_encoding_use_mode=online_encoding_use_mode,
+                                vae_scale_factor=vae_scale_factor,
+                                given_sudoku_numbers=given_sudoku_numbers_for_samples,
+                                log_attention_heatmaps=log_attention_heatmaps,
+                                sudoku_evaluator=sudoku_evaluator,
+                                save_to_disk=save_eval_samples_to_disk,
+                            ),
+                            force=True,
                         )
 
             if phase_trains_vae and vae_eval_enabled:
                 vae_eval_model = select_model_for_eval(vae, vae_ema_model)
                 vae_metrics: dict[str, float] = {}
                 if bool(eval_metrics.get("rfid", False)) and num_rfid_eval_images > 0:
-                    rfid_metrics = evaluate_vae_reconstruction(
-                        vae=vae_eval_model,
-                        loader=vae_eval_loader,
-                        device=device,
-                        num_images=num_rfid_eval_images,
-                        metrics={"rfid": True},
-                        lpips_model=None,
-                        fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
-                        fid_cache_root=cfg.trainer.get("fid_cache_root", None),
-                        fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
-                        fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                    rfid_metrics = run_diag_stage(
+                        global_step,
+                        "evaluate_vae_rfid",
+                        lambda: evaluate_vae_reconstruction(
+                            vae=vae_eval_model,
+                            loader=vae_eval_loader,
+                            device=device,
+                            num_images=num_rfid_eval_images,
+                            metrics={"rfid": True},
+                            lpips_model=None,
+                            fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
+                            fid_cache_root=cfg.trainer.get("fid_cache_root", None),
+                            fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
+                            fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                        ),
+                        force=True,
                     )
                     vae_metrics.update(rfid_metrics)
                 want_psnr_or_lpips = bool(eval_metrics.get("psnr", False)) or bool(
@@ -1302,17 +1430,22 @@ def _run_generator_training(
                         "psnr": bool(eval_metrics.get("psnr", False)),
                         "lpips": bool(eval_metrics.get("lpips", False)),
                     }
-                    psnr_lpips_metrics = evaluate_vae_reconstruction(
-                        vae=vae_eval_model,
-                        loader=vae_eval_loader,
-                        device=device,
-                        num_images=num_vae_eval_images,
-                        metrics=quality_metrics,
-                        lpips_model=vae_eval_lpips_model if quality_metrics["lpips"] else None,
-                        fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
-                        fid_cache_root=cfg.trainer.get("fid_cache_root", None),
-                        fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
-                        fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                    psnr_lpips_metrics = run_diag_stage(
+                        global_step,
+                        "evaluate_vae_psnr_lpips",
+                        lambda: evaluate_vae_reconstruction(
+                            vae=vae_eval_model,
+                            loader=vae_eval_loader,
+                            device=device,
+                            num_images=num_vae_eval_images,
+                            metrics=quality_metrics,
+                            lpips_model=vae_eval_lpips_model if quality_metrics["lpips"] else None,
+                            fid_tmp_dir=cfg.trainer.get("fid_tmp_dir", None),
+                            fid_cache_root=cfg.trainer.get("fid_cache_root", None),
+                            fid_real_cache_name=cfg.trainer.get("fid_real_cache_name", None),
+                            fid_samples_find_deep=bool(cfg.trainer.get("fid_samples_find_deep", False)),
+                        ),
+                        force=True,
                     )
                     vae_metrics.update(psnr_lpips_metrics)
                 if is_main_process:
@@ -1334,13 +1467,22 @@ def _run_generator_training(
                         if lpips_value is not None:
                             to_log["eval/LPIPS"] = float(lpips_value)
                         if to_log:
-                            wandb_run.log(to_log, step=global_step)
+                            run_diag_stage(
+                                global_step,
+                                "wandb_log_eval_vae_metrics",
+                                lambda: wandb_run.log(to_log, step=global_step),
+                            )
 
             if distributed:
                 loss_tensor = torch.full((1,), float("nan"), device=device, dtype=torch.float32)
                 if local_val_loss is not None and is_main_process:
                     loss_tensor.fill_(float(local_val_loss))
-                dist.broadcast(loss_tensor, src=0)
+                run_diag_stage(
+                    global_step,
+                    "broadcast_eval_loss",
+                    lambda: dist.broadcast(loss_tensor, src=0),
+                    force=True,
+                )
                 value = float(loss_tensor.item())
                 synced_val_loss = None if math.isnan(value) else value
             else:
@@ -1365,7 +1507,12 @@ def _run_generator_training(
                     )
 
             if distributed:
-                dist.barrier()
+                run_diag_stage(
+                    global_step,
+                    "post_eval_barrier",
+                    lambda: barrier_if_distributed(device),
+                    force=True,
+                )
 
         if should_log_images and not logged_images_this_step:
             ema_eval_model = select_model_for_eval(model, ema_model)
@@ -1394,37 +1541,54 @@ def _run_generator_training(
                     given_sudoku_numbers_for_samples = resolve_log_eval_given_numbers(
                         given_sudoku_numbers
                     )
-                log_eval_samples(
-                    global_step=global_step,
-                    model=ema_eval_model,
-                    vae=vae,
-                    device=device,
-                    num_patches=num_patches,
-                    dim_patch=dim_patch,
-                    patch_size=patch_size,
-                    img_size=img_size,
-                    save_dir=samples_dir,
-                    num_images=num_eval_images,
-                    batch_size=4,
-                    batch=batch,
-                    num_classes=int(meta["n_classes"]),
-                    amp_context=amp_context,
-                    wandb_run=wandb_run,
-                    latent_mode=latent_mode,
-                    online_encoding=online_encoding,
-                    online_encoding_use_mode=online_encoding_use_mode,
-                    vae_scale_factor=vae_scale_factor,
-                    given_sudoku_numbers=given_sudoku_numbers_for_samples,
-                    log_attention_heatmaps=log_attention_heatmaps,
-                    sudoku_evaluator=sudoku_evaluator,
-                    save_to_disk=save_eval_samples_to_disk,
+                run_diag_stage(
+                    global_step,
+                    "log_eval_samples_periodic",
+                    lambda: log_eval_samples(
+                        global_step=global_step,
+                        model=ema_eval_model,
+                        vae=vae,
+                        device=device,
+                        num_patches=num_patches,
+                        dim_patch=dim_patch,
+                        patch_size=patch_size,
+                        img_size=img_size,
+                        save_dir=samples_dir,
+                        num_images=num_eval_images,
+                        batch_size=4,
+                        batch=batch,
+                        num_classes=int(meta["n_classes"]),
+                        amp_context=amp_context,
+                        wandb_run=wandb_run,
+                        latent_mode=latent_mode,
+                        online_encoding=online_encoding,
+                        online_encoding_use_mode=online_encoding_use_mode,
+                        vae_scale_factor=vae_scale_factor,
+                        given_sudoku_numbers=given_sudoku_numbers_for_samples,
+                        log_attention_heatmaps=log_attention_heatmaps,
+                        sudoku_evaluator=sudoku_evaluator,
+                        save_to_disk=save_eval_samples_to_disk,
+                    ),
+                    force=True,
                 )
         maybe_save_checkpoint(global_step)
 
         if is_main_process:
             progress.set_postfix(loss=f"{scalar_loss:.4f}")
+        set_diag_stage(global_step, "train_step_end")
+        if diagnostics_enabled and stall_trace_timeout_seconds > 0:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+            except Exception:
+                pass
     if checkpoint_cfg is not None and checkpoint_cfg.get("save_on_exit", False):
         maybe_save_checkpoint(last_step, is_final=True)
+
+    if diagnostics_enabled and stall_trace_timeout_seconds > 0:
+        try:
+            faulthandler.cancel_dump_traceback_later()
+        except Exception:
+            pass
 
     if trainer is None:
         if wandb_run is not None:

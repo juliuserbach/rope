@@ -404,9 +404,7 @@ def log_eval_samples(
         if save_to_disk and save_dir_step is not None:
             sample_path = save_dir_step / f"sample_{idx:02d}.png"
             save_image(comparison, sample_path, nrow=len(panels))
-            if logged_images is not None:
-                logged_images.append(wandb.Image(str(sample_path)))
-        elif logged_images is not None:
+        if logged_images is not None:
             grid = make_grid(comparison, nrow=len(panels))
             logged_images.append(wandb.Image(grid, caption=f"sample {idx:02d}"))
 
@@ -449,17 +447,12 @@ def log_eval_samples(
                     )
                 heatmaps_saved += 1
                 if attention_logged_images is not None:
-                    if save_to_disk and heatmap_dir is not None:
-                        attention_logged_images.append(
-                            wandb.Image(str(heatmap_path), caption=title)
-                        )
-                    else:
-                        attention_image = heatmap.detach().float().cpu()
-                        if attention_image.ndim == 2:
-                            attention_image = attention_image.unsqueeze(0)
-                        attention_logged_images.append(
-                            wandb.Image(attention_image, caption=title)
-                        )
+                    attention_image = heatmap.detach().float().cpu()
+                    if attention_image.ndim == 2:
+                        attention_image = attention_image.unsqueeze(0)
+                    attention_logged_images.append(
+                        wandb.Image(attention_image, caption=title)
+                    )
         if heatmaps_saved:
             if save_to_disk and heatmap_dir is not None:
                 print(f"[Eval] Saved {heatmaps_saved} attention maps to {heatmap_dir}")
@@ -529,11 +522,7 @@ def log_vae_reconstructions(
         if save_to_disk and save_dir_step is not None:
             sample_path = save_dir_step / f"sample_{idx:02d}.png"
             save_image(comparison, sample_path, nrow=2)
-            if logged_images is not None:
-                logged_images.append(
-                    wandb.Image(str(sample_path), caption="original | reconstruction")
-                )
-        elif logged_images is not None:
+        if logged_images is not None:
             grid = make_grid(comparison, nrow=2)
             logged_images.append(
                 wandb.Image(grid, caption="original | reconstruction")
