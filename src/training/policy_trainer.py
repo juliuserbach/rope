@@ -71,6 +71,11 @@ from .checkpoint import (
     CheckpointManager,
     _normalize_metrics,
 )
+from .param_scoping import (
+    apply_generator_trainable_scope,
+    collect_trainable_parameters,
+    normalize_generator_trainable_scope,
+)
 from .base_trainer import BaseTrainer
 from src.patch_utils import sample_permutations
 
@@ -282,6 +287,9 @@ def _run_policy_training(
             "or set freeze_generator=false to train from scratch."
         )
     generator_training_enabled = not bool(cfg.freeze_generator)
+    generator_trainable_scope = normalize_generator_trainable_scope(
+        getattr(cfg.trainer, "generator_trainable_scope", "all")
+    )
 
     if trainer is None:
         dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
@@ -347,7 +355,10 @@ def _run_policy_training(
     else:
         generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
     if generator_training_enabled:
+        apply_generator_trainable_scope(generator, scope=generator_trainable_scope)
         generator.train()
+        if is_rank0(rank):
+            print(f"[Params] Generator trainable scope: {generator_trainable_scope}")
     generator_base = generator
     ema_decay = float(getattr(cfg.trainer, "ema_decay", 0.0))
     ema_model: EMA | None = None
@@ -581,8 +592,14 @@ def _run_policy_training(
 
     optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.grpo.lr))
     if generator_training_enabled:
+        trainable_generator_params = collect_trainable_parameters(generator)
+        if not trainable_generator_params:
+            raise ValueError(
+                "Generator training enabled but no generator parameters are trainable. "
+                "Check trainer.generator_trainable_scope."
+            )
         optimiser_generator = torch.optim.AdamW(
-            generator.parameters(),
+            trainable_generator_params,
             lr=float(cfg.optim.lr),
             weight_decay=float(cfg.optim.weight_decay),
             betas=cfg.optim.betas,

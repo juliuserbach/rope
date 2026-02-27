@@ -62,6 +62,11 @@ from .scheduling import (
     step_scheduler_on_step,
     step_scheduler_on_epoch,
 )
+from .param_scoping import (
+    apply_generator_trainable_scope,
+    collect_trainable_parameters,
+    normalize_generator_trainable_scope,
+)
 from .base_trainer import BaseTrainer
 from src.patch_utils import (
     parameter_breakdown,
@@ -304,6 +309,15 @@ def _run_generator_training(
 
     loss_cfg_raw = OmegaConf.to_container(getattr(cfg.trainer, "loss", None), resolve=True)
     loss_cfg = dict(loss_cfg_raw) if isinstance(loss_cfg_raw, dict) else {}
+    generator_training_objective = str(
+        getattr(cfg.trainer, "generator_training_objective", "wrapper")
+    ).strip().lower()
+    if generator_training_objective not in {"wrapper", "mar_native"}:
+        raise ValueError(
+            "trainer.generator_training_objective must be one of: wrapper, mar_native"
+        )
+    if is_main_process:
+        print(f"[Generator] training objective: {generator_training_objective}")
     recon_type = str(loss_cfg.get("recon_type", "l1")).lower()
     if recon_type not in {"l1", "mse"}:
         raise ValueError("trainer.loss.recon_type must be 'l1' or 'mse'.")
@@ -368,8 +382,14 @@ def _run_generator_training(
     model: torch.nn.Module | None = None
     ema_model: EMA | None = None
     vae_ema_model: EMA | None = None
+    generator_trainable_scope = normalize_generator_trainable_scope(
+        getattr(cfg.trainer, "generator_trainable_scope", "all")
+    )
     if mode_uses_generator:
         model, _ = build_generator_from_cfg(cfg.model, device=device)
+        apply_generator_trainable_scope(model, scope=generator_trainable_scope)
+        if is_main_process:
+            print(f"[Params] Generator trainable scope: {generator_trainable_scope}")
         ema_model = EMA(
             model,
             beta=getattr(cfg.trainer, "ema_decay", 0.9999),
@@ -628,7 +648,15 @@ def _run_generator_training(
     if mode_uses_generator:
         if model is None:
             raise RuntimeError("Generator training mode is active but generator model is not initialized.")
-        optimizer_param_groups.append({"params": model.parameters(), "lr": float(cfg.optim.lr)})
+        trainable_generator_params = collect_trainable_parameters(model)
+        if not trainable_generator_params:
+            raise ValueError(
+                "Generator training mode selected but no generator parameters are trainable. "
+                "Check trainer.generator_trainable_scope."
+            )
+        optimizer_param_groups.append(
+            {"params": trainable_generator_params, "lr": float(cfg.optim.lr)}
+        )
     vae_lr = float(getattr(cfg.trainer, "vae_lr", cfg.optim.lr))
     vae_weight_decay = float(getattr(cfg.trainer, "vae_weight_decay", cfg.optim.weight_decay))
     if mode_trains_vae and vae is not None:
@@ -681,10 +709,14 @@ def _run_generator_training(
             if is_main_process:
                 print(f"[Checkpoint] Loading checkpoint from {ckpt_path}")
             checkpoint_payload = torch.load(ckpt_path, map_location="cpu")
+            if not isinstance(checkpoint_payload, dict):
+                checkpoint_payload = {"model": checkpoint_payload}
 
             if model is not None:
                 module_to_load = unwrap_model(model)
                 model_state = checkpoint_payload.get("model")
+                if model_state is None:
+                    model_state = checkpoint_payload.get("model_ema")
                 if model_state is None:
                     raise KeyError("Checkpoint payload did not contain 'model' state.")
                 module_to_load.load_state_dict(model_state, strict=load_strict)
@@ -699,17 +731,31 @@ def _run_generator_training(
 
             optimizer_state = checkpoint_payload.get("optimizer")
             if optimizer_state is not None:
-                optimizer.load_state_dict(optimizer_state)
+                try:
+                    optimizer.load_state_dict(optimizer_state)
+                except Exception as exc:
+                    if is_main_process:
+                        print(f"[Checkpoint] Skipping optimizer state load due to mismatch: {exc}")
             disc_optimizer_state = checkpoint_payload.get("optimizer_discriminator")
             if optimizer_discriminator is not None and disc_optimizer_state is not None:
-                optimizer_discriminator.load_state_dict(disc_optimizer_state)
+                try:
+                    optimizer_discriminator.load_state_dict(disc_optimizer_state)
+                except Exception as exc:
+                    if is_main_process:
+                        print(
+                            f"[Checkpoint] Skipping discriminator optimizer state load due to mismatch: {exc}"
+                        )
             # set lr to cfg.optim.lr in case it differs from the checkpoint
             # for param_group in optimizer.param_groups:
             #     param_group["lr"] = cfg.optim.lr
 
             scheduler_state = checkpoint_payload.get("scheduler")
             if scheduler is not None and scheduler_state is not None:
-                scheduler.load_state_dict(scheduler_state)
+                try:
+                    scheduler.load_state_dict(scheduler_state)
+                except Exception as exc:
+                    if is_main_process:
+                        print(f"[Checkpoint] Skipping scheduler state load due to mismatch: {exc}")
             #     scheduler.base_lrs = [group["lr"] for group in optimizer.param_groups]
             #     if hasattr(scheduler, "_last_lr"):
             #         scheduler._last_lr = scheduler.base_lrs.copy()
@@ -982,28 +1028,39 @@ def _run_generator_training(
                             )
                 patch_tokens = module_ref.patchify(canvas, module_ref.patch_size)  # (B, N, dim_patch)
 
-                perm = sample_permutations(images.size(0), num_patches, device)
-                ordered_tokens = gather_by_permutation(patch_tokens, perm)
-                train_step_kwargs = dict(
-                    history=ordered_tokens,
-                    history_idx=perm,
-                    query_idx=perm,
-                    condition=labels,
-                    target=ordered_tokens,
+                use_mar_native_objective = (
+                    generator_training_objective == "mar_native"
+                    and hasattr(module_ref, "mar_forward_loss")
                 )
-                forward_train_kwargs = dict(train_step_kwargs)
-                forward_train_kwargs["return_train_loss"] = True
-                forward_train_kwargs["history_is_latent"] = False
-                if model is None:
-                    raise RuntimeError("Generator phase is active but generator model is not initialized.")
-                try:
-                    # Route the gradient-producing pass through the wrapped DDP module.
-                    generator_loss = model(**forward_train_kwargs)
-                except TypeError as exc:
-                    # Backward-compatible fallback for generator variants without forward dispatch.
-                    if "return_train_loss" not in str(exc):
-                        raise
-                    generator_loss = module_ref.train_step(**train_step_kwargs)
+                if use_mar_native_objective:
+                    generator_loss = module_ref.mar_forward_loss(
+                        patch_tokens=patch_tokens,
+                        condition=labels,
+                        deterministic_loss=False,
+                    )
+                else:
+                    perm = sample_permutations(images.size(0), num_patches, device)
+                    ordered_tokens = gather_by_permutation(patch_tokens, perm)
+                    train_step_kwargs = dict(
+                        history=ordered_tokens,
+                        history_idx=perm,
+                        query_idx=perm,
+                        condition=labels,
+                        target=ordered_tokens,
+                    )
+                    forward_train_kwargs = dict(train_step_kwargs)
+                    forward_train_kwargs["return_train_loss"] = True
+                    forward_train_kwargs["history_is_latent"] = False
+                    if model is None:
+                        raise RuntimeError("Generator phase is active but generator model is not initialized.")
+                    try:
+                        # Route the gradient-producing pass through the wrapped DDP module.
+                        generator_loss = model(**forward_train_kwargs)
+                    except TypeError as exc:
+                        # Backward-compatible fallback for generator variants without forward dispatch.
+                        if "return_train_loss" not in str(exc):
+                            raise
+                        generator_loss = module_ref.train_step(**train_step_kwargs)
                 generator_loss = generator_loss.float()
 
             if phase_trains_vae and phase_uses_generator:

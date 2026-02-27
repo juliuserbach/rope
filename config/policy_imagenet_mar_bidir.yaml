@@ -14,8 +14,7 @@ run:
   device: cuda
   output_dir: ${hydra:run.dir}
 
-# Set GENERATOR_CKPT to your pretrained MAR checkpoint path.
-generator_checkpoint: ${oc.env:GENERATOR_CKPT,pretrained_models/mar/checkpoint-last.pth}
+generator_checkpoint: pretrained_models/mar/checkpoint-last.pth
 generator_checkpoint_state_key: model_ema
 freeze_generator: true
 

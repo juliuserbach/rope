@@ -1,0 +1,65 @@
+defaults:
+  - trainer: base
+  - model: mar_external_base
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+logging:
+  name: imagenet_mar_diffloss_lr0_sanity
+
+optim:
+  lr: 0.0
+  scheduler: null
+
+trainer:
+  training_mode: generator_only
+  generator_training_objective: mar_native
+  generator_trainable_scope: all
+  batch_size: 16
+  num_workers: 8
+  max_steps: 1
+  log_interval: 1
+  eval_interval: 1
+  log_img_interval: 1
+  num_eval_samples: 8
+  online_encoding: false
+  eval_metrics:
+    fid: false
+    inception_score: false
+  checkpoint:
+    load_path: pretrained_models/mar/checkpoint-last.pth
+    save_on_exit: false
+
+model:
+  generator:
+    num_sampling_steps: 100
+    head:
+      type: diffloss
+      train_fp32: false
+      num_sampling_steps: ${..num_sampling_steps}
+
+# expose frequently used fields at the root for legacy modules
+img_size: ${model.img_size}
+image_size: ${env.image_size}
+patch_size: ${env.patch_size}
+dim_latent: ${model.dim_latent}
+n_classes: ${model.n_classes}
+num_diffusion_steps: ${model.num_diffusion_steps}
+img_chs: ${model.img_chs}
+
+batch_size: ${trainer.batch_size}
+train_steps: ${trainer.max_steps}
+device: ${run.device}
+
+latent: ${env.latent}
+use_lpips: ${env.use_lpips}
+pointer_d: ${env.pointer_d}

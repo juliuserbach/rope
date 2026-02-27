@@ -5,7 +5,7 @@ patch_size: 1
 img_chs: 16
 dim_latent: 16
 n_classes: 1000
-use_class_conditioning: false
+use_class_conditioning: true
 label_drop_prob: 0.0
 grad_checkpointing: false
 num_diffusion_steps: ${.generator.num_sampling_steps}
@@ -32,5 +32,23 @@ generator:
   diffloss_d: 6
   diffloss_w: 1024
   num_sampling_steps: 100
+  head:
+    # Supported: diffloss | flowmatch | meanflow (reserved, not implemented yet).
+    type: diffloss
+    # When true, force FP32 computation in head loss even under BF16 autocast.
+    # Defaults to true for flowmatch, false for diffloss if omitted.
+    train_fp32: false
+    # FlowMatch-only options (ignored when type=diffloss).
+    depth: ${..diffloss_d}
+    width: ${..diffloss_w}
+    num_sampling_steps: ${..num_sampling_steps}
+    logit_sampling:
+      enabled: false
+      mean: 0.0
+      std: 1.0
+    uncertainty_head:
+      enabled: false
+      logvar_min: -7.0
+      logvar_max: 7.0
   diffusion_batch_mul: 4
   grad_checkpointing: ${..grad_checkpointing}

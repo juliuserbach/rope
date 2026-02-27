@@ -230,17 +230,31 @@ def log_eval_samples(
     if vae_module is not None:
         vae_module.eval()
     
-    # sample deterministic labels if using class conditioning if num_classes is
-    if num_classes is not None and num_classes > 0:
-        labels = torch.arange(num_classes, device=device).repeat(math.ceil(num_images / num_classes))[:num_images]
-    else:
-        labels = None
-
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
-    if labels is not None:
-        labels = labels.to(device=device, dtype=torch.long)
-    elif use_class_conditioning:
-        raise ValueError("Class conditioning enabled but dataset did not provide labels.")
+    labels_from_batch = False
+    labels = None
+    if use_class_conditioning:
+        batch_labels: torch.Tensor | None = None
+        if batch is not None:
+            _, batch_labels_raw = batch
+            if batch_labels_raw is not None:
+                batch_labels = batch_labels_raw.to(device=device, dtype=torch.long).view(-1)
+
+        if batch_labels is not None and batch_labels.numel() >= batch_size:
+            candidate = batch_labels[:batch_size]
+            if torch.all(candidate >= 0):
+                labels = candidate
+                labels_from_batch = True
+        if labels is None:
+            if num_classes is None or num_classes <= 0:
+                raise ValueError(
+                    "Class conditioning enabled but no valid labels were available. "
+                    "Provide a labelled batch or set num_classes > 0."
+                )
+            labels = torch.arange(num_classes, device=device).repeat(
+                math.ceil(batch_size / num_classes)
+            )[:batch_size].to(dtype=torch.long)
+
     was_training = model.training
     model.eval()
     model = unwrap_model(model)
@@ -390,9 +404,13 @@ def log_eval_samples(
     attention_logged_images: list[wandb.Image] | None = (
         [] if (wandb_run is not None and log_attention_heatmaps) else None
     )
+    show_reference_panel = batch is not None and originals is not None
+    if use_class_conditioning and not labels_from_batch:
+        show_reference_panel = False
+
     for idx in range(num_to_save):
         panels: list[torch.Tensor] = []
-        if batch is not None and originals is not None:
+        if show_reference_panel:
             # expand to 1 channel to 3 channels if needed
             originals_ = originals[idx].expand(3, -1, -1)
             panels.append(originals_)
