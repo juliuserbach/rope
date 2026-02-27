@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, Optional
 from src.vae import AutoencoderKL
 
-import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
 from src.utils import get_vae_scale_factor, prefill_sudoku_history
@@ -67,7 +66,13 @@ class Environment():
         self.device = device
         self.vae = vae
         self.online_encode = online_encode
-        self.lpips_fn = lpips.LPIPS(net='alex').to(device)
+        reward_cfg = config.get("reward", {})
+        self.lpips_fn = None
+        lpips_weight = float(reward_cfg.get("lpips_weight", 0.0))
+        if bool(config.get("use_lpips", False)) or lpips_weight > 0.0:
+            import lpips
+
+            self.lpips_fn = lpips.LPIPS(net="alex").to(device)
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
         self.config = config
@@ -84,32 +89,32 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.group_size = 1
         self.base_batch_size = None
-        self.diffusion_reward = config["reward"].get("diffusion_reward", False)
-        self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
+        self.diffusion_reward = reward_cfg.get("diffusion_reward", False)
+        self.diffusion_reward_scale = reward_cfg.get("diffusion_reward_scale", 0.1)
         self.diffusion_reward_mode = str(
-            config["reward"].get("diffusion_reward_mode", "per_step")
+            reward_cfg.get("diffusion_reward_mode", "per_step")
         ).lower()
-        self.log_prob_reward = config["reward"].get("log_prob_reward", False)
-        self.log_prob_reward_scale = config["reward"].get("log_prob_reward_scale", 1.0)
+        self.log_prob_reward = reward_cfg.get("log_prob_reward", False)
+        self.log_prob_reward_scale = reward_cfg.get("log_prob_reward_scale", 1.0)
         self.log_prob_reward_mode = str(
-            config["reward"].get("log_prob_reward_mode", "per_step")
+            reward_cfg.get("log_prob_reward_mode", "per_step")
         ).lower()
         self.log_prob_reward_jacfwd = bool(
-            config["reward"].get("log_prob_reward_jacfwd", True)
+            reward_cfg.get("log_prob_reward_jacfwd", True)
         )
         self.log_prob_reward_num_samples = int(
-            config["reward"].get("log_prob_reward_num_samples", 1)
+            reward_cfg.get("log_prob_reward_num_samples", 1)
         )
         if self.log_prob_reward_num_samples < 1:
             raise ValueError("log_prob_reward_num_samples must be >= 1.")
         self.log_prob_reward_noise_by_index = bool(
-            config["reward"].get("log_prob_reward_noise_by_index", False)
+            reward_cfg.get("log_prob_reward_noise_by_index", False)
         )
         self.log_prob_reward_compile = bool(
-            config["reward"].get("log_prob_reward_compile", False)
+            reward_cfg.get("log_prob_reward_compile", False)
         )
         log_prob_precision = str(
-            config["reward"].get("log_prob_reward_precision", "fp32")
+            reward_cfg.get("log_prob_reward_precision", "fp32")
         ).lower()
         if log_prob_precision in {"float32", "32"}:
             log_prob_precision = "fp32"
@@ -121,7 +126,7 @@ class Environment():
             )
         self.log_prob_reward_precision = log_prob_precision
         self.log_prob_reward_target = str(
-            config["reward"].get("log_prob_reward_target", "sample")
+            reward_cfg.get("log_prob_reward_target", "sample")
         ).lower()
         if self.log_prob_reward_target in {"gt", "ground-truth", "groundtruth"}:
             self.log_prob_reward_target = "ground_truth"
@@ -132,17 +137,17 @@ class Environment():
                 "log_prob_reward_target must be 'sample' or 'ground_truth'."
             )
         self.divergence_method = str(
-            config["reward"].get("divergence_method", "exact")
+            reward_cfg.get("divergence_method", "exact")
         ).lower()
         self.hutchinson_noise_type = str(
-            config["reward"].get("hutchinson_noise_type", "rademacher")
+            reward_cfg.get("hutchinson_noise_type", "rademacher")
         ).lower()
         self.hutchinson_samples = int(
-            config["reward"].get("hutchinson_samples", 1)
+            reward_cfg.get("hutchinson_samples", 1)
         )
-        self.solution_set_enabled = bool(config["reward"].get("solution_set", False))
-        self.solution_set_max = int(config["reward"].get("solution_set_max", 6))
-        validity_mode = str(config["reward"].get("validity_mode", "solvable")).lower().strip()
+        self.solution_set_enabled = bool(reward_cfg.get("solution_set", False))
+        self.solution_set_max = int(reward_cfg.get("solution_set_max", 6))
+        validity_mode = str(reward_cfg.get("validity_mode", "solvable")).lower().strip()
         if validity_mode in {"valid", "validity", "local_validity"}:
             validity_mode = "local"
         if validity_mode not in {"solvable", "local"}:
@@ -845,7 +850,10 @@ class Environment():
                 timing, "env/logprob_decoder_forward", decoder_forward_timer, mask.device
             )
             query_len = safe_query_idx.shape[1]
-            decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
+            # Some generator adapters (e.g., MAR) expose a history latent size that
+            # differs from the diffusion-conditioning width returned by forward().
+            # Flatten using the runtime decoder output width to keep z/noise aligned.
+            decoder_out_flat = decoder_out.view(-1, decoder_out.shape[-1])
             force_fp32_logprob = self.log_prob_reward_precision == "fp32"
             disable_autocast = (
                 torch.autocast(device_type="cuda", enabled=False)
@@ -880,6 +888,7 @@ class Environment():
                         if self.log_prob_reward_compile
                         else self.generator.flow_head.log_prob
                     )
+                    logprob_eval_timer = _timing_start(timing, mask.device)
                     log_prob_flat = log_prob_fn(
                         x=target_for_logprob,
                         z=decoder_out_work,
@@ -888,10 +897,23 @@ class Environment():
                         hutchinson_noise_type=self.hutchinson_noise_type,
                         hutchinson_samples=self.hutchinson_samples,
                     )
+                    _timing_end(
+                        timing,
+                        "env/logprob_log_prob_eval",
+                        logprob_eval_timer,
+                        mask.device,
+                    )
                     if need_sampled_patch:
+                        logprob_sample_timer = _timing_start(timing, mask.device)
                         sampled_flat = self.generator.flow_head.sample(
                             z=decoder_out_work,
                             cfg=1.0,
+                        )
+                        _timing_end(
+                            timing,
+                            "env/logprob_sample_head",
+                            logprob_sample_timer,
+                            mask.device,
                         )
                         sampled_patch = sampled_flat.view(
                             batch_size, query_len, self.generator.dim_patch
@@ -934,6 +956,7 @@ class Environment():
                         if self.log_prob_reward_compile
                         else self.generator.flow_head.sample_with_log_prob
                     )
+                    logprob_sample_timer = _timing_start(timing, mask.device)
                     sampled_flat, log_prob_flat = sample_fn(
                         z=decoder_out_rep,
                         cfg=1.0,
@@ -942,6 +965,12 @@ class Environment():
                         hutchinson_noise_type=self.hutchinson_noise_type,
                         hutchinson_samples=self.hutchinson_samples,
                         noise=noise_flat,
+                    )
+                    _timing_end(
+                        timing,
+                        "env/logprob_sample_with_log_prob",
+                        logprob_sample_timer,
+                        mask.device,
                     )
                     # end_event.record()
                     # torch.cuda.synchronize()
@@ -963,14 +992,39 @@ class Environment():
             _timing_end(timing, "env/logprob_flow_block", logprob_flow_timer, mask.device)
         else:
             generate_timer = _timing_start(timing, mask.device)
-            sampled_patch, sampled_patch_latent = self.generator.generate(
-                history_latent,
-                history_idx,
+            generate_kwargs = dict(
+                history=history_latent,
+                history_idx=history_idx,
                 query_idx=safe_query_idx,
                 condition=condition,
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )
+            generate_out = None
+            if timing is not None:
+                try:
+                    generate_out = self.generator.generate(
+                        **generate_kwargs,
+                        return_timing=True,
+                    )
+                except TypeError:
+                    generate_out = self.generator.generate(**generate_kwargs)
+            else:
+                generate_out = self.generator.generate(**generate_kwargs)
+            if (
+                isinstance(generate_out, tuple)
+                and len(generate_out) == 3
+                and isinstance(generate_out[2], dict)
+            ):
+                sampled_patch, sampled_patch_latent, generator_timing = generate_out
+                conditioning_time = float(
+                    generator_timing.get("conditioning_forward", 0.0)
+                )
+                diffusion_time = float(generator_timing.get("diffusion_sample", 0.0))
+                _add_timing(timing, "env/generator_conditioning", conditioning_time)
+                _add_timing(timing, "env/diffusion_head_sample", diffusion_time)
+            else:
+                sampled_patch, sampled_patch_latent = generate_out
             _timing_end(timing, "env/generator_generate", generate_timer, mask.device)
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)

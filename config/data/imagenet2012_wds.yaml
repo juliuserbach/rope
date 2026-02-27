@@ -1,7 +1,7 @@
 name: imagenet2012_wds
 
 # Root containing ILSVRC2012_img_train.tar and ILSVRC2012_img_val.tar.
-root: ${oc.env:IMAGENET_ROOT,/cluster/work/igp_psr/erbachj/datasets/imagenet_data}
+root: ${oc.env:IMAGENET_ROOT,data/ImageNet}
 
 # Train shards are the class-level TAR files extracted from ILSVRC2012_img_train.tar.
 # Example:

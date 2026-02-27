@@ -214,23 +214,40 @@ def load_pretrained_generator(
     checkpoint_path: Path,
     device: torch.device,
     freeze: bool,
+    fallback_model_cfg: Optional[DictConfig] = None,
+    state_dict_key: Optional[str] = None,
 ) -> Tuple[nn.Module, Dict[str, Any], Any]:
     payload = torch.load(checkpoint_path, map_location=device)
-    if not isinstance(payload, dict) or "model" not in payload:
+    if not isinstance(payload, dict):
         raise ValueError(
-            "Checkpoint must contain a 'model' state_dict and configuration."
+            "Checkpoint must be a dictionary payload."
         )
 
     config = payload.get("config")
-    if config is None or "model" not in config:
+    if config is not None and "model" in config:
+        model_cfg = config["model"]
+    elif fallback_model_cfg is not None:
+        model_cfg = fallback_model_cfg
+    else:
         raise ValueError(
             "Checkpoint config is missing the 'model' section required for reconstruction."
         )
-
-    model_cfg = config["model"]
     generator, _ = build_generator_from_cfg(model_cfg, device=device)
 
-    generator.load_state_dict(payload["model"])
+    selected_key = state_dict_key
+    if selected_key is None:
+        if "model" in payload:
+            selected_key = "model"
+        elif "model_ema" in payload:
+            selected_key = "model_ema"
+        else:
+            raise ValueError("Checkpoint is missing generator weights ('model' or 'model_ema').")
+    if selected_key not in payload:
+        raise ValueError(
+            f"Requested state_dict key '{selected_key}' is missing in checkpoint. "
+            f"Available keys: {sorted(payload.keys())}"
+        )
+    generator.load_state_dict(payload[selected_key])
     ema_state = payload.get("ema")
 
     if freeze:
@@ -264,6 +281,7 @@ def _run_policy_training(
             "Set `generator_checkpoint` to a pretrained checkpoint path "
             "or set freeze_generator=false to train from scratch."
         )
+    generator_training_enabled = not bool(cfg.freeze_generator)
 
     if trainer is None:
         dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
@@ -312,10 +330,15 @@ def _run_policy_training(
         generator, generator_meta = build_generator_from_cfg(cfg.model, device=device)
     else:
         checkpoint_path = Path(to_absolute_path(str(generator_checkpoint)))
+        state_dict_key = OmegaConf.select(
+            cfg, "generator_checkpoint_state_key", default=None
+        )
         generator, generator_cfg, generator_ema_state = load_pretrained_generator(
             checkpoint_path,
             device=device,
             freeze=bool(cfg.freeze_generator),
+            fallback_model_cfg=cfg.model,
+            state_dict_key=state_dict_key,
         )
         generator_meta = resolve_model_meta(generator_cfg)
     # overwrite diffusion_batch_mul
@@ -323,7 +346,7 @@ def _run_policy_training(
         generator.diffusion_batch_mul = cfg.model.generator.diffusion_batch_mul
     else:
         generator.diffusion_batch_mul = cfg.model.diffusion_batch_mul
-    if not cfg.freeze_generator:
+    if generator_training_enabled:
         generator.train()
     generator_base = generator
     ema_decay = float(getattr(cfg.trainer, "ema_decay", 0.0))
@@ -378,11 +401,14 @@ def _run_policy_training(
         rank=rank,
         world_size=world_size,
     )
+    policy_batch_size = int(cfg.trainer.batch_size)
     generator_batch_size = int(
         cfg.trainer.get("generator_batch_size", int(cfg.trainer.batch_size))
     )
+    if not generator_training_enabled:
+        generator_batch_size = policy_batch_size
     generator_dataloader = dataloader
-    if generator_batch_size != int(cfg.trainer.batch_size):
+    if generator_training_enabled and generator_batch_size != policy_batch_size:
         generator_dataloader = build_dataloader(
             cfg.data,
             image_size=image_size,
@@ -480,7 +506,7 @@ def _run_policy_training(
         online_encode=online_encoding,
     )
     generator_env = env
-    if generator_dataloader is not dataloader:
+    if generator_training_enabled and generator_dataloader is not dataloader:
         generator_env = Environment(
             generator=generator,
             dataloader=generator_dataloader,
@@ -548,13 +574,13 @@ def _run_policy_training(
         policy = torch.nn.parallel.DistributedDataParallel(
             policy, device_ids=[local_rank] if device.type == "cuda" else None
         )
-        if not cfg.freeze_generator:
+        if generator_training_enabled:
             generator = torch.nn.parallel.DistributedDataParallel(
                 generator, device_ids=[local_rank] if device.type == "cuda" else None
             )
 
     optimiser = torch.optim.Adam(policy.parameters(), lr=float(cfg.grpo.lr))
-    if not cfg.freeze_generator:
+    if generator_training_enabled:
         optimiser_generator = torch.optim.AdamW(
             generator.parameters(),
             lr=float(cfg.optim.lr),
@@ -617,7 +643,7 @@ def _run_policy_training(
                 except Exception as exc:  # pragma: no cover - warn only
                     print(f"[Checkpoint] Failed to load policy optimiser state: {exc}")
 
-            if not cfg.freeze_generator:
+            if generator_training_enabled:
                 if "generator_state" in payload:
                     target_generator = (
                         generator.module if hasattr(generator, "module") else generator

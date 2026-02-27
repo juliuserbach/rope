@@ -1,0 +1,36 @@
+name: mar_external_base
+# Latent-space canvas size (e.g. 16x16 VAE latents for 256x256 images).
+img_size: 16
+patch_size: 1
+img_chs: 16
+dim_latent: 16
+n_classes: 1000
+use_class_conditioning: false
+label_drop_prob: 0.0
+grad_checkpointing: false
+num_diffusion_steps: ${.generator.num_sampling_steps}
+generator:
+  _target_: src.mar_generator.ExternalMARGenerator
+  # MAR backbone config (matches pretrained_models/mar/checkpoint-last.pth).
+  img_size: ${..img_size}
+  vae_stride: 1
+  patch_size: ${..patch_size}
+  encoder_embed_dim: 768
+  encoder_depth: 12
+  encoder_num_heads: 12
+  decoder_embed_dim: 768
+  decoder_depth: 12
+  decoder_num_heads: 12
+  mlp_ratio: 4.0
+  vae_embed_dim: ${..img_chs}
+  mask_ratio_min: 0.7
+  label_drop_prob: 0.1
+  mar_num_classes: 1000
+  attn_dropout: 0.1
+  proj_dropout: 0.1
+  buffer_size: 64
+  diffloss_d: 6
+  diffloss_w: 1024
+  num_sampling_steps: 100
+  diffusion_batch_mul: 4
+  grad_checkpointing: ${..grad_checkpointing}
