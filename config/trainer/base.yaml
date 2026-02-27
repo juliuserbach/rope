@@ -42,6 +42,8 @@ gradient_logging:
   per_layer: false
   enabled: false
 training_mode: generator_only   # generator_only | vae_only | joint | vae_then_joint
+generator_trainable_scope: all  # all | flow_head_only
+generator_training_objective: wrapper  # wrapper | mar_native
 vae_pretrain_steps: 0
 vae_lr: ${optim.lr}
 vae_weight_decay: ${optim.weight_decay}
