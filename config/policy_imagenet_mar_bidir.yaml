@@ -1,0 +1,102 @@
+defaults:
+  - trainer: policy
+  - model: mar_external_base
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - policy: imagenet_mar_policy_bidir
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+# Set GENERATOR_CKPT to your pretrained MAR checkpoint path.
+generator_checkpoint: ${oc.env:GENERATOR_CKPT,pretrained_models/mar/checkpoint-last.pth}
+generator_checkpoint_state_key: model_ema
+freeze_generator: true
+
+save_policy:
+
+logging:
+  name: imagenet_mar_policy_bidir_k4
+
+trainer:
+  batch_size: 1
+  generator_batch_size: ${.batch_size}
+  eval_batch_size: 128
+  precision: fp32
+  policy_precision: bf16
+  generator_precision: bf16
+  compile_policy: false
+  online_encoding: false
+  eval_interval: 2000
+  log_policy_heatmaps: false
+  log_generator_logprob_heatmaps: false
+  eval_metrics:
+    fid: false
+    inception_score: false
+
+grpo:
+  total_updates: 100000
+  grpo_epochs: 1
+  minibatch_size: 128
+  group_size: 4
+  adv_norm_eps: 1e-5
+  outcome_coef: 1.0
+  process_coef: 0.0
+  outcome_terminal_only: false
+  lr: 1e-5
+  clip_coef: 0.5
+  gamma: 1.0
+  entropy_coef: 0.00
+  max_grad_norm: 0.5
+  log_interval: 50
+
+dataloader:
+  num_workers: ${trainer.num_workers}
+
+env:
+  prefill: none
+  condition_mode: none
+  given_ratio_sampling: per_update
+  reward:
+    diffusion_reward: false
+    log_prob_reward: true
+    log_prob_reward_scale: 1.0
+    log_prob_reward_mode: per_step
+    log_prob_reward_num_samples: 1
+    log_prob_reward_precision: match
+    log_prob_reward_compile: true
+    hutchinson_samples: 1
+    accuracy: 0
+    digit_accuracy: 0
+    positive_accuracy_reward: 0
+    positive_digit_accuracy_reward: 0.0
+    negative_accuracy_penalty: 0
+    solution_set: false
+
+qualitative:
+  enabled: true
+  interval: ${grpo.log_interval}
+  num_samples: 1
+  sample_mode: greedy
+  fps: 4.0
+  dir: ${run.output_dir}/qualitative
+
+# expose frequently used fields
+img_size: ${model.img_size}
+image_size: ${env.image_size}
+patch_size: ${env.patch_size}
+dim_latent: ${model.dim_latent}
+n_classes: ${model.n_classes}
+num_diffusion_steps: ${model.num_diffusion_steps}
+img_chs: ${model.img_chs}
+batch_size: ${trainer.batch_size}
+device: ${run.device}
+latent: ${env.latent}
+use_lpips: ${env.use_lpips}
+pointer_d: ${policy.pointer_d}
