@@ -9,4 +9,4 @@
 	url = git@github.com:lucidrains/rotary-embedding-torch.git
 [submodule "external/mar"]
 	path = external/mar
-	url = https://github.com/LTH14/mar.git
+	url = git@github.com:juliuserbach/mar.git
