@@ -2,7 +2,7 @@ defaults:
   - trainer: base
   - model: mar_external_base
   - data: imagenet2012_kl16_wds
-  - optim: adamw
+  - optim: adamw_warmup
   - logging: wandb
   - env: base
   - vae: kl16
@@ -17,26 +17,26 @@ logging:
   name: imagenet_mar_flow_pretrain
 
 optim:
-  lr: 3e-6
+  lr: 2e-4
 
 trainer:
   training_mode: generator_only
   generator_training_objective: mar_native
-  generator_trainable_scope: flow_head_only
-  batch_size: 64
+  generator_trainable_scope: all
+  batch_size: 128
   num_workers: 8 
   max_steps: 200000 
   online_encoding: false
   eval_metrics:
-    fid: false
-    inception_score: false
+    fid: true
+    inception_score: true
   checkpoint:
     load_path: pretrained_models/mar/checkpoint-last.pth
 
 model:
   use_class_conditioning: true
   generator:
-    num_sampling_steps: 16
+    num_sampling_steps: 25
     head:
       type: flowmatch
       train_fp32: true

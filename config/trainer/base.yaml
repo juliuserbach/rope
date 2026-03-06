@@ -7,7 +7,7 @@ precision: float32
 online_encoding: false
 online_encoding_use_mode: true
 log_interval: 50
-eval_interval: 10000
+eval_interval: 25000
 log_img_interval: 1000
 save_eval_samples_to_disk: true
 log_attention_heatmaps: True
@@ -30,7 +30,7 @@ checkpoint:
   load_path: null
   load_strict: true
 num_eval_samples: 4
-ema_decay: 0.99
+ema_decay: 0.9999
 vae_ema_decay: ${trainer.ema_decay}
 eval_metrics:
   fid: true

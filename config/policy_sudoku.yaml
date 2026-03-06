@@ -29,7 +29,7 @@ logging:
   name: sudoku_policy_run
 
 trainer:
-  batch_size: 6
+  batch_size: 32
   eval_batch_size: 384
   precision: fp32
   policy_precision: bf16
@@ -39,7 +39,7 @@ trainer:
   eval_interval: 500
   log_generator_logprob_heatmaps: false
   eval_metrics: 
-    accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+    accuracy: pretrained_models/classifier/mnist_classifier.pth
     fid: false
     inception_score: false
 
@@ -47,7 +47,7 @@ grpo:
   total_updates: 50000
   grpo_epochs: 1
   minibatch_size: 384 
-  group_size: 48
+  group_size: 64
   adv_norm_eps: 1e-5
   outcome_coef: 0.
   process_coef: 1.

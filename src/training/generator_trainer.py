@@ -634,8 +634,47 @@ def _run_generator_training(
             weight_decay=patchgan_weight_decay,
         )
 
+    try:
+        steps_per_epoch = len(train_loader)
+    except TypeError:
+        steps_per_epoch = None
+
+    scheduler_cfg = getattr(cfg.optim, "scheduler", None)
+    if scheduler_cfg is not None:
+        warmup_epochs = OmegaConf.select(scheduler_cfg, "warmup_epochs", default=None)
+        if warmup_epochs is not None:
+            warmup_epochs_value = float(warmup_epochs)
+            if warmup_epochs_value <= 0:
+                raise ValueError("cfg.optim.scheduler.warmup_epochs must be > 0 when provided.")
+            if steps_per_epoch is None:
+                raise ValueError(
+                    "cfg.optim.scheduler.warmup_epochs requires a dataloader with a defined length."
+                )
+            scheduler_interval_cfg = str(
+                OmegaConf.select(scheduler_cfg, "interval", default="step")
+            ).lower()
+            if scheduler_interval_cfg != "step":
+                raise ValueError(
+                    "cfg.optim.scheduler.warmup_epochs currently requires cfg.optim.scheduler.interval='step'."
+                )
+            warmup_total_iters = max(1, int(math.ceil(warmup_epochs_value * float(steps_per_epoch))))
+            scheduler_cfg_dict = OmegaConf.to_container(scheduler_cfg, resolve=True)
+            if not isinstance(scheduler_cfg_dict, dict):
+                raise TypeError("cfg.optim.scheduler must resolve to a mapping.")
+            scheduler_cfg_dict.pop("warmup_epochs", None)
+            scheduler_kwargs = scheduler_cfg_dict.setdefault("kwargs", {})
+            if not isinstance(scheduler_kwargs, dict):
+                raise TypeError("cfg.optim.scheduler.kwargs must resolve to a mapping when provided.")
+            scheduler_kwargs["total_iters"] = warmup_total_iters
+            scheduler_cfg = OmegaConf.create(scheduler_cfg_dict)
+            if is_main_process:
+                print(
+                    f"[Scheduler] warmup_epochs={warmup_epochs_value:g} -> total_iters={warmup_total_iters} "
+                    f"(steps_per_epoch={steps_per_epoch})."
+                )
+
     scheduler, scheduler_interval, scheduler_monitor = configure_scheduler(
-        optimizer, getattr(cfg.optim, "scheduler", None)
+        optimizer, scheduler_cfg
     )
 
     start_step = 0
@@ -779,11 +818,6 @@ def _run_generator_training(
             discriminator.train()
         else:
             discriminator.eval()
-
-    try:
-        steps_per_epoch = len(train_loader)
-    except TypeError:
-        steps_per_epoch = None
 
     current_epoch = 0
     if steps_per_epoch is not None and steps_per_epoch > 0:
@@ -1147,7 +1181,14 @@ def _run_generator_training(
                 "train/loss": scalar_loss,
                 "train/lr": current_lr,
                 "train/phase": phase,
+                "train/epoch": float(current_epoch + 1),
             }
+            if steps_per_epoch is not None and steps_per_epoch > 0:
+                epoch_progress = (
+                    current_epoch
+                    + (float((global_step - 1) % steps_per_epoch) + 1.0) / float(steps_per_epoch)
+                )
+                train_metrics["train/epoch_progress"] = float(epoch_progress)
             if phase_trains_vae:
                 train_metrics["train/patchgan_active"] = float(patchgan_step_active)
                 train_metrics["train/disc_factor"] = float(disc_factor_value)
