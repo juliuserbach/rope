@@ -10,4 +10,4 @@ scheduler:
   args: []
   kwargs:
     T_0: ${trainer.max_steps}
-    eta_min: 1.0e-6
+    eta_min: 1.0e-5

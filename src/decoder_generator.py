@@ -453,7 +453,10 @@ class ArbitraryOrderGenerator(nn.Module):
         predict_uncertainty: bool = False,
         uncertainty_logvar_min: float = -7.0,
         uncertainty_logvar_max: float = 7.0,
+        output_space: str = "v",
         use_class_conditioning: bool = True,
+        label_drop_prob: float = 0.0,
+        n_memory_buffer_tokens: int = 0,
         n_buffer_tokens: int = 0,
         history_encoder: CausalSequenceDecoder | None = None,
     ):
@@ -467,6 +470,9 @@ class ArbitraryOrderGenerator(nn.Module):
         self.n_classes = int(n_classes)
         self.N_patches = N_patches
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.label_drop_prob = float(label_drop_prob)
+        if not 0.0 <= self.label_drop_prob <= 1.0:
+            raise ValueError("label_drop_prob must be in [0, 1].")
 
         pos_embed_type = positional_embedding.lower()
         if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
@@ -514,10 +520,22 @@ class ArbitraryOrderGenerator(nn.Module):
         # add class token as conditioning
         if self.use_class_conditioning:
             self.class_token = nn.Embedding(self.n_classes, dim_latent)
+            self.null_condition_token = nn.Parameter(
+                torch.randn(1, dim_latent) * (dim_latent ** -0.5)
+            )
         else:
             self.register_parameter("class_token", None)
+            self.register_parameter("null_condition_token", None)
 
-        # buffer tokens or register tokens
+        # trainable memory/prefix tokens in the history stream
+        if n_memory_buffer_tokens > 0:
+            self.memory_buffer_tokens = nn.Parameter(
+                torch.randn(n_memory_buffer_tokens, dim_latent) * (dim_latent ** -0.5)
+            )
+        else:
+            self.register_parameter("memory_buffer_tokens", None)
+
+        # legacy query-side buffer/register tokens
         if n_buffer_tokens > 0:
             self.register_buffer(
                 "buffer_tokens",
@@ -559,7 +577,8 @@ class ArbitraryOrderGenerator(nn.Module):
                               logit_std=effective_logit_sampling_std,
                               predict_uncertainty=effective_predict_uncertainty,
                               uncertainty_logvar_min=effective_uncertainty_logvar_min,
-                              uncertainty_logvar_max=effective_uncertainty_logvar_max)
+                              uncertainty_logvar_max=effective_uncertainty_logvar_max,
+                              output_space=output_space)
         self.latent_mode = False
         self._vae_device = None
 
@@ -624,6 +643,49 @@ class ArbitraryOrderGenerator(nn.Module):
             return self.position_embeddings(indices)
         assert self.sinusoidal_positions is not None
         return self.sinusoidal_positions[indices]
+
+    def _build_condition_tokens(
+        self,
+        condition: Optional[Tensor],
+        *,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        force_unconditional: bool = False,
+    ) -> tuple[Optional[Tensor], int]:
+        if not self.use_class_conditioning:
+            return None, 0
+        if self.class_token is None or self.null_condition_token is None:
+            raise RuntimeError("Class-conditioning parameters are not initialized.")
+
+        if force_unconditional:
+            class_embed = self.null_condition_token.expand(batch_size, -1)
+            return class_embed.to(dtype=dtype).unsqueeze(1), 1
+
+        if condition is None:
+            raise ValueError(
+                "Class conditioning is enabled but no labels were provided."
+            )
+
+        cond = condition.to(device=device, dtype=torch.long).view(-1)
+        if cond.shape[0] != batch_size:
+            raise ValueError("Condition batch size mismatch.")
+        if torch.any(cond < 0):
+            raise ValueError("Class labels must be non-negative.")
+        if self.n_classes > 0 and torch.any(cond >= self.n_classes):
+            raise ValueError(
+                f"Class labels must be in [0, {self.n_classes - 1}] for this model."
+            )
+
+        class_embed = self.class_token(cond)
+        if self.training and self.label_drop_prob > 0.0:
+            drop_mask = torch.rand(batch_size, device=device) < self.label_drop_prob
+            if bool(drop_mask.any()):
+                null_embed = self.null_condition_token.expand(batch_size, -1)
+                class_embed = torch.where(
+                    drop_mask.unsqueeze(-1), null_embed, class_embed
+                )
+        return class_embed.to(dtype=dtype).unsqueeze(1), 1
 
     def patchify(self, canvas, patch_size=None):
         """
@@ -708,6 +770,7 @@ class ArbitraryOrderGenerator(nn.Module):
         condition,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
+        force_unconditional: bool = False,
         causal=True,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
@@ -791,8 +854,30 @@ class ArbitraryOrderGenerator(nn.Module):
                 history = history_latents + history_pos_embeddings
             else:
                 history = history_latents
+        history_mask_for_ranks = history_mask
         # mask out padded history entries when provided
         history = torch.where(history_mask.unsqueeze(-1), history, torch.zeros_like(history))
+        # prepend trainable memory tokens to the history stream if enabled
+        n_memory = 0
+        if self.memory_buffer_tokens is not None:
+            n_memory = self.memory_buffer_tokens.shape[0]
+            memory_tokens = self.memory_buffer_tokens.unsqueeze(0).expand(history.shape[0], -1, -1)
+            history = torch.cat([memory_tokens, history], dim=1)
+            memory_mask = torch.ones(
+                history.shape[0],
+                n_memory,
+                device=history.device,
+                dtype=torch.bool,
+            )
+            history_mask = torch.cat([memory_mask, history_mask], dim=1)
+            if self._is_rope():
+                memory_positions = torch.zeros(
+                    history.shape[0],
+                    n_memory,
+                    device=history.device,
+                    dtype=history_idx.dtype,
+                )
+                history_patch_positions = torch.cat([memory_positions, history_patch_positions], dim=1)
         query_mask = query_idx >= 0
         safe_query_idx = query_idx.clamp(min=0)
         query_patch_positions = None
@@ -821,13 +906,18 @@ class ArbitraryOrderGenerator(nn.Module):
 
         # add class conditioning if enabled
         B = history.shape[0]
-        if condition is not None and self.use_class_conditioning:
-            class_token = self.class_token(condition)  # (B, dim_latent)
-            history = torch.cat([class_token.unsqueeze(1), history], dim=1)  # (B, N_patches + n_cond, dim_latent)
-            n_cond = history.shape[1] - history_idx.shape[1]
+        condition_tokens, n_cond = self._build_condition_tokens(
+            condition,
+            batch_size=B,
+            device=history.device,
+            dtype=history.dtype,
+            force_unconditional=force_unconditional,
+        )
+        if condition_tokens is not None:
+            history = torch.cat([condition_tokens, history], dim=1)
             context_mask = torch.cat(
                 [
-                    torch.ones(B, 1, device=history.device, dtype=torch.bool),
+                    torch.ones(B, n_cond, device=history.device, dtype=torch.bool),
                     history_mask,
                 ],
                 dim=1,
@@ -888,7 +978,7 @@ class ArbitraryOrderGenerator(nn.Module):
         if causal:
             num_patches = int(self.N_patches)
             sentinel = num_patches
-            valid_history = history_mask if history_mask is not None else history_idx >= 0
+            valid_history = history_mask_for_ranks if history_mask_for_ranks is not None else history_idx >= 0
             safe_history_idx = history_idx.clamp(min=0, max=num_patches - 1)
             safe_history_idx = torch.where(
                 valid_history,
@@ -913,12 +1003,13 @@ class ArbitraryOrderGenerator(nn.Module):
                 buffer_rank = query_rank.new_full((B, n_buffer), history_len)
                 query_rank = torch.cat([buffer_rank, query_rank], dim=1)
 
-            if n_cond > 0:
-                cond_ranks = query_rank.new_full((n_cond,), -1)
-                hist_ranks = torch.arange(history_len, device=device, dtype=query_rank.dtype)
-                context_ranks = torch.cat([cond_ranks, hist_ranks], dim=0)
+            hist_ranks = torch.arange(history_len, device=device, dtype=query_rank.dtype)
+            prefix_len = n_cond + n_memory
+            if prefix_len > 0:
+                prefix_ranks = query_rank.new_full((prefix_len,), -1)
+                context_ranks = torch.cat([prefix_ranks, hist_ranks], dim=0)
             else:
-                context_ranks = torch.arange(history_len, device=device, dtype=query_rank.dtype)
+                context_ranks = hist_ranks
 
             base_mask = context_ranks.unsqueeze(0).unsqueeze(0) < query_rank.unsqueeze(-1)
             attn_mask = base_mask.unsqueeze(1)  # (B, 1, q, k)
@@ -1031,6 +1122,7 @@ class ArbitraryOrderGenerator(nn.Module):
         history_idx,
         query_idx,
         condition,
+        cfg_scale: float = 1.0,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
@@ -1064,24 +1156,72 @@ class ArbitraryOrderGenerator(nn.Module):
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
         """
-        decoder_forward = self.forward(
-            history,
-            history_idx,
-            query_idx,
-            condition,
-            history_mask=history_mask,
-            history_is_latent=history_is_latent,
-            causal=False,
-            cache=cache,
-            return_attn=return_attn,
-        )
-        if return_attn:
-            decoder_out, attn_intermediates = decoder_forward
+        if cfg_scale <= 0.0:
+            raise ValueError("cfg_scale must be > 0.")
+        if cfg_scale != 1.0 and return_log_prob:
+            raise ValueError("return_log_prob is only supported with cfg_scale=1.0.")
+
+        use_cfg = cfg_scale != 1.0
+        if use_cfg and not self.use_class_conditioning:
+            raise ValueError("cfg_scale != 1.0 requires class conditioning to be enabled.")
+        if use_cfg and condition is None:
+            raise ValueError("cfg_scale != 1.0 requires class labels for conditional sampling.")
+
+        if use_cfg:
+            cond_forward = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=False,
+                cache=None,
+                return_attn=return_attn,
+            )
+            if return_attn:
+                decoder_out_cond, attn_intermediates = cond_forward
+            else:
+                decoder_out_cond = cond_forward
+                attn_intermediates = None
+
+            decoder_out_uncond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition=None,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=True,
+                causal=False,
+                cache=None,
+                return_attn=False,
+            )
+
+            cond_flat = decoder_out_cond.reshape(-1, self.dim_latent)
+            uncond_flat = decoder_out_uncond.reshape(-1, self.dim_latent)
+            decoder_out = torch.cat([cond_flat, uncond_flat], dim=0)
         else:
-            decoder_out = decoder_forward
-            attn_intermediates = None
-        # diffusion sampling
-        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+            decoder_forward = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=False,
+                cache=cache,
+                return_attn=return_attn,
+            )
+            if return_attn:
+                decoder_out, attn_intermediates = decoder_forward
+            else:
+                decoder_out = decoder_forward
+                attn_intermediates = None
+            decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+
         if log_prob_target is not None and not return_log_prob:
             raise ValueError("log_prob_target requires return_log_prob=True.")
         if return_log_prob:
@@ -1109,7 +1249,7 @@ class ArbitraryOrderGenerator(nn.Module):
                 )
                 sampled_patch, log_prob = sample_fn(
                     z=decoder_out,
-                    cfg=1.0,
+                    cfg=cfg_scale,
                     use_jacfwd=log_prob_use_jacfwd,
                     divergence_method=divergence_method,
                     hutchinson_noise_type=hutchinson_noise_type,
@@ -1131,7 +1271,7 @@ class ArbitraryOrderGenerator(nn.Module):
                     raise ValueError("log_prob_target batch size does not match decoder output.")
                 sampled_patch = self.flow_head.sample(
                     z=decoder_out,
-                    cfg=1.0,
+                    cfg=cfg_scale,
                 )
                 log_prob_fn = (
                     self.flow_head.log_prob_compiled
@@ -1149,8 +1289,10 @@ class ArbitraryOrderGenerator(nn.Module):
         else:
             sampled_patch = self.flow_head.sample(
                 z=decoder_out,
-                cfg=1.0
+                cfg=cfg_scale
             )  # (B * N_patches, dim_patch)
+            if use_cfg:
+                sampled_patch = sampled_patch[: sampled_patch.shape[0] // 2]
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
         sampled_patch_latent = self.to_latent(sampled_patch)  # (B, N_patches, dim_latent)
         if return_attn:
@@ -1168,7 +1310,8 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
     """
     Generator that models history-history interactions with a causal self-attention sequence.
 
-    Tokens are ordered as: [class token?][history tokens][buffer tokens?][query tokens].
+    Tokens are ordered as:
+    [class token?][memory tokens?][history tokens][buffer tokens?][query tokens].
     """
 
     def init_kv_cache(self) -> None:
@@ -1183,6 +1326,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         condition,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
+        force_unconditional: bool = False,
         causal: bool = True,
         cache: DecoderKVCache | None = None,
         return_attn: bool = False,
@@ -1295,12 +1439,26 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         # class conditioning token
         tokens = []
         token_mask = []
-        n_cond = 0
-        if condition is not None and self.use_class_conditioning:
-            class_token = self.class_token(condition)  # (B, dim_latent)
-            tokens.append(class_token.unsqueeze(1))
-            token_mask.append(torch.ones(B, 1, device=history.device, dtype=torch.bool))
-            n_cond = 1
+        condition_tokens, n_cond = self._build_condition_tokens(
+            condition,
+            batch_size=B,
+            device=history.device,
+            dtype=history.dtype,
+            force_unconditional=force_unconditional,
+        )
+        if condition_tokens is not None:
+            tokens.append(condition_tokens)
+            token_mask.append(
+                torch.ones(B, n_cond, device=history.device, dtype=torch.bool)
+            )
+
+        # trainable memory tokens in history stream (optional)
+        n_memory = 0
+        if self.memory_buffer_tokens is not None:
+            n_memory = self.memory_buffer_tokens.shape[0]
+            memory_tokens = self.memory_buffer_tokens.unsqueeze(0).expand(B, -1, -1)
+            tokens.append(memory_tokens)
+            token_mask.append(torch.ones(B, n_memory, device=history.device, dtype=torch.bool))
 
         tokens.append(history_tokens)
         token_mask.append(history_mask)
@@ -1324,6 +1482,10 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
             if n_cond > 0:
                 token_positions.append(
                     torch.zeros(B, n_cond, device=history.device, dtype=history_idx.dtype)
+                )
+            if n_memory > 0:
+                token_positions.append(
+                    torch.zeros(B, n_memory, device=history.device, dtype=history_idx.dtype)
                 )
             token_positions.append(history_patch_positions)
             if n_buffer > 0:
@@ -1350,7 +1512,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         )
 
         # slice out query outputs (exclude buffer tokens)
-        query_start = n_cond + history_len + n_buffer
+        query_start = n_cond + n_memory + history_len + n_buffer
         query_end = query_start + query_tokens.shape[1]
         decoder_out = decoder_out[:, query_start:query_end, :]
 
@@ -1441,6 +1603,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         history_idx,
         query_idx,
         condition,
+        cfg_scale: float = 1.0,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
         cache: DecoderKVCache | GeneratorKVCache | None = None,
@@ -1474,23 +1637,70 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         Returns:
             sampled_patch: (B, N_patches, dim_patch) generated patches
         """
-        decoder_forward = self.forward(
-            history,
-            history_idx,
-            query_idx,
-            condition,
-            history_mask=history_mask,
-            history_is_latent=history_is_latent,
-            causal=True,
-            cache=cache,
-            return_attn=return_attn,
-        )
-        if return_attn:
-            decoder_out, attn_intermediates = decoder_forward
+        if cfg_scale <= 0.0:
+            raise ValueError("cfg_scale must be > 0.")
+        if cfg_scale != 1.0 and return_log_prob:
+            raise ValueError("return_log_prob is only supported with cfg_scale=1.0.")
+
+        use_cfg = cfg_scale != 1.0
+        if use_cfg and not self.use_class_conditioning:
+            raise ValueError("cfg_scale != 1.0 requires class conditioning to be enabled.")
+        if use_cfg and condition is None:
+            raise ValueError("cfg_scale != 1.0 requires class labels for conditional sampling.")
+
+        if use_cfg:
+            cond_forward = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=True,
+                cache=None,
+                return_attn=return_attn,
+            )
+            if return_attn:
+                decoder_out_cond, attn_intermediates = cond_forward
+            else:
+                decoder_out_cond = cond_forward
+                attn_intermediates = None
+
+            decoder_out_uncond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition=None,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=True,
+                causal=True,
+                cache=None,
+                return_attn=False,
+            )
+            cond_flat = decoder_out_cond.reshape(-1, self.dim_latent)
+            uncond_flat = decoder_out_uncond.reshape(-1, self.dim_latent)
+            decoder_out = torch.cat([cond_flat, uncond_flat], dim=0)
         else:
-            decoder_out = decoder_forward
-            attn_intermediates = None
-        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+            decoder_forward = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=True,
+                cache=cache,
+                return_attn=return_attn,
+            )
+            if return_attn:
+                decoder_out, attn_intermediates = decoder_forward
+            else:
+                decoder_out = decoder_forward
+                attn_intermediates = None
+            decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         if return_log_prob or log_prob_target is not None:
             if log_prob_target is None:
                 raise ValueError("log_prob_target must be provided when return_log_prob is True.")
@@ -1508,7 +1718,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
                 raise ValueError("log_prob_target batch size does not match decoder output.")
             sampled_patch = self.flow_head.sample(
                 z=decoder_out,
-                cfg=1.0,
+                cfg=cfg_scale,
             )
             log_prob_fn = (
                 self.flow_head.log_prob_compiled
@@ -1526,8 +1736,10 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         else:
             sampled_patch = self.flow_head.sample(
                 z=decoder_out,
-                cfg=1.0,
+                cfg=cfg_scale,
             )  # (B * N_patches, dim_patch)
+            if use_cfg:
+                sampled_patch = sampled_patch[: sampled_patch.shape[0] // 2]
         sampled_patch = sampled_patch.view(-1, query_idx.shape[1], self.dim_patch)  # (B, N_patches, dim_patch)
         sampled_patch_latent = self.to_latent(sampled_patch)  # (B, N_patches, dim_latent)
         if return_attn:
@@ -1567,7 +1779,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         predict_uncertainty: bool = False,
         uncertainty_logvar_min: float = -7.0,
         uncertainty_logvar_max: float = 7.0,
+        output_space: str = "v",
         use_class_conditioning: bool = True,
+        label_drop_prob: float = 0.0,
+        n_memory_buffer_tokens: int = 0,
     ):
         super().__init__(
             decoder=decoder,
@@ -1589,7 +1804,10 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             predict_uncertainty=predict_uncertainty,
             uncertainty_logvar_min=uncertainty_logvar_min,
             uncertainty_logvar_max=uncertainty_logvar_max,
+            output_space=output_space,
             use_class_conditioning=use_class_conditioning,
+            label_drop_prob=label_drop_prob,
+            n_memory_buffer_tokens=n_memory_buffer_tokens,
         )
         self.n_discrete_tokens = n_discrete_tokens
         self.to_logits = nn.Linear(dim_latent, n_discrete_tokens)

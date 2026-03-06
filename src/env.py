@@ -997,6 +997,7 @@ class Environment():
                 history_idx=history_idx,
                 query_idx=safe_query_idx,
                 condition=condition,
+                cfg_scale=float(self.config.get("cfg_scale", 1.0)),
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )

@@ -138,7 +138,9 @@ def build_generator_from_cfg(
             predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
             uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
             uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
             use_class_conditioning=meta["use_class_conditioning"],
+            n_memory_buffer_tokens=int(cfg.get("n_memory_buffer_tokens", 0)),
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
     elif generator_arch in {"causal_sequence", "causal"}:
@@ -171,7 +173,9 @@ def build_generator_from_cfg(
             predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
             uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
             uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
             use_class_conditioning=meta["use_class_conditioning"],
+            n_memory_buffer_tokens=int(cfg.get("n_memory_buffer_tokens", 0)),
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
     else:

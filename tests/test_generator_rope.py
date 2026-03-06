@@ -10,7 +10,12 @@ from src.decoder_generator import (
 )
 
 
-def _build_arbitrary_generator(*, positional_embedding: str, with_history_encoder: bool) -> ArbitraryOrderGenerator:
+def _build_arbitrary_generator(
+    *,
+    positional_embedding: str,
+    with_history_encoder: bool,
+    n_memory_buffer_tokens: int = 0,
+) -> ArbitraryOrderGenerator:
     dim_latent = 16
     heads = 4
     decoder = ArbitraryOrderDecoder(
@@ -48,12 +53,17 @@ def _build_arbitrary_generator(*, positional_embedding: str, with_history_encode
         diffusion_width=16,
         diffusion_batch_mul=1,
         use_class_conditioning=False,
+        n_memory_buffer_tokens=n_memory_buffer_tokens,
     )
     model.eval()
     return model
 
 
-def _build_causal_generator(*, positional_embedding: str) -> CausalSequenceGenerator:
+def _build_causal_generator(
+    *,
+    positional_embedding: str,
+    n_memory_buffer_tokens: int = 0,
+) -> CausalSequenceGenerator:
     dim_latent = 16
     heads = 4
     decoder = CausalSequenceDecoder(
@@ -78,6 +88,7 @@ def _build_causal_generator(*, positional_embedding: str) -> CausalSequenceGener
         diffusion_width=16,
         diffusion_batch_mul=1,
         use_class_conditioning=False,
+        n_memory_buffer_tokens=n_memory_buffer_tokens,
     )
     model.eval()
     return model
@@ -266,6 +277,46 @@ class TestGeneratorRoPE(unittest.TestCase):
                 self.assertEqual(sampled_latent.shape, (self.batch, 2, model.dim_latent))
                 self._assert_tensor_finite(sampled)
                 self._assert_tensor_finite(sampled_latent)
+
+    def test_arbitrary_memory_tokens_affect_empty_history(self) -> None:
+        model = _build_arbitrary_generator(
+            positional_embedding="rope",
+            with_history_encoder=True,
+            n_memory_buffer_tokens=2,
+        )
+        self.assertIsNotNone(model.memory_buffer_tokens)
+
+        batch = 2
+        empty_history = torch.empty(batch, 0, model.dim_patch)
+        empty_idx = torch.empty(batch, 0, dtype=torch.long)
+        empty_mask = torch.empty(batch, 0, dtype=torch.bool)
+        query_idx = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.long)
+
+        with torch.no_grad():
+            model.memory_buffer_tokens.zero_()
+            out_zero = model.forward(
+                history=empty_history,
+                history_idx=empty_idx,
+                query_idx=query_idx,
+                condition=None,
+                history_mask=empty_mask,
+                causal=False,
+            )
+            model.memory_buffer_tokens.fill_(1.0)
+            out_one = model.forward(
+                history=empty_history,
+                history_idx=empty_idx,
+                query_idx=query_idx,
+                condition=None,
+                history_mask=empty_mask,
+                causal=False,
+            )
+
+        self.assertEqual(out_zero.shape, out_one.shape)
+        self.assertEqual(out_zero.shape, (batch, query_idx.shape[1], model.dim_latent))
+        self._assert_tensor_finite(out_zero)
+        self._assert_tensor_finite(out_one)
+        self.assertGreater((out_one - out_zero).abs().max().item(), 0.0)
 
 
 if __name__ == "__main__":

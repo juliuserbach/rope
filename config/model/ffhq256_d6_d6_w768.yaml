@@ -34,13 +34,16 @@ generator:
   dim_latent: ${..dim_latent}
   dim_patch: ???
   positional_embedding: sinusoidal
-  num_diffusion_steps: 50
+  num_diffusion_steps: 15
   diffusion_width: 1024
   diffusion_depth: 6
+  output_space: v
   diffusion_batch_mul: 4
+  label_drop_prob: ${..label_drop_prob}
   logit_sampling:
     enabled: true
     mean: 0.0
     std: 1.0
   use_class_conditioning: ${..use_class_conditioning}
+  n_memory_buffer_tokens: 0
   n_buffer_tokens: 0

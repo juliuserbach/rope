@@ -236,7 +236,7 @@ def _run_generator_training(
         if log_img_interval <= 0:
             log_img_interval = None
     log_attention_heatmaps = bool(getattr(cfg.trainer, "log_attention_heatmaps", False))
-    save_eval_samples_to_disk = bool(getattr(cfg.trainer, "save_eval_samples_to_disk", True))
+    save_eval_samples_to_disk = bool(getattr(cfg.trainer, "save_eval_samples_to_disk", False))
     training_mode = str(getattr(cfg.trainer, "training_mode", "generator_only")).lower()
     supported_training_modes = {"generator_only", "vae_only", "joint", "vae_then_joint"}
     if training_mode not in supported_training_modes:
@@ -257,7 +257,9 @@ def _run_generator_training(
     diagnostics_interval = int(getattr(cfg.trainer, "diagnostics_interval", 200))
     if diagnostics_interval <= 0:
         diagnostics_interval = 1
-    stall_trace_timeout_seconds = int(getattr(cfg.trainer, "stall_trace_timeout_seconds", 900))
+    # Disabled by default to avoid interrupting legitimately long eval stages
+    # (e.g. distributed FID generation + metric computation).
+    stall_trace_timeout_seconds = int(getattr(cfg.trainer, "stall_trace_timeout_seconds", 0))
     diag_state: dict[str, Any] = {"step": 0, "stage": "startup"}
 
     def diag_should_log(step: int, *, force: bool = False) -> bool:

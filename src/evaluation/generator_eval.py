@@ -380,18 +380,15 @@ def log_eval_samples(
         and given_cell_mask is not None
     ):
         recon_for_eval = reconstructions.to(device=device)
-        if originals_latent is None:
+        if originals is None:
             raise RuntimeError(
-                "Latent classifier requested but originals are not available in latent space."
+                "Sudoku visualization requested but originals are unavailable."
             )
-        recon_latents = recon.to(device=device)
-        originals_for_eval = originals_latent.to(
-            device=device, dtype=recon_latents.dtype
-        )
+        originals_for_eval = originals.to(device=device)
 
         mask = given_cell_mask.to(device=device)
-        pred_digits = sudoku_evaluator.classify_latents(recon_latents)
-        original_digits = sudoku_evaluator.classify_latents(originals_for_eval)
+        pred_digits = sudoku_evaluator.classify_digits(recon_for_eval)
+        original_digits = sudoku_evaluator.classify_digits(originals_for_eval)
         givens_grid = torch.zeros_like(original_digits)
         givens_grid[mask] = original_digits[mask]
         violation_visuals_cpu = sudoku_evaluator.visualize_predictions(
