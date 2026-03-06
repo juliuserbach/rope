@@ -209,6 +209,7 @@ def build_mar_head(
             predict_uncertainty=bool(uncertainty_cfg.get("enabled", False)),
             uncertainty_logvar_min=float(uncertainty_cfg.get("logvar_min", -7.0)),
             uncertainty_logvar_max=float(uncertainty_cfg.get("logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
         )
         return MARHeadBundle(
             head_type="flowmatch",

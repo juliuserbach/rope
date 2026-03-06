@@ -98,6 +98,7 @@ class CombinedGenerator(torch.nn.Module):
         batch_size: int,
         condition: Optional[Sequence[int] | int | Tensor] = None,
         *,
+        cfg_scale: float = 1.0,
         greedy: bool = False,
         return_state: bool = False,
         record_steps: bool = False,
@@ -151,6 +152,7 @@ class CombinedGenerator(torch.nn.Module):
                 break
             state, step, attn_payload = self.generate_next(
                 state,
+                cfg_scale=cfg_scale,
                 greedy=greedy,
                 kv_cache_generator=kv_cache_generator,
                 kv_cache_planner=kv_cache_planner,
@@ -200,6 +202,7 @@ class CombinedGenerator(torch.nn.Module):
         self,
         state: Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]],
         *,
+        cfg_scale: float = 1.0,
         greedy: bool = False,
         kv_cache_generator: Optional[GeneratorKVCache] = None,
         kv_cache_planner: Optional[DecoderKVCache] = None,
@@ -263,6 +266,7 @@ class CombinedGenerator(torch.nn.Module):
             history_idx=history_idx,
             query_idx=indices,
             condition=condition,
+            cfg_scale=float(cfg_scale),
             cache=kv_cache_generator,
         )
         generator_attn_layers = None

@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any, Optional
 
 import wandb
 from omegaconf import DictConfig
 
 WandbRun = Any
+
+
+def _resolve_wandb_dir(logging_cfg: DictConfig | None) -> Path:
+    configured_dir = getattr(logging_cfg, "dir", None) if logging_cfg is not None else None
+    if configured_dir:
+        return Path(str(configured_dir)).expanduser()
+
+    env_dir = os.getenv("WANDB_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+
+    # Default local W&B files to node-local scratch to avoid cluttering shared Lustre.
+    scratch_root = os.getenv("TMPDIR") or os.getenv("SCRATCH") or "/tmp"
+    job_suffix = os.getenv("SLURM_JOB_ID") or str(os.getpid())
+    return Path(scratch_root) / f"wandb_{job_suffix}"
 
 
 def setup_wandb(
@@ -38,6 +55,10 @@ def setup_wandb(
     tags = getattr(logging_cfg, "tags", None)
     if tags:
         init_kwargs["tags"] = list(tags)
+    wandb_dir = _resolve_wandb_dir(logging_cfg)
+    wandb_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("WANDB_DIR", str(wandb_dir))
+    init_kwargs["dir"] = str(wandb_dir)
 
     run = wandb.init(**init_kwargs)
     if run is not None:

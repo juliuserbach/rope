@@ -230,11 +230,14 @@ class ExternalMARGenerator(nn.Module):
         *,
         device: torch.device,
         dtype: torch.dtype,
+        force_unconditional: bool = False,
     ) -> Tensor:
         if not self.use_class_conditioning:
             return self.mar.fake_latent.to(device=device, dtype=dtype).expand(batch_size, -1)
 
         if condition is None:
+            if force_unconditional:
+                return self.mar.fake_latent.to(device=device, dtype=dtype).expand(batch_size, -1)
             raise ValueError(
                 "Class conditioning is enabled but no labels were provided. "
                 "Ensure your dataset emits class labels (e.g. `cls.npy` for WebDataset latents)."
@@ -267,6 +270,7 @@ class ExternalMARGenerator(nn.Module):
         condition: Optional[Tensor],
         *,
         history_mask: Optional[Tensor] = None,
+        force_unconditional: bool = False,
     ) -> Tensor:
         if query_idx.dim() == 1:
             query_idx = query_idx.unsqueeze(1)
@@ -291,6 +295,7 @@ class ExternalMARGenerator(nn.Module):
             batch_size,
             device=history.device,
             dtype=tokens.dtype,
+            force_unconditional=force_unconditional,
         )
         encoded = self.mar.forward_mae_encoder(tokens, masked, class_embedding)
         z_all = self.mar.forward_mae_decoder(encoded, masked)
@@ -314,6 +319,7 @@ class ExternalMARGenerator(nn.Module):
         *,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
+        force_unconditional: bool = False,
         causal: bool = False,
         cache: Optional[Any] = None,
         return_attn: bool = False,
@@ -347,6 +353,7 @@ class ExternalMARGenerator(nn.Module):
             query_idx=query_idx,
             condition=condition,
             history_mask=history_mask,
+            force_unconditional=force_unconditional,
         )
         if return_attn:
             return z_query, None
@@ -497,6 +504,7 @@ class ExternalMARGenerator(nn.Module):
         history_idx: Tensor,
         query_idx: Tensor,
         condition: Optional[Tensor],
+        cfg_scale: float = 1.0,
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
         cache: Optional[Any] = None,
@@ -511,6 +519,15 @@ class ExternalMARGenerator(nn.Module):
         log_prob_compile: bool = False,
         return_timing: bool = False,
     ):
+        if cfg_scale <= 0.0:
+            raise ValueError("cfg_scale must be > 0.")
+        if cfg_scale != 1.0 and return_log_prob:
+            raise ValueError("return_log_prob is only supported with cfg_scale=1.0.")
+        if cfg_scale != 1.0 and not self.use_class_conditioning:
+            raise ValueError("cfg_scale != 1.0 requires class conditioning to be enabled.")
+        if cfg_scale != 1.0 and condition is None:
+            raise ValueError("cfg_scale != 1.0 requires class labels for conditional sampling.")
+
         if return_timing and return_attn:
             raise ValueError("return_timing is not supported together with return_attn.")
 
@@ -530,17 +547,46 @@ class ExternalMARGenerator(nn.Module):
             return out
 
         del history_is_latent, cache
-        decoder_out = _time_call(
-            "conditioning_forward",
-            lambda: self._decode_queries(
+        if cfg_scale != 1.0:
+            cond_out = _time_call(
+                "conditioning_forward",
+                lambda: self._decode_queries(
+                    history=history,
+                    history_idx=history_idx,
+                    query_idx=query_idx,
+                    condition=condition,
+                    history_mask=history_mask,
+                    force_unconditional=False,
+                ),
+            )
+            if return_attn:
+                # Attention maps for CFG mode are not currently exposed from MAR.
+                # Keep parity with existing API by returning None for attention.
+                pass
+            uncond_out = self._decode_queries(
                 history=history,
                 history_idx=history_idx,
                 query_idx=query_idx,
-                condition=condition,
+                condition=None,
                 history_mask=history_mask,
-            ),
-        )
-        flat_z = decoder_out.reshape(-1, decoder_out.shape[-1])
+                force_unconditional=True,
+            )
+            cond_flat = cond_out.reshape(-1, cond_out.shape[-1])
+            uncond_flat = uncond_out.reshape(-1, uncond_out.shape[-1])
+            flat_z = torch.cat([cond_flat, uncond_flat], dim=0)
+        else:
+            decoder_out = _time_call(
+                "conditioning_forward",
+                lambda: self._decode_queries(
+                    history=history,
+                    history_idx=history_idx,
+                    query_idx=query_idx,
+                    condition=condition,
+                    history_mask=history_mask,
+                    force_unconditional=False,
+                ),
+            )
+            flat_z = decoder_out.reshape(-1, decoder_out.shape[-1])
         query_len = query_idx.shape[1] if query_idx.dim() > 1 else 1
 
         if return_log_prob:
@@ -567,7 +613,7 @@ class ExternalMARGenerator(nn.Module):
                     "logprob_sample_with_log_prob",
                     lambda: sample_with_log_prob_fn(
                         z=flat_z,
-                        cfg=1.0,
+                        cfg=cfg_scale,
                         use_jacfwd=log_prob_use_jacfwd,
                         divergence_method=divergence_method,
                         hutchinson_noise_type=hutchinson_noise_type,
@@ -583,7 +629,7 @@ class ExternalMARGenerator(nn.Module):
                 )
                 sampled_flat = _time_call(
                     "diffusion_sample",
-                    lambda: self._head_adapter.sample(z=flat_z, cfg=1.0, temperature=1.0),
+                    lambda: self._head_adapter.sample(z=flat_z, cfg=cfg_scale, temperature=1.0),
                 )
                 log_prob_flat = _time_call(
                     "logprob_log_prob_eval",
@@ -607,8 +653,10 @@ class ExternalMARGenerator(nn.Module):
 
         sampled_flat = _time_call(
             "diffusion_sample",
-            lambda: self._head_adapter.sample(z=flat_z, cfg=1.0, temperature=1.0),
+            lambda: self._head_adapter.sample(z=flat_z, cfg=cfg_scale, temperature=1.0),
         )
+        if cfg_scale != 1.0:
+            sampled_flat = sampled_flat[: sampled_flat.shape[0] // 2]
         sampled_patch = sampled_flat.view(-1, query_len, self.dim_patch)
         sampled_patch_latent = self.to_latent(sampled_patch)
         if return_attn:

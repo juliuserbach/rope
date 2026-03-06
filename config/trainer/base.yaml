@@ -1,15 +1,15 @@
 _target_: src.trainer.Trainer
 batch_size: 256
-max_steps: 1000000
+max_steps: 250000
 grad_accum_steps: 1
 num_workers: 4
 precision: float32
 online_encoding: false
 online_encoding_use_mode: true
 log_interval: 50
-eval_interval: 10000
+eval_interval: 25000
 log_img_interval: 1000
-save_eval_samples_to_disk: true
+save_eval_samples_to_disk: false
 log_attention_heatmaps: True
 num_fid_eval_images: 50000
 num_vae_eval_images: 2048
@@ -21,6 +21,10 @@ fid_samples_find_deep: false
 fid_distributed: true
 vae_eval_lpips_net: alex
 distributed_timeout_seconds: 7200
+diagnostics_enabled: true
+diagnostics_all_ranks: false
+diagnostics_interval: 200
+stall_trace_timeout_seconds: 0
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -30,7 +34,7 @@ checkpoint:
   load_path: null
   load_strict: true
 num_eval_samples: 4
-ema_decay: 0.99
+ema_decay: 0.9999
 vae_ema_decay: ${trainer.ema_decay}
 eval_metrics:
   fid: true
