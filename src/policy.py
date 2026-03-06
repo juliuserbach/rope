@@ -6,6 +6,7 @@ Supports:
     - DiT (Diffusion Transformer)
 """
 from dataclasses import dataclass
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -201,6 +202,7 @@ class GeneratorLogProbPlanner(nn.Module):
         hutchinson_noise_type: str = "rademacher",
         hutchinson_samples: int = 1,
         log_prob_compile: bool = False,
+        log_prob_precision: str = "match",
         score_num_samples: int = 1,
         deterministic: bool = True,
     ) -> None:
@@ -227,6 +229,14 @@ class GeneratorLogProbPlanner(nn.Module):
         self.hutchinson_noise_type = str(hutchinson_noise_type)
         self.hutchinson_samples = int(hutchinson_samples)
         self.log_prob_compile = bool(log_prob_compile)
+        normalized_precision = str(log_prob_precision).lower()
+        if normalized_precision in {"float32", "32"}:
+            normalized_precision = "fp32"
+        elif normalized_precision in {"auto", "same", "bf16", "bfloat16"}:
+            normalized_precision = "match"
+        if normalized_precision not in {"fp32", "match"}:
+            raise ValueError("log_prob_precision must be 'fp32' or 'match'.")
+        self.log_prob_precision = normalized_precision
         self.score_num_samples = int(score_num_samples)
         self.deterministic = bool(deterministic)
         # Keeps optimiser construction compatible with policy-training code paths.
@@ -270,28 +280,85 @@ class GeneratorLogProbPlanner(nn.Module):
                 query_idx[b, :c] = flat_positions[offset : offset + c]
                 offset += c
 
-        score = None
+        # Draw S independent noise samples per state and share each sample
+        # across all candidate locations (common-random-numbers ranking).
+        base_noise = torch.randn(
+            self.score_num_samples,
+            batch_size,
+            1,
+            self.generator.dim_patch,
+            device=history.device,
+            dtype=history.dtype,
+        )
+        log_prob_noise = base_noise.expand(
+            self.score_num_samples,
+            batch_size,
+            max_candidates,
+            self.generator.dim_patch,
+        ).contiguous()
         with torch.no_grad():
-            for _ in range(self.score_num_samples):
-                _, _, log_prob = self.generator.generate(
-                    history=history,
-                    history_idx=history_idx,
-                    query_idx=query_idx,
-                    condition=condition,
-                    history_mask=history_mask,
-                    cache=cache,
-                    return_log_prob=True,
-                    log_prob_target=None,
-                    log_prob_use_jacfwd=self.log_prob_use_jacfwd,
+            decoder_out = self.generator.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                causal=True,
+                cache=cache,
+            )
+            if hasattr(self.generator, "flow_head"):
+                sample_fn = (
+                    self.generator.flow_head.sample_with_log_prob_compiled
+                    if self.log_prob_compile
+                    else self.generator.flow_head.sample_with_log_prob
+                )
+            elif hasattr(self.generator, "_head_adapter"):
+                sample_fn = (
+                    self.generator._head_adapter.sample_with_log_prob_compiled
+                    if self.log_prob_compile
+                    else self.generator._head_adapter.sample_with_log_prob
+                )
+            else:
+                raise TypeError("Generator does not expose a supported log-prob sampling head.")
+
+            flat_z = decoder_out.reshape(-1, decoder_out.shape[-1])
+            # Exact divergence (jacfwd/jacrev) is significantly less robust under
+            # reduced precision + autocast (notably around LayerNorm kernels).
+            # Run this path in fp32 regardless of "match" to avoid runtime failures.
+            force_fp32_logprob = (
+                self.log_prob_precision == "fp32"
+                or self.divergence_method == "exact"
+            )
+            disable_autocast = (
+                torch.autocast(device_type="cuda", enabled=False)
+                if force_fp32_logprob and history.device.type == "cuda"
+                else nullcontext()
+            )
+            with disable_autocast:
+                working_dtype = torch.float32 if force_fp32_logprob else flat_z.dtype
+                flat_z_rep = flat_z.to(dtype=working_dtype).repeat(
+                    self.score_num_samples, 1
+                )
+                noise_flat = log_prob_noise.reshape(-1, self.generator.dim_patch).to(
+                    dtype=working_dtype
+                )
+
+                _, log_prob_flat = sample_fn(
+                    z=flat_z_rep,
+                    cfg=1.0,
+                    use_jacfwd=self.log_prob_use_jacfwd,
                     divergence_method=self.divergence_method,
                     hutchinson_noise_type=self.hutchinson_noise_type,
                     hutchinson_samples=self.hutchinson_samples,
-                    log_prob_compile=self.log_prob_compile,
+                    noise=noise_flat,
                 )
-                score = log_prob if score is None else (score + log_prob)
-        assert score is not None
-        if self.score_num_samples > 1:
-            score = score / float(self.score_num_samples)
+            # Compiled flow heads may return CUDAGraph-managed output buffers
+            # that are overwritten on the next invocation.
+            score = (
+                log_prob_flat.view(self.score_num_samples, batch_size, max_candidates)
+                .mean(dim=0)
+                .clone()
+            )
 
         # Scatter candidate scores back to full patch axis.
         score_full = torch.full(
@@ -728,6 +795,8 @@ class CausalOrderPlanner(nn.Module):
         positional_embedding: str = "sinusoidal",
         output_head: str = "dot",
         use_class_conditioning: bool = True,
+        thinking_steps: int = 8,
+        thinking_mode: str = "none",
     ) -> None:
         super().__init__()
         self.dim_model = int(pointer_d)
@@ -782,6 +851,16 @@ class CausalOrderPlanner(nn.Module):
             ]
         )
 
+        self.thinking_steps = int(thinking_steps)
+        if self.thinking_steps < 0:
+            raise ValueError("thinking_steps must be >= 0.")
+        mode = str(thinking_mode).strip().lower()
+        if mode in {"off", "false", "0"}:
+            mode = "none"
+        if mode not in {"none", "last_only"}:
+            raise ValueError("thinking_mode must be 'none' or 'last_only'.")
+        self.thinking_mode = mode
+
     def init_kv_cache(self) -> None:
         return CausalOrderPlannerCache(
             layer_states=[CausalSelfAttentionCache() for _ in self.layers],
@@ -814,6 +893,64 @@ class CausalOrderPlanner(nn.Module):
             pos_all = self.position_map.to(device=hidden.device, dtype=hidden.dtype)
         scale = math.sqrt(self.dim_model)
         return torch.matmul(hidden, pos_all.t()) / scale
+
+    def _effective_candidate_mask(
+        self,
+        candidate_mask: torch.Tensor,
+        history_idx: torch.Tensor,
+        history_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.thinking_mode != "last_only" or self.thinking_steps <= 0:
+            return candidate_mask
+        if history_idx.numel() == 0:
+            return candidate_mask
+        if history_idx.shape != history_mask.shape:
+            raise ValueError("history_idx and history_mask must have the same shape.")
+
+        valid_history = history_mask.to(torch.bool)
+        valid_patch = valid_history & (history_idx >= 0) & (history_idx < self.num_patches)
+        if not bool(valid_patch.any()):
+            return candidate_mask
+
+        batch_size, seq_len = history_idx.shape
+        device = history_idx.device
+        batch_idx = torch.arange(batch_size, device=device)
+
+        safe_idx = history_idx.clamp(min=0, max=self.num_patches - 1)
+        visited = torch.zeros(
+            batch_size, self.num_patches, device=device, dtype=torch.bool
+        )
+        visited.scatter_(1, safe_idx, valid_patch)
+
+        generated_steps = valid_patch.sum(dim=1)
+        unique_steps = visited.sum(dim=1)
+        revisits_used = (generated_steps - unique_steps).clamp(min=0)
+        budget_available = revisits_used < self.thinking_steps
+        if not bool(budget_available.any()):
+            return candidate_mask
+
+        positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        masked_positions = torch.where(
+            valid_patch,
+            positions,
+            torch.full_like(positions, -1),
+        )
+        last_pos = masked_positions.max(dim=1).values
+        has_last = last_pos >= 0
+
+        enable_last = budget_available & has_last
+        if not bool(enable_last.any()):
+            return candidate_mask
+
+        last_patch = history_idx[batch_idx, last_pos.clamp(min=0)]
+        valid_last_patch = (last_patch >= 0) & (last_patch < self.num_patches)
+        enable_last = enable_last & valid_last_patch
+        if not bool(enable_last.any()):
+            return candidate_mask
+
+        effective_mask = candidate_mask.clone()
+        effective_mask[batch_idx[enable_last], last_patch[enable_last]] = True
+        return effective_mask
 
     def forward(
         self,
@@ -1003,9 +1140,15 @@ class CausalOrderPlanner(nn.Module):
                     cache.cached_len = total_len
                     cache.key_padding_mask = key_padding_mask
 
+        effective_candidate_mask = self._effective_candidate_mask(
+            candidate_mask=candidate_mask,
+            history_idx=history_idx,
+            history_mask=history_mask,
+        )
+
         logits = self._apply_head(last_hidden)
         mask_fill = torch.finfo(logits.dtype).min
-        logits = logits.masked_fill(~candidate_mask, mask_fill)
+        logits = logits.masked_fill(~effective_candidate_mask, mask_fill)
 
         dist = Categorical(logits=logits)
         value = logits.new_zeros(B)

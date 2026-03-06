@@ -21,6 +21,7 @@ def build_dataloader(
     img_channels: int,
     batch_size: int,
     num_workers: int,
+    loader_batch_size_override: int | None = None,
     split: str = "train",
     distributed: bool = False,
     rank: int = 0,
@@ -48,6 +49,17 @@ def build_dataloader(
 
     if isinstance(split_cfg, DictConfig) and "dataset" in split_cfg:
         dataset = instantiate(split_cfg.dataset)
+        loader_cfg = getattr(split_cfg, "loader", None)
+        if loader_batch_size_override is not None:
+            loader_cfg_dict = (
+                OmegaConf.to_container(loader_cfg, resolve=True)
+                if loader_cfg is not None
+                else {}
+            )
+            if not isinstance(loader_cfg_dict, dict):
+                raise TypeError(f"cfg.data.{split}.loader must resolve to a mapping.")
+            loader_cfg_dict["batch_size"] = int(loader_batch_size_override)
+            loader_cfg = OmegaConf.create(loader_cfg_dict)
         if overfit_enabled and split in overfit_splits:
             min_length = batch_size
             if distributed and split == "train":
@@ -72,7 +84,7 @@ def build_dataloader(
         )
         return build_loader_from_dataset(
             dataset,
-            getattr(split_cfg, "loader", None),
+            loader_cfg,
             config_path=f"cfg.data.{split}.loader",
             default_batch_size=batch_size,
             default_shuffle=not (overfit_enabled and split in overfit_splits),
@@ -144,9 +156,14 @@ def build_dataloader(
         )
         shuffle_flag = False
 
+    effective_batch_size = (
+        int(loader_batch_size_override)
+        if loader_batch_size_override is not None
+        else int(batch_size)
+    )
     return DataLoader(
         dataset,
-        batch_size=batch_size,
+        batch_size=effective_batch_size,
         shuffle=shuffle_flag,
         sampler=sampler,
         num_workers=num_workers,

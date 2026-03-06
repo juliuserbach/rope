@@ -45,11 +45,15 @@ class GeneratorKVCache:
     """
     history: DecoderKVCache | None = None
     decoder: DecoderKVCache | None = None
+    random_start_token: Tensor | None = None
 
     def clone(self) -> "GeneratorKVCache":
         return GeneratorKVCache(
             history=self.history.clone() if self.history is not None else None,
             decoder=self.decoder.clone() if self.decoder is not None else None,
+            random_start_token=(
+                self.random_start_token.clone() if self.random_start_token is not None else None
+            ),
         )
 
 class ArbitraryOrderDecoder(nn.Module):
@@ -454,6 +458,7 @@ class ArbitraryOrderGenerator(nn.Module):
         uncertainty_logvar_min: float = -7.0,
         uncertainty_logvar_max: float = 7.0,
         use_class_conditioning: bool = True,
+        use_random_start_token: bool = False,
         n_buffer_tokens: int = 0,
         history_encoder: CausalSequenceDecoder | None = None,
     ):
@@ -467,6 +472,7 @@ class ArbitraryOrderGenerator(nn.Module):
         self.n_classes = int(n_classes)
         self.N_patches = N_patches
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.use_random_start_token = bool(use_random_start_token)
 
         pos_embed_type = positional_embedding.lower()
         if pos_embed_type not in self.SUPPORTED_POSITIONAL_EMBEDDINGS:
@@ -813,21 +819,52 @@ class ArbitraryOrderGenerator(nn.Module):
 
         history_cache = None
         decoder_cache = None
+        cached_random_start_token = None
         if isinstance(cache, GeneratorKVCache):
             history_cache = cache.history
             decoder_cache = cache.decoder
+            cached_random_start_token = cache.random_start_token
         else:
             decoder_cache = cache
 
-        # add class conditioning if enabled
+        # prepend conditioning tokens (class token and/or random rollout token)
         B = history.shape[0]
+        conditioning_tokens: list[Tensor] = []
         if condition is not None and self.use_class_conditioning:
             class_token = self.class_token(condition)  # (B, dim_latent)
-            history = torch.cat([class_token.unsqueeze(1), history], dim=1)  # (B, N_patches + n_cond, dim_latent)
-            n_cond = history.shape[1] - history_idx.shape[1]
+            conditioning_tokens.append(class_token.unsqueeze(1))
+
+        if self.use_random_start_token:
+            random_start_token = cached_random_start_token
+            if random_start_token is None or random_start_token.shape[:2] != (B, 1):
+                random_start_token = torch.randn(
+                    B,
+                    1,
+                    self.dim_latent,
+                    device=history.device,
+                    dtype=history.dtype,
+                )
+            else:
+                random_start_token = random_start_token.to(
+                    device=history.device,
+                    dtype=history.dtype,
+                )
+            if random_start_token.shape[-1] != self.dim_latent:
+                raise ValueError(
+                    "random_start_token has an unexpected feature dimension "
+                    f"{random_start_token.shape[-1]} (expected {self.dim_latent})."
+                )
+            conditioning_tokens.append(random_start_token)
+            if isinstance(cache, GeneratorKVCache):
+                cache.random_start_token = random_start_token
+
+        if conditioning_tokens:
+            cond_tokens = torch.cat(conditioning_tokens, dim=1)
+            n_cond = cond_tokens.shape[1]
+            history = torch.cat([cond_tokens, history], dim=1)
             context_mask = torch.cat(
                 [
-                    torch.ones(B, 1, device=history.device, dtype=torch.bool),
+                    torch.ones(B, n_cond, device=history.device, dtype=torch.bool),
                     history_mask,
                 ],
                 dim=1,
@@ -1168,11 +1205,14 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
     """
     Generator that models history-history interactions with a causal self-attention sequence.
 
-    Tokens are ordered as: [class token?][history tokens][buffer tokens?][query tokens].
+    Tokens are ordered as:
+    [class token?][random start token?][history tokens][buffer tokens?][query tokens].
     """
 
-    def init_kv_cache(self) -> None:
-        """CausalSequenceGenerator does not currently use KV caching."""
+    def init_kv_cache(self) -> GeneratorKVCache | None:
+        """No KV reuse, but keep rollout-scoped random conditioning token when enabled."""
+        if self.use_random_start_token:
+            return GeneratorKVCache(history=None, decoder=None)
         return None
 
     def forward(
@@ -1184,7 +1224,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         history_mask: Optional[Tensor] = None,
         history_is_latent: Optional[bool] = None,
         causal: bool = True,
-        cache: DecoderKVCache | None = None,
+        cache: DecoderKVCache | GeneratorKVCache | None = None,
         return_attn: bool = False,
         return_train_loss: bool = False,
         target: Optional[Tensor] = None,
@@ -1292,15 +1332,45 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
                 query_mask.unsqueeze(-1), query_pos_embeddings, torch.zeros_like(query_pos_embeddings)
             )
 
-        # class conditioning token
+        cached_random_start_token = cache.random_start_token if isinstance(cache, GeneratorKVCache) else None
+
+        # conditioning tokens (class token and/or random rollout token)
         tokens = []
         token_mask = []
-        n_cond = 0
+        cond_tokens = []
         if condition is not None and self.use_class_conditioning:
             class_token = self.class_token(condition)  # (B, dim_latent)
-            tokens.append(class_token.unsqueeze(1))
-            token_mask.append(torch.ones(B, 1, device=history.device, dtype=torch.bool))
-            n_cond = 1
+            cond_tokens.append(class_token.unsqueeze(1))
+        if self.use_random_start_token:
+            random_start_token = cached_random_start_token
+            if random_start_token is None or random_start_token.shape[:2] != (B, 1):
+                random_start_token = torch.randn(
+                    B,
+                    1,
+                    self.dim_latent,
+                    device=history.device,
+                    dtype=history_tokens.dtype,
+                )
+            else:
+                random_start_token = random_start_token.to(
+                    device=history.device,
+                    dtype=history_tokens.dtype,
+                )
+            if random_start_token.shape[-1] != self.dim_latent:
+                raise ValueError(
+                    "random_start_token has an unexpected feature dimension "
+                    f"{random_start_token.shape[-1]} (expected {self.dim_latent})."
+                )
+            cond_tokens.append(random_start_token)
+            if isinstance(cache, GeneratorKVCache):
+                cache.random_start_token = random_start_token
+
+        n_cond = 0
+        if cond_tokens:
+            cond_cat = torch.cat(cond_tokens, dim=1)
+            tokens.append(cond_cat)
+            token_mask.append(torch.ones(B, cond_cat.shape[1], device=history.device, dtype=torch.bool))
+            n_cond = cond_cat.shape[1]
 
         tokens.append(history_tokens)
         token_mask.append(history_mask)
@@ -1568,6 +1638,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
         uncertainty_logvar_min: float = -7.0,
         uncertainty_logvar_max: float = 7.0,
         use_class_conditioning: bool = True,
+        use_random_start_token: bool = False,
     ):
         super().__init__(
             decoder=decoder,
@@ -1590,6 +1661,7 @@ class ArbitraryOrderGeneratorDiscrete(ArbitraryOrderGenerator):
             uncertainty_logvar_min=uncertainty_logvar_min,
             uncertainty_logvar_max=uncertainty_logvar_max,
             use_class_conditioning=use_class_conditioning,
+            use_random_start_token=use_random_start_token,
         )
         self.n_discrete_tokens = n_discrete_tokens
         self.to_logits = nn.Linear(dim_latent, n_discrete_tokens)

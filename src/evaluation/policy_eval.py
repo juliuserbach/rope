@@ -54,6 +54,40 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
     return ~non_prefix
 
 
+def _rewind_policy_cache_one(cache: Any) -> bool:
+    cached_len = int(getattr(cache, "cached_len", 0))
+    if cached_len <= 0:
+        return True
+    new_len = cached_len - 1
+    layer_states = getattr(cache, "layer_states", None)
+    if not isinstance(layer_states, list):
+        return False
+    for state in layer_states:
+        if state is None:
+            continue
+        key = getattr(state, "key", None)
+        value = getattr(state, "value", None)
+        if key is None or value is None:
+            return False
+        if not torch.is_tensor(key) or not torch.is_tensor(value):
+            return False
+        if key.ndim < 4 or value.ndim < 4:
+            return False
+        if key.shape[2] < cached_len or value.shape[2] < cached_len:
+            return False
+        state.key = key[:, :, :new_len, :]
+        state.value = value[:, :, :new_len, :]
+    key_padding_mask = getattr(cache, "key_padding_mask", None)
+    if torch.is_tensor(key_padding_mask):
+        if key_padding_mask.shape[-1] < cached_len:
+            return False
+        cache.key_padding_mask = key_padding_mask[..., :new_len]
+    if hasattr(cache, "last_hidden"):
+        cache.last_hidden = None
+    cache.cached_len = new_len
+    return True
+
+
 def evaluate_policy_metrics(
     policy: PointerPlanner,
     generator: torch.nn.Module,
@@ -151,7 +185,10 @@ def evaluate_policy_metrics(
             processed = 0
             valid_scores: list[torch.Tensor] = []
             l1_scores: list[torch.Tensor] = []
-            max_batches = max(1, math.ceil(num_eval_images / max(sample_batch_size, 1)))
+            eval_loader_batch_size = int(
+                getattr(eval_loader, "batch_size", sample_batch_size) or sample_batch_size
+            )
+            max_batches = max(1, math.ceil(num_eval_images / max(eval_loader_batch_size, 1)))
             loader_len = len(eval_loader) if hasattr(eval_loader, "__len__") else None
             total_batches = min(max_batches, loader_len) if loader_len is not None else max_batches
             with tqdm(
@@ -159,8 +196,8 @@ def evaluate_policy_metrics(
                 desc=f"Policy eval accuracy ({given_numbers} givens)",
                 disable=not show_progress,
             ) as progress_bar:
-                for batch_idx, batch in enumerate(eval_loader):
-                    if batch_idx >= max_batches or processed >= num_eval_images:
+                for batch in eval_loader:
+                    if processed >= num_eval_images:
                         break
                     images, labels = batch
                     images = images.to(device=device, dtype=combo.dtype, non_blocking=True)
@@ -168,9 +205,15 @@ def evaluate_policy_metrics(
                     if batch_size == 0:
                         progress_bar.update(1)
                         continue
+                    remaining = num_eval_images - processed
+                    if batch_size > remaining:
+                        images = images[:remaining]
+                        batch_size = images.size(0)
                     labels_tensor = None
                     if labels is not None and hasattr(labels, "to"):
                         labels_tensor = labels.to(device=device, dtype=torch.long, non_blocking=True)
+                        if labels_tensor.size(0) > batch_size:
+                            labels_tensor = labels_tensor[:batch_size]
 
                     initial_state, _ = build_prefill_state(
                         combo,
@@ -338,6 +381,18 @@ def greedy_success_rate(
             if init_state.get("done_mask") is not None
             else torch.zeros(init_state["mask"].shape[0], device=init_state["mask"].device, dtype=torch.bool)
         ),
+        "log_prob_per_patch": (
+            init_state["log_prob_per_patch"].detach().clone()
+            if init_state.get("log_prob_per_patch") is not None
+            else torch.zeros(
+                init_state["mask"].shape[0],
+                init_state["mask"].shape[1],
+                device=init_state["mask"].device,
+                dtype=torch.float32,
+            )
+        ),
+        "policy_cache_needs_reset": False,
+        "policy_cache_rewind_one": False,
         "kv_cache": env.generator.init_kv_cache(),
     }
 
@@ -353,6 +408,14 @@ def greedy_success_rate(
     policy.eval()
     try:
         for t in range(int(env.seq_len)):
+            if (not disable_policy_cache) and policy_cache is not None:
+                if bool(state.get("policy_cache_needs_reset", False)):
+                    policy_cache = init_cache()
+                elif bool(state.get("policy_cache_rewind_one", False)):
+                    rewound = _rewind_policy_cache_one(policy_cache)
+                    if not rewound:
+                        policy_cache = init_cache()
+
             done_mask = state.get("done_mask")
             if done_mask is None:
                 done_mask = torch.zeros(
@@ -428,6 +491,8 @@ def _compare_cache_vs_sequence_logprobs(
     batch = min(max_batch, total_batch) if max_batch > 0 else total_batch
 
     history_masks_list = trajectory.get("history_masks") or []
+    policy_cache_reset_flags = trajectory.get("policy_cache_reset") or []
+    policy_cache_rewind_flags = trajectory.get("policy_cache_rewind") or []
     cache = init_kv_cache()
     prefix_rows_steps: List[Tensor] = []
 
@@ -439,6 +504,13 @@ def _compare_cache_vs_sequence_logprobs(
     cache_logits: List[Tensor] = []
     with torch.no_grad():
         for t in range(steps):
+            if t < len(policy_cache_reset_flags) and bool(policy_cache_reset_flags[t]):
+                cache = init_kv_cache()
+            elif t < len(policy_cache_rewind_flags) and bool(policy_cache_rewind_flags[t]):
+                rewound = _rewind_policy_cache_one(cache)
+                if not rewound:
+                    cache = init_kv_cache()
+
             history_t = histories[t][:batch].to(device=device)
             history_idx_t = history_idx[t][:batch].to(device=device, dtype=torch.long)
             mask_t = masks[t][:batch].to(device=device, dtype=torch.bool)

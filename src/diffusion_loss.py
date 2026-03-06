@@ -271,6 +271,20 @@ class FlowMatchLoss(nn.Module):
         Compile a specialization of sample_with_log_prob for fixed divergence settings.
         Caches compiled variants keyed by (settings, noise_is_none, compile options).
         """
+        # torch.compile is currently incompatible with functorch forward-mode AD
+        # in this path (exact divergence + jacfwd), especially through LayerNorm.
+        # Fallback to eager execution to avoid runtime failures.
+        if divergence_method == "exact" and use_jacfwd:
+            return self.sample_with_log_prob(
+                z=z,
+                cfg=cfg,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+                noise=noise,
+            )
+
         noise_is_none = noise is None
         key = (
             cfg,
@@ -376,6 +390,18 @@ class FlowMatchLoss(nn.Module):
         Compile a specialization of log_prob for fixed divergence settings.
         Caches compiled variants keyed by (settings, compile options).
         """
+        # Same compile limitation as sample_with_log_prob_compiled:
+        # exact divergence with jacfwd must run in eager mode.
+        if divergence_method == "exact" and use_jacfwd:
+            return self.log_prob(
+                x=x,
+                z=z,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+            )
+
         key = (
             use_jacfwd,
             divergence_method,

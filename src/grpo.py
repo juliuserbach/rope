@@ -74,6 +74,40 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
     return ~non_prefix
 
 
+def _rewind_policy_cache_one(cache: Any) -> bool:
+    cached_len = int(getattr(cache, "cached_len", 0))
+    if cached_len <= 0:
+        return True
+    new_len = cached_len - 1
+    layer_states = getattr(cache, "layer_states", None)
+    if not isinstance(layer_states, list):
+        return False
+    for state in layer_states:
+        if state is None:
+            continue
+        key = getattr(state, "key", None)
+        value = getattr(state, "value", None)
+        if key is None or value is None:
+            return False
+        if not torch.is_tensor(key) or not torch.is_tensor(value):
+            return False
+        if key.ndim < 4 or value.ndim < 4:
+            return False
+        if key.shape[2] < cached_len or value.shape[2] < cached_len:
+            return False
+        state.key = key[:, :, :new_len, :]
+        state.value = value[:, :, :new_len, :]
+    key_padding_mask = getattr(cache, "key_padding_mask", None)
+    if torch.is_tensor(key_padding_mask):
+        if key_padding_mask.shape[-1] < cached_len:
+            return False
+        cache.key_padding_mask = key_padding_mask[..., :new_len]
+    if hasattr(cache, "last_hidden"):
+        cache.last_hidden = None
+    cache.cached_len = new_len
+    return True
+
+
 def compute_group_advantages(
     returns: Tensor,
     group_size: int,
@@ -339,6 +373,11 @@ def collect_episode(
         "given_mask": state.get("given_mask"),
         "valid": state.get("valid"),
         "done_mask": state.get("done_mask"),
+        "log_prob_per_patch": (
+            state["log_prob_per_patch"].detach().clone()
+            if state.get("log_prob_per_patch") is not None
+            else None
+        ),
         "log_prob_noise_by_index": state.get("log_prob_noise_by_index"),
     }
     policy_cache = None
@@ -363,6 +402,8 @@ def collect_episode(
     valids: List[Tensor] = []
     log_prob_sample_vars: List[Tensor] = []
     log_prob_mean_vars: List[Tensor] = []
+    policy_cache_reset_flags: List[bool] = []
+    policy_cache_rewind_flags: List[bool] = []
     timing_stats: Dict[str, float] | None = {"rollout/steps": 0.0} if collect_timing else None
 
     given_mask = state.get("given_mask")
@@ -380,6 +421,16 @@ def collect_episode(
     start_t = int(start_t_per_sample.min().item()) if start_t_per_sample.numel() > 0 else 0
 
     for t in range(env.seq_len):
+        cache_reset_needed = bool(state.get("policy_cache_needs_reset", False))
+        cache_rewind_needed = bool(state.get("policy_cache_rewind_one", False))
+        if (not disable_policy_cache) and policy_cache is not None:
+            if cache_reset_needed:
+                policy_cache = init_cache()
+            elif cache_rewind_needed:
+                rewound = _rewind_policy_cache_one(policy_cache)
+                if not rewound:
+                    policy_cache = init_cache()
+
         history = state["history"]  # (B, t, dim_patch)
         history_idx = state["history_idx"]  # (B, t)
         mask = state["mask"]  # (B, N)
@@ -419,6 +470,8 @@ def collect_episode(
             history_masks.append(history_mask.detach().clone())
         if store_step_states and condition is not None:
             conditions.append(condition.detach().clone())
+        policy_cache_reset_flags.append(cache_reset_needed)
+        policy_cache_rewind_flags.append(cache_rewind_needed)
 
         with policy_context_factory():
             policy_out = _timed_call(
@@ -493,6 +546,8 @@ def collect_episode(
         trajectory["histories"] = histories
         trajectory["history_idx"] = history_indices
         trajectory["history_masks"] = history_masks
+        trajectory["policy_cache_reset"] = policy_cache_reset_flags
+        trajectory["policy_cache_rewind"] = policy_cache_rewind_flags
     if log_prob_sample_vars:
         trajectory["log_prob_sample_var"] = torch.stack(log_prob_sample_vars)
     if log_prob_mean_vars:
