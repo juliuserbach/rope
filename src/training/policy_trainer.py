@@ -442,6 +442,9 @@ def _run_policy_training(
         metrics_dict = OmegaConf.to_container(eval_metrics_cfg, resolve=True)
         if isinstance(metrics_dict, dict):
             eval_metrics = metrics_dict
+    eval_batch_size = int(
+        getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size)
+    )
     eval_loader: Optional[DataLoader] = None
     if eval_metrics.get("accuracy"):
         overfit_cfg = OmegaConf.select(cfg.data, "overfit", default=None)
@@ -458,7 +461,8 @@ def _run_policy_training(
                 cfg.data,
                 image_size=image_size,
                 img_channels=img_chs,
-                batch_size=int(cfg.trainer.batch_size),
+                batch_size=eval_batch_size,
+                loader_batch_size_override=eval_batch_size,
                 num_workers=int(cfg.dataloader.num_workers),
                 split=accuracy_eval_split,
                 distributed=False,
@@ -467,10 +471,8 @@ def _run_policy_training(
             print(f"[Eval] Failed to build validation dataloader: {exc}")
             eval_loader = None
 
-    def next_givens_batch(num_items: int) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
+    def next_qual_batch(num_items: int) -> Tuple[Tensor, Optional[Tensor]]:
         nonlocal qual_data_iter
-        if given_sudoku_numbers is None:
-            return None
         if qual_data_iter is None:
             qual_data_iter = iter(dataloader)
         try:
@@ -483,6 +485,17 @@ def _run_policy_training(
         if cond is not None and hasattr(cond, "clone"):
             cond = cond[:num_items].clone()
         return images, cond
+
+    def next_givens_batch(num_items: int) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
+        if given_sudoku_numbers is None:
+            return None
+        return next_qual_batch(num_items)
+
+    def next_qual_labels(num_items: int) -> Optional[Tensor]:
+        _, cond = next_qual_batch(num_items)
+        if cond is None or not torch.is_tensor(cond):
+            return None
+        return cond.to(dtype=torch.long).cpu()
 
     vae_cfg = cfg.vae
     vae = None
@@ -713,53 +726,8 @@ def _run_policy_training(
     )
     run_eval_all_ranks = bool(distributed and fid_distributed_eval and wants_fid_eval)
     eval_sample_mode = str(getattr(cfg.trainer, "eval_sample_mode", "greedy"))
-    eval_batch_size = int(
-        getattr(cfg.trainer, "eval_batch_size", cfg.trainer.batch_size)
-    )
     eval_num_images = int(cfg.trainer.num_fid_eval_images)
     real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
-
-    if eval_only:
-        eval_results: Dict[str, float] = {}
-        if eval_metrics:
-            should_run_eval = run_eval_all_ranks or is_rank0(rank)
-            if should_run_eval:
-                eval_generator = select_model_for_eval(generator_base, ema_model)
-                eval_results = evaluate_policy_metrics(
-                    unwrap_model(policy),
-                    eval_generator,
-                    eval_loader=eval_loader,
-                    metrics_cfg=eval_metrics,
-                    device=device,
-                    num_eval_images=eval_num_images,
-                    sample_batch_size=eval_batch_size,
-                    vae=vae,
-                    vae_scale_factor=vae_scale_factor,
-                    sample_mode=eval_sample_mode,
-                    real_dataset_path=real_dataset_path,
-                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
-                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
-                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
-                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
-                    fid_distributed=fid_distributed_eval,
-                    given_sudoku_numbers=given_sudoku_numbers,
-                    online_encoding=online_encoding,
-                    latent_mode=latent_mode,
-                    num_classes=n_classes,
-                    accuracy_classifier_path=str(cfg.env.classifier_path),
-                )
-            if is_rank0(rank):
-                print(f"[Eval] Results: {eval_results}")
-                if wandb_run is not None:
-                    wandb_run.log(
-                        {f"eval/{key}": value for key, value in eval_results.items()},
-                        step=resume_step,
-                    )
-        else:
-            print("[Eval] eval_only requested but no eval_metrics configured; exiting.")
-        if trainer is None and wandb_run is not None:
-            wandb_run.finish()
-        return
 
     qual_cfg = cfg.qualitative
     qual_enabled = bool(qual_cfg and qual_cfg.get("enabled", True))
@@ -809,6 +777,239 @@ def _run_policy_training(
         qual_policy_sequence_max_steps = 0
         qual_highlight_rule_violations = False
         qual_dir = None
+
+    policy_mod = policy.module if hasattr(policy, "module") else policy
+    generator_mod = generator.module if hasattr(generator, "module") else generator
+    qual_needs_class_labels = bool(
+        getattr(policy_mod, "use_class_conditioning", False)
+        or getattr(generator_mod, "use_class_conditioning", False)
+    )
+
+    def _normalize_render_labels(labels: Tensor, *, num_items: int) -> Optional[Tensor]:
+        if labels.numel() == 0:
+            return None
+        labels = labels.to(dtype=torch.long).reshape(-1)
+        if labels.shape[0] < num_items:
+            repeats = math.ceil(num_items / max(labels.shape[0], 1))
+            labels = labels.repeat(repeats)
+        return labels[:num_items].cpu()
+
+    def _resolve_qual_labels(
+        *,
+        update_idx: int,
+        render_conditions: Optional[Tensor] = None,
+    ) -> Optional[Tensor]:
+        if render_conditions is not None and torch.is_tensor(render_conditions):
+            labels = _normalize_render_labels(
+                render_conditions.detach().cpu(),
+                num_items=qual_num,
+            )
+            if labels is not None:
+                return labels
+        if not qual_needs_class_labels:
+            return torch.zeros(qual_num, dtype=torch.long)
+        labels = next_qual_labels(qual_num)
+        if labels is not None:
+            normalized = _normalize_render_labels(labels, num_items=qual_num)
+            if normalized is not None:
+                return normalized
+        print(
+            f"[Qualitative] Skipping rollout at update {update_idx}: class-conditioned model has no labels."
+        )
+        return None
+
+    def _log_qualitative_rollout(
+        *,
+        update_idx: int,
+        rollout_generator: nn.Module,
+        render_labels: Tensor,
+    ) -> None:
+        if not qual_enabled or qual_dir is None or not is_rank0(rank):
+            return
+        images_render, frame_stack, attention_records, rollout_viz = render_policy_rollout(
+            policy,
+            rollout_generator,
+            render_labels,
+            sample_mode=qual_mode,
+            log_attention=log_attention_heatmaps,
+            latent=latent_mode,
+            vae=vae,
+            vae_scale_factor=vae_scale_factor,
+            online_encoding=online_encoding,
+            given_sudoku_numbers=0,
+            givens_batch=next_givens_batch(qual_num),
+        )
+        if frame_stack is None:
+            return
+
+        policy_sequence_logged = False
+        for sample_idx in range(min(qual_num, frame_stack.shape[1])):
+            frames = frame_stack[:, sample_idx]
+            gif_path = qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
+            save_animation(frames, gif_path, qual_fps)
+            if wandb_run is not None and sample_idx == 0:
+                wandb_run.log(
+                    {"qualitative/animation": wandb.Video(str(gif_path), format="gif")},
+                    step=update_idx,
+                )
+            if (
+                not policy_sequence_logged
+                and qual_log_policy_sequence
+                and rollout_viz is not None
+                and sample_idx == 0
+            ):
+                try:
+                    sequence_frames, sequence_table = (
+                        build_rollout_policy_sequence_artifacts(
+                            rollout_viz,
+                            sample_idx=sample_idx,
+                            grid_side=grid_side,
+                            max_steps=qual_policy_sequence_max_steps,
+                            include_table=qual_log_policy_sequence_table,
+                            sudoku_evaluator=qual_sudoku_evaluator,
+                            highlight_rule_violations=qual_highlight_rule_violations,
+                        )
+                    )
+                    if sequence_frames is not None:
+                        sequence_path = (
+                            qual_dir
+                            / f"update_{update_idx:05d}_sample_{sample_idx:02d}_policy_rollout.gif"
+                        )
+                        save_animation(sequence_frames, sequence_path, qual_fps)
+                        if wandb_run is not None:
+                            wandb_payload: Dict[str, Any] = {
+                                "qualitative/policy_rollout_sequence": wandb.Video(
+                                    str(sequence_path),
+                                    format="gif",
+                                )
+                            }
+                            if sequence_table is not None:
+                                wandb_payload["qualitative/policy_rollout_steps"] = (
+                                    sequence_table
+                                )
+                            wandb_run.log(
+                                wandb_payload,
+                                step=update_idx,
+                            )
+                except Exception as exc:
+                    print(
+                        "[Qualitative] Failed to build policy rollout sequence "
+                        f"at update {update_idx}: {exc}"
+                    )
+                finally:
+                    policy_sequence_logged = True
+
+        png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
+        save_image(
+            images_render,
+            png_path,
+            nrow=min(images_render.shape[0], qual_num),
+            normalize=True,
+            value_range=(0, 1),
+        )
+        if wandb_run is not None:
+            wandb_run.log(
+                {"qualitative/grid": wandb.Image(str(png_path))},
+                step=update_idx,
+            )
+        if log_attention_heatmaps and attention_records:
+            attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
+            attn_dir.mkdir(parents=True, exist_ok=True)
+            for source, record in attention_records.items():
+                heatmaps = record.get("heatmaps") or []
+                query_indices = record.get("query_indices")
+                valid_mask = record.get("valid_mask", None)
+                title_prefix = record.get("title_prefix", source.title())
+                max_samples = min(len(heatmaps), qual_num)
+                for sample_idx in range(max_samples):
+                    if valid_mask is not None and sample_idx < len(valid_mask):
+                        if not bool(valid_mask[sample_idx].item()):
+                            continue
+                    heatmap = heatmaps[sample_idx]
+                    query_idx_val = None
+                    if query_indices is not None and sample_idx < len(query_indices):
+                        query_idx_val = int(query_indices[sample_idx].item())
+                    rowinfo = ""
+                    if query_idx_val is not None:
+                        row = query_idx_val // grid_side
+                        col = query_idx_val % grid_side
+                        rowinfo = f" | patch {query_idx_val} ({row}, {col})"
+                    title = f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
+                    heatmap_path = attn_dir / f"{source}_sample_{sample_idx:02d}.png"
+                    save_attention_heatmap(
+                        heatmap,
+                        heatmap_path,
+                        title,
+                        grid_side=grid_side,
+                        query_idx=query_idx_val,
+                    )
+                    if wandb_run is not None and sample_idx == 0:
+                        wandb_run.log(
+                            {
+                                f"attention/{source}": wandb.Image(
+                                    str(heatmap_path), caption=title
+                                )
+                            },
+                            step=update_idx,
+                        )
+
+    if eval_only:
+        eval_results: Dict[str, float] = {}
+        eval_generator: Optional[nn.Module] = None
+
+        def _get_eval_generator() -> nn.Module:
+            nonlocal eval_generator
+            if eval_generator is None:
+                eval_generator = select_model_for_eval(generator_base, ema_model)
+            return eval_generator
+
+        if eval_metrics:
+            should_run_eval = run_eval_all_ranks or is_rank0(rank)
+            if should_run_eval:
+                eval_results = evaluate_policy_metrics(
+                    unwrap_model(policy),
+                    _get_eval_generator(),
+                    eval_loader=eval_loader,
+                    metrics_cfg=eval_metrics,
+                    device=device,
+                    num_eval_images=eval_num_images,
+                    sample_batch_size=eval_batch_size,
+                    vae=vae,
+                    vae_scale_factor=vae_scale_factor,
+                    sample_mode=eval_sample_mode,
+                    real_dataset_path=real_dataset_path,
+                    fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
+                    fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
+                    fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
+                    fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+                    fid_distributed=fid_distributed_eval,
+                    given_sudoku_numbers=given_sudoku_numbers,
+                    online_encoding=online_encoding,
+                    latent_mode=latent_mode,
+                    num_classes=n_classes,
+                    accuracy_classifier_path=str(cfg.env.classifier_path),
+                )
+            if is_rank0(rank):
+                print(f"[Eval] Results: {eval_results}")
+                if wandb_run is not None:
+                    wandb_run.log(
+                        {f"eval/{key}": value for key, value in eval_results.items()},
+                        step=resume_step,
+                    )
+        else:
+            print("[Eval] eval_only requested with no eval_metrics; skipping metric evaluation.")
+
+        if qual_enabled and is_rank0(rank):
+            render_labels = _resolve_qual_labels(update_idx=resume_step)
+            if render_labels is not None:
+                _log_qualitative_rollout(
+                    update_idx=resume_step,
+                    rollout_generator=_get_eval_generator(),
+                    render_labels=render_labels,
+                )
+        if trainer is None and wandb_run is not None:
+            wandb_run.finish()
+        return
 
     grad_logging_cfg = cfg.trainer.gradient_logging
     default_grad_interval = max(1, int(cfg.grpo.log_interval))
@@ -1690,162 +1891,16 @@ def _run_policy_training(
                     f"{cache_compare_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
-            render_conditions = trajectory.get("condition")
-            policy_mod = policy.module if hasattr(policy, "module") else policy
-            generator_mod = generator.module if hasattr(generator, "module") else generator
-            needs_class_labels = bool(
-                getattr(policy_mod, "use_class_conditioning", False)
-                or getattr(generator_mod, "use_class_conditioning", False)
+            render_labels = _resolve_qual_labels(
+                update_idx=update_idx,
+                render_conditions=trajectory.get("condition"),
             )
-            if render_conditions is None:
-                if needs_class_labels:
-                    print(
-                        f"[Qualitative] Skipping rollout at update {update_idx}: class-conditioned model has no labels."
-                    )
-                    continue
-                # For non-class-conditioned setups (e.g. Sudoku givens-only), use
-                # placeholder labels so qualitative rendering still runs.
-                render_labels = torch.zeros(qual_num, dtype=torch.long)
-            else:
-                render_labels = render_conditions[:qual_num].cpu()
-
-            givens_batch = next_givens_batch(qual_num)
-            images_render, frame_stack, attention_records, rollout_viz = render_policy_rollout(
-                policy,
-                rollout_generator,
-                render_labels,
-                sample_mode=qual_mode,
-                log_attention=log_attention_heatmaps,
-                latent=latent_mode,
-                vae=vae,
-                vae_scale_factor=vae_scale_factor,
-                online_encoding=online_encoding,
-                given_sudoku_numbers=0,
-                givens_batch=givens_batch,
-            )
-            if frame_stack is not None and qual_dir is not None:
-                policy_sequence_logged = False
-                for sample_idx in range(min(qual_num, frame_stack.shape[1])):
-                    frames = frame_stack[:, sample_idx]
-                    gif_path = (
-                        qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
-                    )
-                    save_animation(frames, gif_path, qual_fps)
-                    if wandb_run is not None and sample_idx == 0:
-                        wandb_run.log(
-                            {
-                                "qualitative/animation": wandb.Video(
-                                    str(gif_path),
-                                    format="gif",
-                                )
-                            },
-                            step=update_idx,
-                        )
-                    if (
-                        not policy_sequence_logged
-                        and qual_log_policy_sequence
-                        and rollout_viz is not None
-                        and sample_idx == 0
-                    ):
-                        try:
-                            sequence_frames, sequence_table = (
-                                build_rollout_policy_sequence_artifacts(
-                                    rollout_viz,
-                                    sample_idx=sample_idx,
-                                    grid_side=grid_side,
-                                    max_steps=qual_policy_sequence_max_steps,
-                                    include_table=qual_log_policy_sequence_table,
-                                    sudoku_evaluator=qual_sudoku_evaluator,
-                                    highlight_rule_violations=qual_highlight_rule_violations,
-                                )
-                            )
-                            if sequence_frames is not None:
-                                sequence_path = (
-                                    qual_dir
-                                    / f"update_{update_idx:05d}_sample_{sample_idx:02d}_policy_rollout.gif"
-                                )
-                                save_animation(sequence_frames, sequence_path, qual_fps)
-                                if wandb_run is not None:
-                                    wandb_payload: Dict[str, Any] = {
-                                        "qualitative/policy_rollout_sequence": wandb.Video(
-                                            str(sequence_path),
-                                            format="gif",
-                                        )
-                                    }
-                                    if sequence_table is not None:
-                                        wandb_payload[
-                                            "qualitative/policy_rollout_steps"
-                                        ] = sequence_table
-                                    wandb_run.log(
-                                        wandb_payload,
-                                        step=update_idx,
-                                    )
-                        except Exception as exc:
-                            print(
-                                "[Qualitative] Failed to build policy rollout sequence "
-                                f"at update {update_idx}: {exc}"
-                            )
-                        finally:
-                            policy_sequence_logged = True
-                png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
-                save_image(
-                    images_render,
-                    png_path,
-                    nrow=min(images_render.shape[0], qual_num),
-                    normalize=True,
-                    value_range=(0, 1),
+            if render_labels is not None:
+                _log_qualitative_rollout(
+                    update_idx=update_idx,
+                    rollout_generator=rollout_generator,
+                    render_labels=render_labels,
                 )
-                if wandb_run is not None:
-                    wandb_run.log(
-                        {"qualitative/grid": wandb.Image(str(png_path))},
-                        step=update_idx,
-                    )
-                if log_attention_heatmaps and attention_records:
-                    attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
-                    attn_dir.mkdir(parents=True, exist_ok=True)
-                    for source, record in attention_records.items():
-                        heatmaps = record.get("heatmaps") or []
-                        query_indices = record.get("query_indices")
-                        valid_mask = record.get("valid_mask", None)
-                        title_prefix = record.get("title_prefix", source.title())
-                        max_samples = min(len(heatmaps), qual_num)
-                        for sample_idx in range(max_samples):
-                            if valid_mask is not None and sample_idx < len(valid_mask):
-                                if not bool(valid_mask[sample_idx].item()):
-                                    continue
-                            heatmap = heatmaps[sample_idx]
-                            query_idx_val = None
-                            if query_indices is not None and sample_idx < len(
-                                query_indices
-                            ):
-                                query_idx_val = int(query_indices[sample_idx].item())
-                            rowinfo = ""
-                            if query_idx_val is not None:
-                                row = query_idx_val // grid_side
-                                col = query_idx_val % grid_side
-                                rowinfo = f" | patch {query_idx_val} ({row}, {col})"
-                            title = (
-                                f"{title_prefix} | sample {sample_idx:02d}{rowinfo}"
-                            )
-                            heatmap_path = (
-                                attn_dir / f"{source}_sample_{sample_idx:02d}.png"
-                            )
-                            save_attention_heatmap(
-                                heatmap,
-                                heatmap_path,
-                                title,
-                                grid_side=grid_side,
-                                query_idx=query_idx_val,
-                            )
-                            if wandb_run is not None and sample_idx == 0:
-                                wandb_run.log(
-                                    {
-                                        f"attention/{source}": wandb.Image(
-                                            str(heatmap_path), caption=title
-                                        )
-                                    },
-                                    step=update_idx,
-                                )
         last_metrics = metrics
         last_step = update_idx
 

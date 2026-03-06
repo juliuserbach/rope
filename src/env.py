@@ -1,7 +1,7 @@
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 from src.vae import AutoencoderKL
 
 import torch
@@ -18,6 +18,66 @@ def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
     if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
         return False
     return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
+
+
+def _rewind_decoder_kv_cache_one(cache: Optional[Any]) -> bool:
+    if cache is None:
+        return False
+    cached_len = int(getattr(cache, "cached_len", 0))
+    if cached_len <= 0:
+        return True
+    new_len = cached_len - 1
+    layer_states = getattr(cache, "layer_states", None)
+    if not isinstance(layer_states, list):
+        return False
+    for state in layer_states:
+        if state is None:
+            continue
+        cached_kv = getattr(state, "cached_kv", None)
+        if cached_kv is None:
+            continue
+        if not isinstance(cached_kv, tuple) or len(cached_kv) != 2:
+            return False
+        key, value = cached_kv
+        if not torch.is_tensor(key) or not torch.is_tensor(value):
+            return False
+        if key.ndim < 2 or value.ndim < 2:
+            return False
+        if key.shape[-2] < cached_len or value.shape[-2] < cached_len:
+            return False
+        state.cached_kv = (
+            key[..., :new_len, :],
+            value[..., :new_len, :],
+        )
+    key_padding_mask = getattr(cache, "key_padding_mask", None)
+    if torch.is_tensor(key_padding_mask):
+        if key_padding_mask.shape[-1] < cached_len:
+            return False
+        cache.key_padding_mask = key_padding_mask[..., :new_len]
+    last_hidden = getattr(cache, "last_hidden", None)
+    if torch.is_tensor(last_hidden):
+        if last_hidden.ndim >= 2 and last_hidden.shape[1] >= cached_len:
+            cache.last_hidden = last_hidden[:, :new_len, ...]
+        else:
+            cache.last_hidden = None
+    cache.cached_len = new_len
+    return True
+
+
+def _rewind_generator_kv_cache_one(cache: Optional[Any]) -> bool:
+    if cache is None:
+        return False
+    has_subcaches = hasattr(cache, "history") or hasattr(cache, "decoder")
+    if not has_subcaches:
+        return _rewind_decoder_kv_cache_one(cache)
+    ok = True
+    history_cache = getattr(cache, "history", None)
+    decoder_cache = getattr(cache, "decoder", None)
+    if history_cache is not None:
+        ok = _rewind_decoder_kv_cache_one(history_cache) and ok
+    if decoder_cache is not None:
+        ok = _rewind_decoder_kv_cache_one(decoder_cache) and ok
+    return ok
 
 
 def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
@@ -441,6 +501,14 @@ class Environment():
         done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
         # track accumulated log probs for diagnostics
         accumulated_log_probs = torch.zeros(batch_size, device=device)
+        # Track the latest log-prob assigned to each patch index. This is used to
+        # make revisit rewards overwrite prior values instead of double-counting.
+        log_prob_per_patch = torch.zeros(
+            batch_size,
+            gt_patches.shape[1],
+            device=device,
+            dtype=torch.float32,
+        )
 
         self.mask = mask
         state = {
@@ -461,7 +529,10 @@ class Environment():
             'valid': valid,
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_per_patch': log_prob_per_patch,
             'log_prob_noise_by_index': log_prob_noise_by_index,
+            'policy_cache_needs_reset': False,
+            'policy_cache_rewind_one': False,
             'final_l1': None,
         }
         return state
@@ -505,6 +576,10 @@ class Environment():
             done_mask = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.bool)
         active_mask = ~done_mask
         accumulated_log_probs = state.get('accumulated_log_probs', torch.zeros(mask.shape[0], device=mask.device))
+        log_prob_per_patch = state.get(
+            "log_prob_per_patch",
+            torch.zeros(mask.shape[0], mask.shape[1], device=mask.device, dtype=torch.float32),
+        )
         log_prob_noise_by_index = state.get('log_prob_noise_by_index')
         final_l1 = state.get('final_l1')
         sudoku_mode = self.sudoku_mode
@@ -555,24 +630,88 @@ class Environment():
                 target_latent_patch,
                 torch.zeros_like(target_latent_patch),
             )
-            history = torch.cat([history, new_patch], dim=1)
-            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
-            appended_idx = torch.where(
-                active_mask.view(batch_size, 1),
-                safe_query_idx,
-                torch.full_like(safe_query_idx, -1),
-            )
-            history_idx = torch.cat([history_idx, appended_idx], dim=1)
             if history_mask is None:
                 history_mask = torch.ones(
                     history_idx.shape[0],
-                    history_idx.shape[1] - query_len,
+                    history_idx.shape[1],
                     device=history_idx.device,
                     dtype=torch.bool,
                 )
-            history_mask = torch.cat(
-                [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
-            )
+            overwrite_happened = False
+            only_revisit = False
+            if query_len == 1:
+                valid_counts = history_mask.sum(dim=1).to(dtype=torch.long)
+                has_history = valid_counts > 0
+                last_pos = (valid_counts - 1).clamp(min=0)
+                if history_idx.shape[1] > 0:
+                    last_idx_raw = history_idx[batch_indices, last_pos]
+                else:
+                    last_idx_raw = torch.full_like(flat_query_idx, -1)
+                last_idx = torch.where(
+                    has_history,
+                    last_idx_raw,
+                    torch.full_like(flat_query_idx, -1),
+                )
+                revisit_rows = (
+                    active_mask
+                    & (current_vals.squeeze(1) == 0)
+                    & has_history
+                    & (flat_query_idx == last_idx)
+                )
+                overwrite_happened = bool(revisit_rows.any().item())
+                non_revisit_rows = active_mask & (~revisit_rows)
+                only_revisit = overwrite_happened and (not bool(non_revisit_rows.any().item()))
+
+                write_pos = valid_counts.clone()
+                write_pos[revisit_rows] = last_pos[revisit_rows]
+                need_extend = non_revisit_rows & (write_pos >= history.shape[1])
+                if bool(need_extend.any()):
+                    history = torch.cat(
+                        [history, torch.zeros_like(history[:, :1, :])],
+                        dim=1,
+                    )
+                    history_latent = torch.cat(
+                        [history_latent, torch.zeros_like(history_latent[:, :1, :])],
+                        dim=1,
+                    )
+                    history_idx = torch.cat(
+                        [history_idx, torch.full_like(history_idx[:, :1], -1)],
+                        dim=1,
+                    )
+                    history_mask = torch.cat(
+                        [history_mask, torch.zeros_like(history_mask[:, :1])],
+                        dim=1,
+                    )
+
+                active_rows = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                if active_rows.numel() > 0:
+                    write_pos_active = write_pos[active_rows]
+                    history[active_rows, write_pos_active] = new_patch.squeeze(1)[active_rows]
+                    history_latent[active_rows, write_pos_active] = target_latent_patch.squeeze(1)[active_rows]
+                    history_idx[active_rows, write_pos_active] = flat_query_idx[active_rows]
+                    history_mask[active_rows, write_pos_active] = True
+            else:
+                history = torch.cat([history, new_patch], dim=1)
+                history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+                appended_idx = torch.where(
+                    active_mask.view(batch_size, 1),
+                    safe_query_idx,
+                    torch.full_like(safe_query_idx, -1),
+                )
+                history_idx = torch.cat([history_idx, appended_idx], dim=1)
+                history_mask = torch.cat(
+                    [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
+                )
+
+            cache_rewind_one = overwrite_happened and only_revisit
+            cache_reset_needed = overwrite_happened and (not cache_rewind_one)
+            next_kv_cache = active_kv_cache
+            if cache_rewind_one:
+                rewound = _rewind_generator_kv_cache_one(active_kv_cache)
+                if not rewound:
+                    cache_reset_needed = True
+            if cache_reset_needed:
+                next_kv_cache = self.generator.init_kv_cache()
 
             done_by_horizon = mask.sum(dim=1) == 0
             done_mask = torch.logical_or(done_mask, done_by_horizon)
@@ -593,13 +732,16 @@ class Environment():
                 'condition': condition,
                 'gt_digits': gt_digits,
                 'given_mask': given_mask,
-                'kv_cache': active_kv_cache,
+                'kv_cache': next_kv_cache,
                 'solution_set': solution_set,
                 'solution_mask': solution_mask,
                 'valid': valid_bool,
                 'done_mask': done_mask,
                 'accumulated_log_probs': accumulated_log_probs,
+                'log_prob_per_patch': log_prob_per_patch,
                 'log_prob_noise_by_index': log_prob_noise_by_index,
+                'policy_cache_needs_reset': cache_reset_needed,
+                'policy_cache_rewind_one': cache_rewind_one,
                 'log_prob_sample_var': None,
                 'log_prob_mean_var': None,
                 'final_l1': final_l1,
@@ -644,6 +786,9 @@ class Environment():
                 "valid": prev_valid[active_indices].to(mask.dtype),
                 "done_mask": torch.zeros_like(done_mask[active_indices]),
                 "accumulated_log_probs": accumulated_log_probs[active_indices],
+                "log_prob_per_patch": log_prob_per_patch[active_indices],
+                "policy_cache_needs_reset": bool(state.get("policy_cache_needs_reset", False)),
+                "policy_cache_rewind_one": bool(state.get("policy_cache_rewind_one", False)),
                 "log_prob_noise_by_index": (
                     log_prob_noise_by_index[:, active_indices]
                     if torch.is_tensor(log_prob_noise_by_index)
@@ -668,8 +813,8 @@ class Environment():
             # were already done before this step.
             compact_merge_timer = _timing_start(timing, mask.device)
             step_growth = compact_next_state["history"].shape[1] - history[active_indices].shape[1]
-            if step_growth < 1:
-                raise ValueError("Expected compact step to append at least one history entry.")
+            if step_growth < 0:
+                raise ValueError("Compact step produced a shorter history, which is invalid.")
             history_pad = torch.zeros(
                 batch_size, step_growth, history.shape[-1], device=history.device, dtype=history.dtype
             )
@@ -717,6 +862,10 @@ class Environment():
             merged_accum_log_probs = accumulated_log_probs.clone()
             merged_accum_log_probs[active_indices] = compact_next_state[
                 "accumulated_log_probs"
+            ]
+            merged_log_prob_per_patch = log_prob_per_patch.clone()
+            merged_log_prob_per_patch[active_indices] = compact_next_state[
+                "log_prob_per_patch"
             ]
 
             merged_solution_mask = solution_mask
@@ -802,7 +951,14 @@ class Environment():
                 "valid": merged_valid,
                 "done_mask": merged_done_mask,
                 "accumulated_log_probs": merged_accum_log_probs,
+                "log_prob_per_patch": merged_log_prob_per_patch,
                 "log_prob_noise_by_index": log_prob_noise_by_index,
+                "policy_cache_needs_reset": bool(
+                    compact_next_state.get("policy_cache_needs_reset", False)
+                ),
+                "policy_cache_rewind_one": bool(
+                    compact_next_state.get("policy_cache_rewind_one", False)
+                ),
                 "log_prob_sample_var": merged_sample_var,
                 "log_prob_mean_var": merged_mean_var,
                 "final_l1": merged_final_l1,
@@ -997,6 +1153,7 @@ class Environment():
                 history_idx=history_idx,
                 query_idx=safe_query_idx,
                 condition=condition,
+                cfg_scale=float(self.config.get("cfg_scale", 1.0)),
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )
@@ -1059,12 +1216,25 @@ class Environment():
             reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
             _timing_end(timing, "env/diffusion_reward", diffusion_timer, mask.device)
         if self.log_prob_reward and log_prob is not None:
-            log_prob_per_sample = log_prob.sum(dim=1)
-            reward = reward + log_prob_per_sample * self.log_prob_reward_scale
-            # accumulate log probs for diagnostics (only for active samples)
-            accumulated_log_probs = accumulated_log_probs + torch.where(
-                active_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+            # Overwrite contribution for regenerated patch indices so reward reflects
+            # only the latest ("final") log-prob per patch location.
+            prev_log_prob = log_prob_per_patch.gather(1, safe_query_idx)
+            delta_log_prob = torch.where(
+                active_mask.unsqueeze(1),
+                log_prob - prev_log_prob,
+                torch.zeros_like(log_prob),
             )
+            updated_log_prob = torch.where(
+                active_mask.unsqueeze(1),
+                log_prob,
+                prev_log_prob,
+            )
+            log_prob_per_patch.scatter_(1, safe_query_idx, updated_log_prob)
+
+            log_prob_delta_per_sample = delta_log_prob.sum(dim=1)
+            reward = reward + log_prob_delta_per_sample * self.log_prob_reward_scale
+            # Keep this diagnostic aligned with the effective final-score objective.
+            accumulated_log_probs = accumulated_log_probs + log_prob_delta_per_sample
 
         if query_len > 1 and (
             needs_digit_check
@@ -1243,24 +1413,89 @@ class Environment():
         active_patch_mask = active_mask.view(batch_size, 1, 1)
         new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
         target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
-        history = torch.cat([history, new_patch], dim=1)
-        history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
-        appended_idx = torch.where(
-            active_mask.view(batch_size, 1),
-            safe_query_idx,
-            torch.full_like(safe_query_idx, -1),
-        )
-        history_idx = torch.cat([history_idx, appended_idx], dim=1)
         if history_mask is None:
             history_mask = torch.ones(
                 history_idx.shape[0],
-                history_idx.shape[1] - query_len,
+                history_idx.shape[1],
                 device=history_idx.device,
                 dtype=torch.bool,
             )
-        history_mask = torch.cat(
-            [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
-        )
+
+        overwrite_happened = False
+        only_revisit = False
+        if query_len == 1:
+            valid_counts = history_mask.sum(dim=1).to(dtype=torch.long)
+            has_history = valid_counts > 0
+            last_pos = (valid_counts - 1).clamp(min=0)
+            if history_idx.shape[1] > 0:
+                last_idx_raw = history_idx[batch_indices, last_pos]
+            else:
+                last_idx_raw = torch.full_like(flat_query_idx, -1)
+            last_idx = torch.where(
+                has_history,
+                last_idx_raw,
+                torch.full_like(flat_query_idx, -1),
+            )
+            revisit_rows = (
+                active_mask
+                & (current_vals.squeeze(1) == 0)
+                & has_history
+                & (flat_query_idx == last_idx)
+            )
+            overwrite_happened = bool(revisit_rows.any().item())
+            non_revisit_rows = active_mask & (~revisit_rows)
+            only_revisit = overwrite_happened and (not bool(non_revisit_rows.any().item()))
+
+            write_pos = valid_counts.clone()
+            write_pos[revisit_rows] = last_pos[revisit_rows]
+            need_extend = non_revisit_rows & (write_pos >= history.shape[1])
+            if bool(need_extend.any()):
+                history = torch.cat(
+                    [history, torch.zeros_like(history[:, :1, :])],
+                    dim=1,
+                )
+                history_latent = torch.cat(
+                    [history_latent, torch.zeros_like(history_latent[:, :1, :])],
+                    dim=1,
+                )
+                history_idx = torch.cat(
+                    [history_idx, torch.full_like(history_idx[:, :1], -1)],
+                    dim=1,
+                )
+                history_mask = torch.cat(
+                    [history_mask, torch.zeros_like(history_mask[:, :1])],
+                    dim=1,
+                )
+
+            active_rows = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+            if active_rows.numel() > 0:
+                write_pos_active = write_pos[active_rows]
+                history[active_rows, write_pos_active] = new_patch.squeeze(1)[active_rows]
+                history_latent[active_rows, write_pos_active] = target_latent_patch.squeeze(1)[active_rows]
+                history_idx[active_rows, write_pos_active] = flat_query_idx[active_rows]
+                history_mask[active_rows, write_pos_active] = True
+        else:
+            history = torch.cat([history, new_patch], dim=1)
+            history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
+            appended_idx = torch.where(
+                active_mask.view(batch_size, 1),
+                safe_query_idx,
+                torch.full_like(safe_query_idx, -1),
+            )
+            history_idx = torch.cat([history_idx, appended_idx], dim=1)
+            history_mask = torch.cat(
+                [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
+            )
+
+        cache_rewind_one = overwrite_happened and only_revisit
+        cache_reset_needed = overwrite_happened and (not cache_rewind_one)
+        next_kv_cache = active_kv_cache
+        if cache_rewind_one:
+            rewound = _rewind_generator_kv_cache_one(active_kv_cache)
+            if not rewound:
+                cache_reset_needed = True
+        if cache_reset_needed:
+            next_kv_cache = self.generator.init_kv_cache()
 
         # once invalid, remain invalid
         valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)
@@ -1340,13 +1575,16 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
-            'kv_cache': active_kv_cache,
+            'kv_cache': next_kv_cache,
             'solution_set': solution_set,
             'solution_mask': solution_mask,
             'valid': valid_bool,
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_per_patch': log_prob_per_patch,
             'log_prob_noise_by_index': log_prob_noise_by_index,
+            'policy_cache_needs_reset': cache_reset_needed,
+            'policy_cache_rewind_one': cache_rewind_one,
             'log_prob_sample_var': log_prob_sample_var,
             'log_prob_mean_var': log_prob_mean_var,
             'final_l1': final_l1,

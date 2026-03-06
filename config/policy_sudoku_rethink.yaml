@@ -1,0 +1,10 @@
+defaults:
+  - policy_sudoku
+  - _self_
+
+logging:
+  name: sudoku_policy_rethink_last_only
+
+policy:
+  thinking_mode: last_only
+  thinking_steps: 8

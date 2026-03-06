@@ -27,12 +27,31 @@ class FlowMatchLoss(nn.Module):
         predict_uncertainty: bool = False,
         uncertainty_logvar_min: float = -7.0,
         uncertainty_logvar_max: float = 7.0,
+        output_space: str = "v",
     ):
         super(FlowMatchLoss, self).__init__()
         self.in_channels = target_channels
         self.predict_uncertainty = bool(predict_uncertainty)
         self.uncertainty_logvar_min = float(uncertainty_logvar_min)
         self.uncertainty_logvar_max = float(uncertainty_logvar_max)
+        raw_output_space = str(output_space).strip().lower()
+        output_space_aliases = {
+            "v": "v",
+            "velocity": "v",
+            "x": "x",
+            "eps": "eps",
+            "epsilon": "eps",
+            "noise": "eps",
+        }
+        self.output_space = output_space_aliases.get(raw_output_space, raw_output_space)
+        if self.output_space not in {"v", "x", "eps"}:
+            raise ValueError(
+                f"Unsupported output_space '{output_space}'. Expected one of: v, x, eps."
+            )
+        # Used only when output_space="x" to avoid singular conversion at t=0.
+        self._x_to_v_t_min = 1e-4
+        # Used only when output_space="eps" to avoid singular conversion at t=1.
+        self._eps_to_v_one_minus_t_min = 1e-4
         if self.uncertainty_logvar_min > self.uncertainty_logvar_max:
             raise ValueError("uncertainty_logvar_min must be <= uncertainty_logvar_max.")
         out_channels = target_channels * (2 if self.predict_uncertainty else 1)
@@ -56,14 +75,38 @@ class FlowMatchLoss(nn.Module):
     def _split_model_output(self, model_out):
         if not self.predict_uncertainty:
             return model_out, None
-        velocity, logvar = model_out.chunk(2, dim=-1)
+        primary, logvar = model_out.chunk(2, dim=-1)
         logvar = logvar.clamp(self.uncertainty_logvar_min, self.uncertainty_logvar_max)
-        return velocity, logvar
+        return primary, logvar
+
+    @staticmethod
+    def _t_to_column(t):
+        if t.ndim == 0:
+            return t.reshape(1, 1)
+        if t.ndim == 1:
+            return t.unsqueeze(-1)
+        if t.ndim == 2 and t.shape[1] == 1:
+            return t
+        raise ValueError(f"Expected t to have shape (B,) or (B, 1), got {tuple(t.shape)}.")
+
+    def _to_velocity(self, prediction, x_t, t):
+        if self.output_space == "v":
+            return prediction
+        t_col = self._t_to_column(t).to(device=prediction.device, dtype=prediction.dtype)
+        if t_col.shape[0] != prediction.shape[0]:
+            raise ValueError(
+                "Time tensor batch dimension does not match prediction batch dimension."
+            )
+        if self.output_space == "x":
+            safe_t = t_col.clamp_min(self._x_to_v_t_min)
+            return (x_t - prediction) / safe_t
+        safe_one_minus_t = (1.0 - t_col).clamp_min(self._eps_to_v_one_minus_t_min)
+        return (prediction - x_t) / safe_one_minus_t
 
     def _predict_velocity(self, x, t, z):
         model_out = self.net(x, t, z)
-        velocity, _ = self._split_model_output(model_out)
-        return velocity
+        prediction, _ = self._split_model_output(model_out)
+        return self._to_velocity(prediction, x, t)
     
     def flow_step(self, x, t, z):
         # noise the input x
@@ -73,7 +116,8 @@ class FlowMatchLoss(nn.Module):
         # compute flow matching loss
         # conditional velocity
         u = eps - x
-        velocity, logvar = self._split_model_output(model_out)
+        prediction, logvar = self._split_model_output(model_out)
+        velocity = self._to_velocity(prediction, xt, t)
         sq_error = (velocity - u) ** 2
         if logvar is None:
             loss = sq_error
@@ -140,9 +184,10 @@ class FlowMatchLoss(nn.Module):
             t_batch = t_cur * torch.ones(x.shape[0], device=x.device)
             with torch.no_grad():
                 model_out = sample_fn(x, t_batch, **model_kwargs)
-                model_out, _ = self._split_model_output(model_out)
+                prediction, _ = self._split_model_output(model_out)
+                velocity = self._to_velocity(prediction, x, t_batch)
                 # Euler step
-                x = x + (t_next - t_cur) * model_out
+                x = x + (t_next - t_cur) * velocity
         return x
 
     def _exact_divergence(self, x, t, z, use_jacfwd: bool = True):
@@ -197,7 +242,8 @@ class FlowMatchLoss(nn.Module):
 
         def net_fn(x_in, t_in, z_in):
             model_out = functional_call(self.net, params_and_buffers, (x_in, t_in, z_in))
-            velocity, _ = self._split_model_output(model_out)
+            prediction, _ = self._split_model_output(model_out)
+            velocity = self._to_velocity(prediction, x_in, t_in)
             return velocity
 
         def v_dot_velocity(x_in, t_in, z_in, v_in):
@@ -271,6 +317,20 @@ class FlowMatchLoss(nn.Module):
         Compile a specialization of sample_with_log_prob for fixed divergence settings.
         Caches compiled variants keyed by (settings, noise_is_none, compile options).
         """
+        # torch.compile is currently incompatible with functorch forward-mode AD
+        # in this path (exact divergence + jacfwd), especially through LayerNorm.
+        # Fallback to eager execution to avoid runtime failures.
+        if divergence_method == "exact" and use_jacfwd:
+            return self.sample_with_log_prob(
+                z=z,
+                cfg=cfg,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+                noise=noise,
+            )
+
         noise_is_none = noise is None
         key = (
             cfg,
@@ -376,6 +436,18 @@ class FlowMatchLoss(nn.Module):
         Compile a specialization of log_prob for fixed divergence settings.
         Caches compiled variants keyed by (settings, compile options).
         """
+        # Same compile limitation as sample_with_log_prob_compiled:
+        # exact divergence with jacfwd must run in eager mode.
+        if divergence_method == "exact" and use_jacfwd:
+            return self.log_prob(
+                x=x,
+                z=z,
+                use_jacfwd=use_jacfwd,
+                divergence_method=divergence_method,
+                hutchinson_noise_type=hutchinson_noise_type,
+                hutchinson_samples=hutchinson_samples,
+            )
+
         key = (
             use_jacfwd,
             divergence_method,

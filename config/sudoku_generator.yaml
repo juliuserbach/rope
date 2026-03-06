@@ -19,7 +19,7 @@ trainer:
   eval_interval: 5000
   log_attention_heatmaps: true
   eval_metrics: 
-    accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+    accuracy: pretrained_models/classifiers/mnist_classifier.pth
     fid: false
     inception_score: false
   max_steps: 1000000

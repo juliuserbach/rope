@@ -4,7 +4,8 @@ pointer_d: 0
 deterministic: true
 score_num_samples: 1
 log_prob_use_jacfwd: ${env.reward.log_prob_reward_jacfwd}
-divergence_method: ${env.reward.divergence_method}
+divergence_method: exact
 hutchinson_noise_type: ${env.reward.hutchinson_noise_type}
-hutchinson_samples: ${env.reward.hutchinson_samples}
+hutchinson_samples: 4
+log_prob_precision: ${env.reward.log_prob_reward_precision}
 log_prob_compile: ${env.reward.log_prob_reward_compile}

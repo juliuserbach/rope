@@ -29,4 +29,5 @@ generator:
   diffusion_depth: 3
   diffusion_batch_mul: 4
   use_class_conditioning: ${..use_class_conditioning}
+  n_memory_buffer_tokens: 0
   n_buffer_tokens: 0
