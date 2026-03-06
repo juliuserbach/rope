@@ -1,1 +1,4 @@
 data/sudoku_data/datasets/mnist_sudoku/sudokus.npy filter=lfs diff=lfs merge=lfs -text
+data/sudoku_data/datasets/counting_polygons/circle_position_radius.npy filter=lfs diff=lfs merge=lfs -text
+data/sudoku_data/datasets/counting_polygons/ffhq128.pth filter=lfs diff=lfs merge=lfs -text
+data/sudoku_data/datasets.zip filter=lfs diff=lfs merge=lfs -text
