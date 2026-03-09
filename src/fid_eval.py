@@ -28,8 +28,6 @@ from PIL import Image
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from data import ffhq_dataloader
-
 try:
     import torch_fidelity
 except Exception:  # pragma: no cover - informative fallback
@@ -338,8 +336,6 @@ def _evaluate_fid_distributed(
 
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
-_WDS_TAR_SUFFIX = ".tar"
-_GLOB_TOKENS = ("*", "?", "[", "]", "{", "}")
 
 
 def _clear_generated_images(path: Path) -> None:
@@ -363,29 +359,6 @@ def _contains_top_level_images(path: Path) -> bool:
     return False
 
 
-def _contains_top_level_tar_shards(path: Path) -> bool:
-    if not path.is_dir():
-        return False
-    for item in path.iterdir():
-        if item.is_file() and item.suffix.lower() == _WDS_TAR_SUFFIX:
-            return True
-    return False
-
-
-def _has_glob_tokens(path_spec: str) -> bool:
-    return "::" in path_spec or any(token in path_spec for token in _GLOB_TOKENS)
-
-
-def _looks_like_wds_shard_spec(path_spec: str, path_obj: Path) -> bool:
-    if _has_glob_tokens(path_spec):
-        return True
-    if path_spec.lower().endswith(_WDS_TAR_SUFFIX):
-        return True
-    if path_obj.exists() and _contains_top_level_tar_shards(path_obj):
-        return True
-    return False
-
-
 def _resolve_real_dataset_path(path: Path, samples_find_deep: bool) -> Path:
     if samples_find_deep or not path.is_dir() or _contains_top_level_images(path):
         return path
@@ -396,37 +369,6 @@ def _resolve_real_dataset_path(path: Path, samples_find_deep: bool) -> Path:
     if len(image_subdirs) == 1:
         return image_subdirs[0]
     return path
-
-
-def _resolve_real_input_for_torch_fidelity(
-    real_dataset_path: Path,
-    samples_find_deep: bool,
-) -> tuple[object, str]:
-    """
-    Resolve real-data input for torch-fidelity.
-
-    Supports both:
-    - regular image paths (directory/file)
-    - WebDataset shard specs (.tar, glob/brace pattern, "::" chain, or shard directory)
-    """
-    path_spec = str(real_dataset_path)
-    if _looks_like_wds_shard_spec(path_spec, real_dataset_path):
-        shard_pattern = path_spec
-        if not _has_glob_tokens(path_spec) and real_dataset_path.exists() and real_dataset_path.is_dir():
-            shard_pattern = str(real_dataset_path / f"*{_WDS_TAR_SUFFIX}")
-        dataset = ffhq_dataloader.WebDatasetImages(
-            shard_pattern=shard_pattern,
-            shuffle_buffer=1,
-        )
-        return dataset, f"wds::{shard_pattern}"
-
-    resolved_real_path = _resolve_real_dataset_path(real_dataset_path, samples_find_deep)
-    if not resolved_real_path.exists():
-        raise FileNotFoundError(
-            "FID real dataset path does not exist. "
-            f"Configured path: '{real_dataset_path}', resolved path: '{resolved_real_path}'."
-        )
-    return str(resolved_real_path), str(resolved_real_path.resolve())
 
 
 def _resolve_cache_root(cache_root: Optional[Path]) -> Optional[Path]:
@@ -468,9 +410,9 @@ def _torch_load_legacy_pickle_mode():
             os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = previous
 
 
-def _default_real_cache_name_from_source(source: str) -> str:
-    stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", Path(source).name or "real")
-    digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:10]
+def _default_real_cache_name(real_dataset_path: Path) -> str:
+    stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", real_dataset_path.name or "real")
+    digest = hashlib.sha1(str(real_dataset_path.resolve()).encode("utf-8")).hexdigest()[:10]
     return f"{stem}_{digest}"
 
 
@@ -503,19 +445,22 @@ def _calculate_torch_fidelity_metrics(
     if want_fid:
         if real_dataset_path is None:
             raise ValueError("real_dataset_path must be set when computing FID.")
-        real_input2, real_cache_source = _resolve_real_input_for_torch_fidelity(
-            Path(real_dataset_path), samples_find_deep
-        )
+        resolved_real_path = _resolve_real_dataset_path(Path(real_dataset_path), samples_find_deep)
+        if not resolved_real_path.exists():
+            raise FileNotFoundError(
+                "FID real dataset path does not exist. "
+                f"Configured path: '{real_dataset_path}', resolved path: '{resolved_real_path}'."
+            )
         fid_kwargs = dict(common_kwargs)
         fid_kwargs.update(
             {
                 "fid": True,
                 "isc": False,
-                "input2": real_input2,
+                "input2": str(resolved_real_path),
                 "input2_cache_name": (
                     real_cache_name
                     if real_cache_name is not None and str(real_cache_name).strip() != ""
-                    else _default_real_cache_name_from_source(real_cache_source)
+                    else _default_real_cache_name(resolved_real_path)
                 ),
             }
         )

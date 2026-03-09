@@ -3,7 +3,7 @@ img_size: 16
 patch_size: 1
 img_chs: 16
 dim_latent: 1024
-n_classes: 0
+n_classes: 1000
 use_class_conditioning: true
 label_drop_prob: 0.1
 grad_checkpointing: false
@@ -34,9 +34,9 @@ generator:
   dim_latent: ${..dim_latent}
   dim_patch: ???
   positional_embedding: sinusoidal
-  num_diffusion_steps: 15
+  num_diffusion_steps: 25
   diffusion_width: 1280
-  diffusion_depth: 8
+  diffusion_depth: 3
   diffusion_batch_mul: 4
   logit_sampling:
     enabled: true

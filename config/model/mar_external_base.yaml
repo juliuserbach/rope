@@ -39,6 +39,9 @@ generator:
     # Defaults to true for flowmatch, false for diffloss if omitted.
     train_fp32: false
     # FlowMatch-only options (ignored when type=diffloss).
+    # When true, initialize flow head from compatible MAR diffloss weights.
+    # Set false to keep flow head random when loading legacy MAR checkpoints.
+    init_from_mar_diffloss: true
     depth: ${..diffloss_d}
     width: ${..diffloss_w}
     num_sampling_steps: ${..num_sampling_steps}

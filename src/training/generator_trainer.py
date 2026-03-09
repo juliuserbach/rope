@@ -127,8 +127,10 @@ def _run_generator_training(
 
         requested_device = str(getattr(cfg, "device", "cuda"))
         if distributed and torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
-            device = torch.device("cuda", local_rank)
+            visible_cuda_devices = torch.cuda.device_count()
+            local_cuda_index = local_rank % max(visible_cuda_devices, 1)
+            torch.cuda.set_device(local_cuda_index)
+            device = torch.device("cuda", local_cuda_index)
         else:
             if requested_device.startswith("cuda"):
                 if torch.cuda.is_available():
@@ -176,6 +178,12 @@ def _run_generator_training(
         seed = getattr(getattr(cfg, "run", None), "seed", None)
         if is_main_process:
             print(OmegaConf.to_yaml(cfg, resolve=True))
+
+    local_cuda_index = local_rank
+    if device.type == "cuda":
+        local_cuda_index = (
+            int(device.index) if device.index is not None else torch.cuda.current_device()
+        )
 
     meta = resolve_model_meta(cfg.model)
     img_size = meta["img_size"]
@@ -544,8 +552,8 @@ def _run_generator_training(
     if distributed and model is not None:
         ddp_kwargs: dict[str, Any] = {}
         if device.type == "cuda":
-            ddp_kwargs["device_ids"] = [local_rank]
-            ddp_kwargs["output_device"] = local_rank
+            ddp_kwargs["device_ids"] = [int(local_cuda_index)]
+            ddp_kwargs["output_device"] = int(local_cuda_index)
         find_unused = bool(getattr(cfg.trainer, "find_unused_parameters", False))
         ddp_kwargs["find_unused_parameters"] = find_unused
         model = DDP(model, **ddp_kwargs)
@@ -1069,9 +1077,20 @@ def _run_generator_training(
                     and hasattr(module_ref, "mar_forward_loss")
                 )
                 if use_mar_native_objective:
-                    generator_loss = module_ref.mar_forward_loss(
-                        patch_tokens=patch_tokens,
+                    # Route native MAR objective through the wrapped model so DDP
+                    # gradient synchronization hooks are active.
+                    if model is None:
+                        raise RuntimeError("Generator model is not initialized.")
+                    empty_idx = torch.empty(
+                        patch_tokens.shape[0], 0, device=device, dtype=torch.long
+                    )
+                    generator_loss = model(
+                        history=patch_tokens,
+                        history_idx=empty_idx,
+                        query_idx=empty_idx,
                         condition=labels,
+                        return_mar_forward_loss=True,
+                        patch_tokens=patch_tokens,
                         deterministic_loss=False,
                     )
                 else:

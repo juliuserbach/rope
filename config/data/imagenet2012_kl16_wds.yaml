@@ -10,7 +10,7 @@ train_shard_pattern: ${oc.env:IMAGENET_TRAIN_KL16_WDS_PATTERN,${data.root}/train
 val_shard_pattern: ${oc.env:IMAGENET_VAL_KL16_WDS_PATTERN,${data.root}/val_kl16_wds/*.tar}
 
 # Optional FID settings (for generator/image evaluation).
-fid_dataset: ${oc.env:IMAGENET_FID_DATASET,${data.root}/val_wds}
+fid_dataset: ${oc.env:IMAGENET_FID_DATASET,${data.root}/imagenet_val_images_256}
 fid_cache_root: ${oc.env:IMAGENET_FID_CACHE_ROOT,${hydra:run.dir}/fid_cache}
 fid_real_cache_name: ${oc.env:IMAGENET_FID_CACHE_NAME,imagenet2012_val_real}
 
