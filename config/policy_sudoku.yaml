@@ -17,7 +17,7 @@ run:
 model:
   generator:
     diffusion_batch_mul: 1
-    num_diffusion_steps: 15
+    num_diffusion_steps: 10
     log_prob_reward_precision: bf16
 
 generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
@@ -36,7 +36,8 @@ trainer:
   generator_precision: bf16
   compile_policy: false
   online_encoding: true
-  eval_interval: 500
+  eval_interval: 0
+  num_fid_eval_images: 10000
   log_generator_logprob_heatmaps: false
   eval_metrics: 
     accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
