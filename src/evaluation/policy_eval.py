@@ -171,101 +171,118 @@ def evaluate_policy_metrics(
             dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
         )
         show_progress = not (distributed_eval and dist.get_rank() != 0)
-        for given_numbers in given_sudoku_numbers:
-            evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
-                classifier_path=str(accuracy_ckpt),
-                device=device,
-            )
-            combo = CombinedGenerator(planner=policy, generator=generator)
-            was_policy_train = policy.training
-            was_generator_train = generator.training
-            policy.eval()
-            generator.eval()
-
-            processed = 0
-            valid_scores: list[torch.Tensor] = []
-            l1_scores: list[torch.Tensor] = []
-            eval_loader_batch_size = int(
-                getattr(eval_loader, "batch_size", sample_batch_size) or sample_batch_size
-            )
-            max_batches = max(1, math.ceil(num_eval_images / max(eval_loader_batch_size, 1)))
-            loader_len = len(eval_loader) if hasattr(eval_loader, "__len__") else None
-            total_batches = min(max_batches, loader_len) if loader_len is not None else max_batches
-            with tqdm(
-                total=total_batches,
-                desc=f"Policy eval accuracy ({given_numbers} givens)",
-                disable=not show_progress,
-            ) as progress_bar:
-                for batch in eval_loader:
-                    if processed >= num_eval_images:
-                        break
-                    images, labels = batch
-                    images = images.to(device=device, dtype=combo.dtype, non_blocking=True)
-                    batch_size = images.size(0)
-                    if batch_size == 0:
-                        progress_bar.update(1)
-                        continue
-                    remaining = num_eval_images - processed
-                    if batch_size > remaining:
-                        images = images[:remaining]
-                        batch_size = images.size(0)
-                    labels_tensor = None
-                    if labels is not None and hasattr(labels, "to"):
-                        labels_tensor = labels.to(device=device, dtype=torch.long, non_blocking=True)
-                        if labels_tensor.size(0) > batch_size:
-                            labels_tensor = labels_tensor[:batch_size]
-
-                    initial_state, _ = build_prefill_state(
-                        combo,
-                        images=images,
-                        given_numbers=given_numbers,
-                        online_encoding=online_encoding,
-                        vae=vae,
-                        vae_scale_factor=vae_scale_factor,
-                        condition=labels_tensor,
-                    )
-                    generated, _, _, _ = combo.sample(
-                        batch_size=batch_size,
-                        greedy=greedy_sampling,
-                        initial_state=initial_state,
-                    )
-
-                    if getattr(evaluator, "uses_latent_classifier", False):
-                        pred_digits = evaluator.classify_latents(generated)
-                    else:
-                        if vae is None:
-                            raise ValueError("Pixel classifier requires a VAE to decode latents.")
-                        latents = generated
-                        scale = getattr(vae, "scale_factor", None)
-                        if scale is None:
-                            scale = vae_scale_factor if vae_scale_factor else None
-                        if scale is not None:
-                            latents = latents / scale
-                        decoded = vae.decode(latents)
-                        decoded = decoded.add(1).div(2).clamp(0, 1)
-                        pred_digits = evaluator.classify_digits(decoded)
-                    valid, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
-                    valid = valid.float()
-                    valid_scores.append(valid)
-                    l1_scores.append(l1.to(dtype=torch.float32))
-                    processed += batch_size
-                    progress_bar.update(1)
-                    if processed >= num_eval_images:
-                        break
-
-            if valid_scores:
-                accuracy = (
-                    torch.cat(valid_scores, dim=0)[:num_eval_images].mean().item()
+        was_policy_train = policy.training
+        was_generator_train = generator.training
+        policy.eval()
+        generator.eval()
+        try:
+            for given_numbers in given_sudoku_numbers:
+                evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
+                    classifier_path=str(accuracy_ckpt),
+                    device=device,
                 )
-                results["accuracy"][str(given_numbers)] = accuracy
-            if l1_scores:
-                l1_mean = torch.cat(l1_scores, dim=0)[:num_eval_images].mean().item()
-                results["accuracy_l1"][str(given_numbers)] = l1_mean
+                combo = CombinedGenerator(planner=policy, generator=generator)
 
-        if was_policy_train:
-            policy.train()
-        if was_generator_train:
-            generator.train()
+                processed = 0
+                valid_scores: list[torch.Tensor] = []
+                l1_scores: list[torch.Tensor] = []
+                eval_loader_batch_size = int(
+                    getattr(eval_loader, "batch_size", sample_batch_size)
+                    or sample_batch_size
+                )
+                max_batches = max(
+                    1, math.ceil(num_eval_images / max(eval_loader_batch_size, 1))
+                )
+                loader_len = len(eval_loader) if hasattr(eval_loader, "__len__") else None
+                total_batches = (
+                    min(max_batches, loader_len)
+                    if loader_len is not None
+                    else max_batches
+                )
+                with tqdm(
+                    total=total_batches,
+                    desc=f"Policy eval accuracy ({given_numbers} givens)",
+                    disable=not show_progress,
+                ) as progress_bar:
+                    with torch.no_grad():
+                        for batch in eval_loader:
+                            if processed >= num_eval_images:
+                                break
+                            images, labels = batch
+                            images = images.to(
+                                device=device, dtype=combo.dtype, non_blocking=True
+                            )
+                            batch_size = images.size(0)
+                            if batch_size == 0:
+                                progress_bar.update(1)
+                                continue
+                            remaining = num_eval_images - processed
+                            if batch_size > remaining:
+                                images = images[:remaining]
+                                batch_size = images.size(0)
+                            labels_tensor = None
+                            if labels is not None and hasattr(labels, "to"):
+                                labels_tensor = labels.to(
+                                    device=device,
+                                    dtype=torch.long,
+                                    non_blocking=True,
+                                )
+                                if labels_tensor.size(0) > batch_size:
+                                    labels_tensor = labels_tensor[:batch_size]
+
+                            initial_state, _ = build_prefill_state(
+                                combo,
+                                images=images,
+                                given_numbers=given_numbers,
+                                online_encoding=online_encoding,
+                                vae=vae,
+                                vae_scale_factor=vae_scale_factor,
+                                condition=labels_tensor,
+                            )
+                            generated, _, _, _ = combo.sample(
+                                batch_size=batch_size,
+                                greedy=greedy_sampling,
+                                initial_state=initial_state,
+                            )
+
+                            if getattr(evaluator, "uses_latent_classifier", False):
+                                pred_digits = evaluator.classify_latents(generated)
+                            else:
+                                if vae is None:
+                                    raise ValueError(
+                                        "Pixel classifier requires a VAE to decode latents."
+                                    )
+                                latents = generated
+                                scale = getattr(vae, "scale_factor", None)
+                                if scale is None:
+                                    scale = vae_scale_factor if vae_scale_factor else None
+                                if scale is not None:
+                                    latents = latents / scale
+                                decoded = vae.decode(latents)
+                                decoded = decoded.add(1).div(2).clamp(0, 1)
+                                pred_digits = evaluator.classify_digits(decoded)
+                            valid, _, l1 = evaluator.is_valid_sudoku_with_mask(pred_digits)
+                            valid = valid.float()
+                            valid_scores.append(valid)
+                            l1_scores.append(l1.to(dtype=torch.float32))
+                            processed += batch_size
+                            progress_bar.update(1)
+                            if processed >= num_eval_images:
+                                break
+
+                if valid_scores:
+                    accuracy = (
+                        torch.cat(valid_scores, dim=0)[:num_eval_images].mean().item()
+                    )
+                    results["accuracy"][str(given_numbers)] = accuracy
+                if l1_scores:
+                    l1_mean = torch.cat(l1_scores, dim=0)[:num_eval_images].mean().item()
+                    results["accuracy_l1"][str(given_numbers)] = l1_mean
+        finally:
+            if was_policy_train:
+                policy.train()
+            if was_generator_train:
+                generator.train()
     elif accuracy_ckpt and eval_loader is None:
         print(
             "[Eval] Accuracy metric requested but no evaluation dataloader is available; skipping."

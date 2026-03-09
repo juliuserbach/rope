@@ -137,9 +137,7 @@ class Environment():
         self.data_iter = iter(self.dataloader)
         self.config = config
         prefill_mode = str(config.get("prefill", "sudoku")).lower().strip()
-        if prefill_mode in {"none", "off", "false", "0", "image", "images"}:
-            prefill_mode = "none"
-        elif prefill_mode != "sudoku":
+        if prefill_mode not in {"none", "sudoku"}:
             raise ValueError(f"Unsupported prefill mode '{prefill_mode}'.")
         self.prefill_mode = prefill_mode
         self.sudoku_mode = prefill_mode == "sudoku"
@@ -176,10 +174,6 @@ class Environment():
         log_prob_precision = str(
             reward_cfg.get("log_prob_reward_precision", "fp32")
         ).lower()
-        if log_prob_precision in {"float32", "32"}:
-            log_prob_precision = "fp32"
-        elif log_prob_precision in {"auto", "same", "bf16", "bfloat16"}:
-            log_prob_precision = "match"
         if log_prob_precision not in {"fp32", "match"}:
             raise ValueError(
                 "log_prob_reward_precision must be 'fp32' or 'match'."
@@ -188,10 +182,6 @@ class Environment():
         self.log_prob_reward_target = str(
             reward_cfg.get("log_prob_reward_target", "sample")
         ).lower()
-        if self.log_prob_reward_target in {"gt", "ground-truth", "groundtruth"}:
-            self.log_prob_reward_target = "ground_truth"
-        elif self.log_prob_reward_target in {"sample", "model", "pred"}:
-            self.log_prob_reward_target = "sample"
         if self.log_prob_reward_target not in {"sample", "ground_truth"}:
             raise ValueError(
                 "log_prob_reward_target must be 'sample' or 'ground_truth'."
@@ -208,8 +198,6 @@ class Environment():
         self.solution_set_enabled = bool(reward_cfg.get("solution_set", False))
         self.solution_set_max = int(reward_cfg.get("solution_set_max", 6))
         validity_mode = str(reward_cfg.get("validity_mode", "solvable")).lower().strip()
-        if validity_mode in {"valid", "validity", "local_validity"}:
-            validity_mode = "local"
         if validity_mode not in {"solvable", "local"}:
             raise ValueError("reward.validity_mode must be 'solvable' or 'local'.")
         self.validity_mode = validity_mode
@@ -421,21 +409,15 @@ class Environment():
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
         condition_mode = str(self.config.get("condition_mode", "labels")).lower()
-        if condition_mode in {"labels", "label"}:
+        if condition_mode == "labels":
             condition = label_condition
-        elif condition_mode in {
-            "givens_tokens",
-            "givens",
-            "history",
-            "history_only",
-            "none",
-        }:
+        elif condition_mode in {"givens_tokens", "none"}:
             # Givens are already part of the prefilled history/context.
             condition = None
         else:
             raise ValueError(
                 f"Unsupported condition_mode '{condition_mode}'. "
-                "Expected one of: labels, givens_tokens, givens, history, history_only, none."
+                "Expected one of: labels, givens_tokens, none."
             )
 
         solution_set = None
@@ -566,7 +548,10 @@ class Environment():
         given_mask = state.get('given_mask')
         kv_cache = state.get('kv_cache', None)
         active_kv_cache = kv_cache
-        if active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
+        if fast_rollout:
+            # Fast rollout does not call the generator decoder, so skip cache checks.
+            active_kv_cache = None
+        elif active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
             active_kv_cache = None
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
@@ -630,6 +615,12 @@ class Environment():
                 target_latent_patch,
                 torch.zeros_like(target_latent_patch),
             )
+            if new_patch.dtype != history.dtype:
+                new_patch = new_patch.to(dtype=history.dtype)
+            if target_latent_patch.dtype != history_latent.dtype:
+                target_latent_patch = target_latent_patch.to(
+                    dtype=history_latent.dtype
+                )
             if history_mask is None:
                 history_mask = torch.ones(
                     history_idx.shape[0],
@@ -666,20 +657,26 @@ class Environment():
                 write_pos[revisit_rows] = last_pos[revisit_rows]
                 need_extend = non_revisit_rows & (write_pos >= history.shape[1])
                 if bool(need_extend.any()):
+                    history_pad = history.new_zeros(history.shape[0], 1, history.shape[-1])
+                    history_latent_pad = history_latent.new_zeros(
+                        history_latent.shape[0], 1, history_latent.shape[-1]
+                    )
+                    history_idx_pad = history_idx.new_full((history_idx.shape[0], 1), -1)
+                    history_mask_pad = history_mask.new_zeros(history_mask.shape[0], 1)
                     history = torch.cat(
-                        [history, torch.zeros_like(history[:, :1, :])],
+                        [history, history_pad],
                         dim=1,
                     )
                     history_latent = torch.cat(
-                        [history_latent, torch.zeros_like(history_latent[:, :1, :])],
+                        [history_latent, history_latent_pad],
                         dim=1,
                     )
                     history_idx = torch.cat(
-                        [history_idx, torch.full_like(history_idx[:, :1], -1)],
+                        [history_idx, history_idx_pad],
                         dim=1,
                     )
                     history_mask = torch.cat(
-                        [history_mask, torch.zeros_like(history_mask[:, :1])],
+                        [history_mask, history_mask_pad],
                         dim=1,
                     )
 
@@ -1413,6 +1410,10 @@ class Environment():
         active_patch_mask = active_mask.view(batch_size, 1, 1)
         new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
         target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
+        if new_patch.dtype != history.dtype:
+            new_patch = new_patch.to(dtype=history.dtype)
+        if target_latent_patch.dtype != history_latent.dtype:
+            target_latent_patch = target_latent_patch.to(dtype=history_latent.dtype)
         if history_mask is None:
             history_mask = torch.ones(
                 history_idx.shape[0],
@@ -1450,20 +1451,26 @@ class Environment():
             write_pos[revisit_rows] = last_pos[revisit_rows]
             need_extend = non_revisit_rows & (write_pos >= history.shape[1])
             if bool(need_extend.any()):
+                history_pad = history.new_zeros(history.shape[0], 1, history.shape[-1])
+                history_latent_pad = history_latent.new_zeros(
+                    history_latent.shape[0], 1, history_latent.shape[-1]
+                )
+                history_idx_pad = history_idx.new_full((history_idx.shape[0], 1), -1)
+                history_mask_pad = history_mask.new_zeros(history_mask.shape[0], 1)
                 history = torch.cat(
-                    [history, torch.zeros_like(history[:, :1, :])],
+                    [history, history_pad],
                     dim=1,
                 )
                 history_latent = torch.cat(
-                    [history_latent, torch.zeros_like(history_latent[:, :1, :])],
+                    [history_latent, history_latent_pad],
                     dim=1,
                 )
                 history_idx = torch.cat(
-                    [history_idx, torch.full_like(history_idx[:, :1], -1)],
+                    [history_idx, history_idx_pad],
                     dim=1,
                 )
                 history_mask = torch.cat(
-                    [history_mask, torch.zeros_like(history_mask[:, :1])],
+                    [history_mask, history_mask_pad],
                     dim=1,
                 )
 

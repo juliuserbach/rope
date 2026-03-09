@@ -74,6 +74,17 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
     return ~non_prefix
 
 
+def _uniform_history_lengths(history_mask: Optional[Tensor]) -> bool:
+    """Return True when all batch rows have the same valid-history length."""
+    if history_mask is None:
+        return True
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.ndim != 2 or mask_bool.shape[0] <= 1:
+        return True
+    lengths = mask_bool.sum(dim=1)
+    return bool((lengths == lengths[0]).all().item())
+
+
 def _rewind_policy_cache_one(cache: Any) -> bool:
     cached_len = int(getattr(cache, "cached_len", 0))
     if cached_len <= 0:
@@ -343,43 +354,49 @@ def collect_episode(
     store_step_states: bool = True,
     fast_rollout: bool = False,
     collect_timing: bool = False,
+    minimal_trajectory: bool = False,
 ) -> Dict[str, Any]:
 
     # Reset environment
     state = env.reset(given_ratio=given_ratio, group_size=group_size)
-    init_state = {
-        "history": state["history"].detach().clone(),
-        "history_latent": state["history_latent"].detach().clone(),
-        "history_idx": state["history_idx"].detach().clone(),
-        "history_mask": (
-            state["history_mask"].detach().clone()
-            if state.get("history_mask") is not None
-            else None
-        ),
-        "mask": state["mask"].detach().clone(),
-        "condition": (
-            state["condition"].detach().clone()
-            if state.get("condition") is not None
-            else None
-        ),
-        "gt_patches": state["gt_patches"],
-        "gt_image": state["gt_image"].detach().clone(),
-        "gt": (
-            state["gt"].detach().clone()
-            if state.get("gt") is not None and torch.is_tensor(state.get("gt"))
-            else state["gt_image"].detach().clone()
-        ),
-        "gt_digits": state.get("gt_digits"),
-        "given_mask": state.get("given_mask"),
-        "valid": state.get("valid"),
-        "done_mask": state.get("done_mask"),
-        "log_prob_per_patch": (
-            state["log_prob_per_patch"].detach().clone()
-            if state.get("log_prob_per_patch") is not None
-            else None
-        ),
-        "log_prob_noise_by_index": state.get("log_prob_noise_by_index"),
-    }
+    if minimal_trajectory:
+        init_state = {
+            "gt_patches": state["gt_patches"],
+        }
+    else:
+        init_state = {
+            "history": state["history"].detach().clone(),
+            "history_latent": state["history_latent"].detach().clone(),
+            "history_idx": state["history_idx"].detach().clone(),
+            "history_mask": (
+                state["history_mask"].detach().clone()
+                if state.get("history_mask") is not None
+                else None
+            ),
+            "mask": state["mask"].detach().clone(),
+            "condition": (
+                state["condition"].detach().clone()
+                if state.get("condition") is not None
+                else None
+            ),
+            "gt_patches": state["gt_patches"],
+            "gt_image": state["gt_image"].detach().clone(),
+            "gt": (
+                state["gt"].detach().clone()
+                if state.get("gt") is not None and torch.is_tensor(state.get("gt"))
+                else state["gt_image"].detach().clone()
+            ),
+            "gt_digits": state.get("gt_digits"),
+            "given_mask": state.get("given_mask"),
+            "valid": state.get("valid"),
+            "done_mask": state.get("done_mask"),
+            "log_prob_per_patch": (
+                state["log_prob_per_patch"].detach().clone()
+                if state.get("log_prob_per_patch") is not None
+                else None
+            ),
+            "log_prob_noise_by_index": state.get("log_prob_noise_by_index"),
+        }
     policy_cache = None
     init_cache = getattr(policy, "init_kv_cache", None)
     if callable(init_cache):
@@ -398,13 +415,13 @@ def collect_episode(
     actions: List[Tensor] = []
     log_probs: List[Tensor] = []
     rewards: List[Tensor] = []
-    dones: List[Tensor] = []
     valids: List[Tensor] = []
     log_prob_sample_vars: List[Tensor] = []
     log_prob_mean_vars: List[Tensor] = []
     policy_cache_reset_flags: List[bool] = []
     policy_cache_rewind_flags: List[bool] = []
     timing_stats: Dict[str, float] | None = {"rollout/steps": 0.0} if collect_timing else None
+    steps_taken = 0
 
     given_mask = state.get("given_mask")
     if torch.is_tensor(given_mask) and given_mask.ndim == 2:
@@ -441,7 +458,7 @@ def collect_episode(
             done_mask = torch.zeros(
                 history.shape[0], device=history.device, dtype=torch.bool
             )
-        if bool(done_mask.all()) and len(actions) > 0:
+        if bool(done_mask.all()) and steps_taken > 0:
             break
         active_mask = ~done_mask
         if timing_stats is not None:
@@ -454,24 +471,26 @@ def collect_episode(
         policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
         if (not disable_policy_cache) and policy_cache is not None:
             prefix_rows = _prefix_history_rows(history_mask)
-            if prefix_rows is not None and not bool(prefix_rows.all()):
-                # Mixed given-ratio batches can create non-prefix history masks.
-                # Disable incremental cache to avoid cache/sequence drift.
+            uniform_lengths = _uniform_history_lengths(history_mask)
+            if (prefix_rows is not None and not bool(prefix_rows.all())) or (not uniform_lengths):
+                # Mixed per-sample givens can make cache updates drift from full-sequence
+                # computation. Fall back to non-cached policy forward.
                 disable_policy_cache = True
                 policy_cache = None
 
         # cache pre-action state for GRPO update (detach/clone to avoid later mutation)
-        if store_step_states:
-            histories.append(history.detach().clone())
-            history_indices.append(history_idx.detach().clone())
-        masks.append(mask.detach().clone())
-        active_masks.append(active_mask.detach().clone())
-        if store_step_states and history_mask is not None:
-            history_masks.append(history_mask.detach().clone())
-        if store_step_states and condition is not None:
-            conditions.append(condition.detach().clone())
-        policy_cache_reset_flags.append(cache_reset_needed)
-        policy_cache_rewind_flags.append(cache_rewind_needed)
+        if not minimal_trajectory:
+            if store_step_states:
+                histories.append(history.detach().clone())
+                history_indices.append(history_idx.detach().clone())
+            masks.append(mask.detach().clone())
+            active_masks.append(active_mask.detach().clone())
+            if store_step_states and history_mask is not None:
+                history_masks.append(history_mask.detach().clone())
+            if store_step_states and condition is not None:
+                conditions.append(condition.detach().clone())
+            policy_cache_reset_flags.append(cache_reset_needed)
+            policy_cache_rewind_flags.append(cache_rewind_needed)
 
         with policy_context_factory():
             policy_out = _timed_call(
@@ -518,42 +537,45 @@ def collect_episode(
                 key="rollout/env_step_total",
             )
         step_log_prob_sample_var = next_state.get("log_prob_sample_var")
-        if step_log_prob_sample_var is not None:
+        if (not minimal_trajectory) and step_log_prob_sample_var is not None:
             log_prob_sample_vars.append(step_log_prob_sample_var.detach())
             step_log_prob_mean_var = next_state.get("log_prob_mean_var")
             if step_log_prob_mean_var is not None:
                 log_prob_mean_vars.append(step_log_prob_mean_var.detach())
 
-        actions.append(action.detach())
-        log_probs.append(log_prob.detach())
-        rewards.append(reward.detach())
-        dones.append(next_state["done_mask"].detach())
-        valids.append(next_state["valid"].detach())
+        if not minimal_trajectory:
+            actions.append(action.detach())
+            log_probs.append(log_prob.detach())
+            rewards.append(reward.detach())
+            valids.append(next_state["valid"].detach())
 
         state = next_state
+        steps_taken += 1
 
-    trajectory = {
-        "masks": masks,
-        "active": torch.stack(active_masks),  # (T, B) active before each action
-        "actions": torch.stack(actions),  # (T, B)
-        "log_probs": torch.stack(log_probs),  # (T, B)
-        "rewards": torch.stack(rewards),  # (T, B)
-        "dones": torch.stack(dones),  # (T, B) per-sample termination mask
-        "valids": torch.stack(valids),  # (T, B) validity after each action
-        "init_state": init_state,
-    }
-    if store_step_states:
-        trajectory["histories"] = histories
-        trajectory["history_idx"] = history_indices
-        trajectory["history_masks"] = history_masks
-        trajectory["policy_cache_reset"] = policy_cache_reset_flags
-        trajectory["policy_cache_rewind"] = policy_cache_rewind_flags
-    if log_prob_sample_vars:
-        trajectory["log_prob_sample_var"] = torch.stack(log_prob_sample_vars)
-    if log_prob_mean_vars:
-        trajectory["log_prob_mean_var"] = torch.stack(log_prob_mean_vars)
-    if store_step_states and conditions:
-        trajectory["conditions"] = torch.stack(conditions)
+    trajectory: Dict[str, Any] = {"init_state": init_state}
+    if not minimal_trajectory:
+        trajectory.update(
+            {
+                "masks": masks,
+                "active": torch.stack(active_masks),  # (T, B) active before each action
+                "actions": torch.stack(actions),  # (T, B)
+                "log_probs": torch.stack(log_probs),  # (T, B)
+                "rewards": torch.stack(rewards),  # (T, B)
+                "valids": torch.stack(valids),  # (T, B) validity after each action
+            }
+        )
+        if store_step_states:
+            trajectory["histories"] = histories
+            trajectory["history_idx"] = history_indices
+            trajectory["history_masks"] = history_masks
+            trajectory["policy_cache_reset"] = policy_cache_reset_flags
+            trajectory["policy_cache_rewind"] = policy_cache_rewind_flags
+        if log_prob_sample_vars:
+            trajectory["log_prob_sample_var"] = torch.stack(log_prob_sample_vars)
+        if log_prob_mean_vars:
+            trajectory["log_prob_mean_var"] = torch.stack(log_prob_mean_vars)
+        if store_step_states and conditions:
+            trajectory["conditions"] = torch.stack(conditions)
     final_history = state.get("history")
     final_history_idx = state.get("history_idx")
     final_history_mask = state.get("history_mask")
@@ -566,21 +588,26 @@ def collect_episode(
     if final_condition is not None:
         trajectory["condition"] = final_condition.detach().clone()
     trajectory["given_ratio"] = env.given_ratio.detach().clone()
-    final_valid = state.get("valid")
-    if final_valid is not None:
-        trajectory["final_valid"] = final_valid.detach().clone()
-    final_l1 = state.get("final_l1")
-    if final_l1 is not None:
-        trajectory["final_l1"] = final_l1.detach().clone()
-    accumulated_log_probs = state.get("accumulated_log_probs")
-    if accumulated_log_probs is not None:
-        trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
-    if timing_stats is not None:
-        trajectory["timing"] = timing_stats
+    if not minimal_trajectory:
+        final_valid = state.get("valid")
+        if final_valid is not None:
+            trajectory["final_valid"] = final_valid.detach().clone()
+        final_l1 = state.get("final_l1")
+        if final_l1 is not None:
+            trajectory["final_l1"] = final_l1.detach().clone()
+        accumulated_log_probs = state.get("accumulated_log_probs")
+        if accumulated_log_probs is not None:
+            trajectory["accumulated_log_probs"] = accumulated_log_probs.detach().clone()
+        if timing_stats is not None:
+            trajectory["timing"] = timing_stats
     trajectory["start_t"] = start_t
     trajectory["start_t_per_sample"] = start_t_per_sample.detach().clone()
     diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
-    if diffusion_reward_mode == "post_episode" and env.diffusion_reward:
+    if (
+        (not minimal_trajectory)
+        and diffusion_reward_mode == "post_episode"
+        and env.diffusion_reward
+    ):
         history_full = trajectory.get("history_full")
         history_idx_full = trajectory.get("history_idx_full")
         if history_full is not None and history_idx_full is not None:
@@ -791,12 +818,10 @@ def grpo_update(
             except TypeError as exc:
                 if "return_sequence_logits" not in str(exc):
                     raise
-                logits_seq = base_policy.sequence_logits(
-                    history_full,
-                    history_idx_full,
-                    condition,
-                    history_mask=history_mask_full,
-                )
+                raise RuntimeError(
+                    "Policy forward must support `return_sequence_logits` for GRPO updates. "
+                    "Unwrapped `sequence_logits` fallback was removed to keep DDP gradient sync safe."
+                ) from exc
             if logits_seq.ndim not in {3, 4}:
                 raise ValueError("sequence_logits must return (B, T, N) or (B, T, K, N) logits.")
             if logits_seq.shape[1] < T:
@@ -980,7 +1005,7 @@ def grpo_update(
 
         loss = policy_loss - ent_coef * entropy_raw
 
-        optimiser.zero_grad()
+        optimiser.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
         optimiser.step()
