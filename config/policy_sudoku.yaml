@@ -21,7 +21,7 @@ model:
     log_prob_reward_precision: bf16
 
 generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
-freeze_generator: true
+freeze_generator: false
 
 save_policy: 
 
@@ -29,31 +29,48 @@ logging:
   name: sudoku_policy_run
 
 trainer:
-  batch_size: 32
-  eval_batch_size: 384
+  batch_size: 6
   precision: fp32
   policy_precision: bf16
   generator_precision: bf16
   compile_policy: false
   online_encoding: true
-  eval_interval: 0
   num_fid_eval_images: 10000
-  log_generator_logprob_heatmaps: false
+  generator_batch_size: 198
+  policy_ema_decay: 0.99
   eval_metrics: 
     accuracy: pretrained_models/classifier/mnist_classifier.pth
     fid: false
     inception_score: false
+  evaluation:
+    interval: 500
+    eval_batch_size: 384
+  observability:
+    hooks: [qualitative_rollout]
+    qualitative:
+      interval: 500
+      num_samples: 1
+      sample_mode: greedy
+      fps: 4.0
+      log_policy_sequence: true
+      log_policy_sequence_table: true
+      highlight_rule_violations: true
+      policy_sequence_max_steps: 0
+      dir: ${run.output_dir}/qualitative
+
+optim:
+  lr: 1e-4
 
 grpo:
   total_updates: 50000
   grpo_epochs: 1
   minibatch_size: 384 
-  group_size: 64
+  group_size: 48
   adv_norm_eps: 1e-5
   outcome_coef: 0.
   process_coef: 1.
   outcome_terminal_only: false
-  lr: 5e-5
+  lr: 1e-4
   clip_coef: 0.2
   gamma: 1.
   entropy_coef: 0.00
@@ -67,33 +84,7 @@ env:
   given_ratio_sampling: per_update
   reward:
     log_prob_reward_num_samples: 1
-    hutchinson_samples: 2
+    hutchinson_samples: 4
 
 dataloader:
   num_workers: ${trainer.num_workers}
-
-qualitative:
-  enabled: true
-  interval: 500
-  num_samples: 1
-  sample_mode: greedy
-  fps: 4.0
-  log_policy_sequence: true
-  log_policy_sequence_table: true
-  highlight_rule_violations: true
-  policy_sequence_max_steps: 0
-  dir: ${run.output_dir}/qualitative
-
-# expose frequently used fields
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-batch_size: ${trainer.batch_size}
-device: ${run.device}
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}
-pointer_d: ${policy.pointer_d}

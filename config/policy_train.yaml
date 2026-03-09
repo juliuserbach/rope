@@ -21,10 +21,8 @@ save_policy:
 
 trainer:
   batch_size: 8
-  eval_batch_size: 128
   compile_policy: false
   online_encoding: false
-  eval_interval: 1000
   real_dataset_path: ${data.fid_dataset}
   fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
   fid_cache_root: ${data.fid_cache_root}
@@ -33,6 +31,17 @@ trainer:
   eval_metrics: 
     fid: true
     inception_score: true
+  evaluation:
+    interval: 1000
+    eval_batch_size: 128
+  observability:
+    hooks: [qualitative_rollout]
+    qualitative:
+      interval: ${grpo.log_interval}
+      num_samples: 1
+      sample_mode: greedy
+      fps: 4.0
+      dir: ${run.output_dir}/qualitative
 
 grpo:
   total_updates: 100000
@@ -55,25 +64,3 @@ dataloader:
 
 env:
   prefill: none
-
-qualitative:
-  enabled: true
-  interval: ${grpo.log_interval}
-  num_samples: 1
-  sample_mode: greedy
-  fps: 4.0
-  dir: ${run.output_dir}/qualitative
-
-# expose frequently used fields
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-batch_size: ${trainer.batch_size}
-device: ${run.device}
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}
-pointer_d: ${policy.pointer_d}

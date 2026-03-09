@@ -21,12 +21,13 @@ policy:
 
 
 trainer:
-  eval_batch_size: 64
-  eval_only: true
   policy_precision: fp32
   generator_precision: fp32
   # Used as generic eval sample cap (including Sudoku accuracy path).
   num_fid_eval_images: 10000
+  evaluation:
+    eval_only: true
+    eval_batch_size: 64
 
 env:
   reward:

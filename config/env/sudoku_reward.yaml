@@ -5,7 +5,7 @@ use_lpips: false
 teacher_forcing: false
 terminate_on_invalid: false
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
-condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
+condition_mode: givens_tokens  # labels | givens_tokens | none
 givens:
   # "random": sample a new givens mask each reset (but shared within GRPO groups).
   # "fixed": use the same givens mask every reset (useful for single-instance overfit).

@@ -28,18 +28,30 @@ logging:
 
 trainer:
   batch_size: 6
-  eval_batch_size: 384
   precision: fp32
   policy_precision: bf16
   generator_precision: bf16
   compile_policy: false
   online_encoding: true
-  eval_interval: 500
-  log_generator_logprob_heatmaps: false
   eval_metrics: 
     accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
     fid: false
     inception_score: false
+  evaluation:
+    interval: 500
+    eval_batch_size: 384
+  observability:
+    hooks: [qualitative_rollout]
+    qualitative:
+      interval: 100
+      num_samples: 1
+      sample_mode: greedy
+      fps: 4.0
+      log_policy_sequence: true
+      log_policy_sequence_table: true
+      highlight_rule_violations: true
+      policy_sequence_max_steps: 0
+      dir: ${run.output_dir}/qualitative
 
 grpo:
   total_updates: 50000
@@ -63,29 +75,3 @@ grpo:
 
 dataloader:
   num_workers: ${trainer.num_workers}
-
-qualitative:
-  enabled: true
-  interval: 100
-  num_samples: 1
-  sample_mode: greedy
-  fps: 4.0
-  log_policy_sequence: true
-  log_policy_sequence_table: true
-  highlight_rule_violations: true
-  policy_sequence_max_steps: 0
-  dir: ${run.output_dir}/qualitative
-
-# expose frequently used fields
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-batch_size: ${trainer.batch_size}
-device: ${run.device}
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}
-pointer_d: ${policy.pointer_d}
