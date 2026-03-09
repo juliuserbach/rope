@@ -121,6 +121,9 @@ class ExternalMARGenerator(nn.Module):
         self._head_train_fp32 = bool(
             head_cfg_normalized.get("train_fp32", self.head_type == "flowmatch")
         )
+        self._flow_init_from_mar_diffloss = bool(
+            head_cfg_normalized.get("init_from_mar_diffloss", self.head_type == "flowmatch")
+        )
 
         if hasattr(self.flow_head, "num_sampling_steps"):
             self.num_diffusion_steps = int(getattr(self.flow_head, "num_sampling_steps"))
@@ -135,6 +138,78 @@ class ExternalMARGenerator(nn.Module):
             parts.append("\tUnexpected key(s) in state_dict: " + ", ".join(sorted(unexpected)))
         raise RuntimeError("\n".join(parts))
 
+    @staticmethod
+    def _adapt_tensor_for_target(source: Tensor, target: Tensor) -> Optional[Tensor]:
+        if source.shape == target.shape:
+            return source
+        # Support DiffLoss -> FlowMatch transfer for output projection where
+        # DiffLoss can expose a larger output channel dimension.
+        if (
+            source.ndim == target.ndim
+            and source.ndim >= 1
+            and source.shape[1:] == target.shape[1:]
+            and source.shape[0] >= target.shape[0]
+        ):
+            return source.narrow(0, 0, target.shape[0]).contiguous()
+        return None
+
+    def _build_flow_state_from_mar_diffloss(self) -> dict[str, Tensor]:
+        diffloss = getattr(self.mar, "diffloss", None)
+        if not isinstance(diffloss, nn.Module):
+            return {}
+        source_state = diffloss.state_dict()
+        target_state = self.flow_head.state_dict()
+        flow_state: dict[str, Tensor] = {}
+        for key, target_value in target_state.items():
+            source_value = source_state.get(key)
+            if source_value is None:
+                continue
+            source_value = source_value.to(
+                device=target_value.device,
+                dtype=target_value.dtype,
+            )
+            adapted = self._adapt_tensor_for_target(source_value, target_value)
+            if adapted is not None:
+                flow_state[key] = adapted
+        return flow_state
+
+    @staticmethod
+    def _is_legacy_diffloss_key(key: str) -> bool:
+        return key.startswith("diffloss.") or key.startswith("mar.diffloss.")
+
+    def _sanitize_mar_state_for_flowmatch(self, mar_state: Mapping[str, Any]) -> dict[str, Any]:
+        """Drop diffloss keys that cannot map to the current MAR backbone."""
+        if self.head_type != "flowmatch":
+            return dict(mar_state)
+        target_state = self.mar.state_dict()
+        filtered_state: dict[str, Any] = {}
+        for key, value in mar_state.items():
+            if not key.startswith("diffloss."):
+                filtered_state[key] = value
+                continue
+            target_value = target_state.get(key)
+            if target_value is None:
+                continue
+            if (
+                isinstance(value, Tensor)
+                and isinstance(target_value, Tensor)
+                and value.shape != target_value.shape
+            ):
+                continue
+            filtered_state[key] = value
+        return filtered_state
+
+    def _drop_ignorable_flowmatch_mismatches(
+        self,
+        missing: list[str],
+        unexpected: list[str],
+    ) -> tuple[list[str], list[str]]:
+        if self.head_type != "flowmatch":
+            return missing, unexpected
+        filtered_missing = [key for key in missing if not self._is_legacy_diffloss_key(key)]
+        filtered_unexpected = [key for key in unexpected if not self._is_legacy_diffloss_key(key)]
+        return filtered_missing, filtered_unexpected
+
     def load_state_dict(self, state_dict, strict: bool = True):
         if not isinstance(state_dict, dict):
             raise TypeError("state_dict must be a mapping.")
@@ -142,32 +217,41 @@ class ExternalMARGenerator(nn.Module):
         keys = list(state_dict.keys())
         is_wrapper_format = any(k.startswith("mar.") or k.startswith("flow_head.") for k in keys)
 
-        # Backward-compatible raw external MAR format (no wrapper prefixes).
-        if not is_wrapper_format:
-            return self.mar.load_state_dict(state_dict, strict=strict)
-
         mar_state = {}
         flow_state = {}
         unexpected_top_level: list[str] = []
-        for key, value in state_dict.items():
-            if key.startswith("mar."):
-                mar_state[key[len("mar.") :]] = value
-            elif key.startswith("flow_head."):
-                flow_state[key[len("flow_head.") :]] = value
-            else:
-                unexpected_top_level.append(key)
+        if is_wrapper_format:
+            for key, value in state_dict.items():
+                if key.startswith("mar."):
+                    mar_state[key[len("mar.") :]] = value
+                elif key.startswith("flow_head."):
+                    flow_state[key[len("flow_head.") :]] = value
+                else:
+                    unexpected_top_level.append(key)
+        else:
+            # Backward-compatible raw external MAR format (no wrapper prefixes).
+            mar_state = dict(state_dict)
+        mar_state = self._sanitize_mar_state_for_flowmatch(mar_state)
 
         mar_result = self.mar.load_state_dict(mar_state, strict=False)
-        missing = [f"mar.{key}" for key in mar_result.missing_keys]
-        unexpected = [f"mar.{key}" for key in mar_result.unexpected_keys]
+        if is_wrapper_format:
+            missing = [f"mar.{key}" for key in mar_result.missing_keys]
+            unexpected = [f"mar.{key}" for key in mar_result.unexpected_keys]
+        else:
+            missing = list(mar_result.missing_keys)
+            unexpected = list(mar_result.unexpected_keys)
 
         if self.head_type == "flowmatch":
-            head_result = self.flow_head.load_state_dict(flow_state, strict=False)
-            missing.extend([f"flow_head.{key}" for key in head_result.missing_keys])
-            unexpected.extend([f"flow_head.{key}" for key in head_result.unexpected_keys])
+            if not flow_state and self._flow_init_from_mar_diffloss:
+                flow_state = self._build_flow_state_from_mar_diffloss()
+            if flow_state:
+                head_result = self.flow_head.load_state_dict(flow_state, strict=False)
+                missing.extend([f"flow_head.{key}" for key in head_result.missing_keys])
+                unexpected.extend([f"flow_head.{key}" for key in head_result.unexpected_keys])
         elif flow_state:
             unexpected.extend([f"flow_head.{key}" for key in flow_state.keys()])
 
+        missing, unexpected = self._drop_ignorable_flowmatch_mismatches(missing, unexpected)
         unexpected.extend(unexpected_top_level)
         if strict and (missing or unexpected):
             self._raise_incompatible(missing, unexpected)
@@ -324,6 +408,8 @@ class ExternalMARGenerator(nn.Module):
         cache: Optional[Any] = None,
         return_attn: bool = False,
         return_train_loss: bool = False,
+        return_mar_forward_loss: bool = False,
+        patch_tokens: Optional[Tensor] = None,
         target: Optional[Tensor] = None,
         deterministic_loss: bool = False,
         return_per_sample: bool = False,
@@ -331,6 +417,16 @@ class ExternalMARGenerator(nn.Module):
         loss_mask: Optional[Tensor] = None,
     ):
         del history_is_latent, causal, cache
+        if return_mar_forward_loss:
+            if patch_tokens is None:
+                raise ValueError(
+                    "patch_tokens must be provided when return_mar_forward_loss=True."
+                )
+            return self.mar_forward_loss(
+                patch_tokens=patch_tokens,
+                condition=condition,
+                deterministic_loss=deterministic_loss,
+            )
         if return_train_loss:
             if target is None:
                 raise ValueError("target must be provided when return_train_loss=True.")

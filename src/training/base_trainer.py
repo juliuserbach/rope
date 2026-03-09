@@ -99,8 +99,10 @@ class BaseTrainer:
     def _setup_device(self) -> None:
         requested_device = str(getattr(self.cfg, "device", "cuda"))
         if self.state.distributed and torch.cuda.is_available():
-            torch.cuda.set_device(self.state.local_rank)
-            self.state.device = torch.device("cuda", self.state.local_rank)
+            visible_cuda_devices = torch.cuda.device_count()
+            local_cuda_index = self.state.local_rank % max(visible_cuda_devices, 1)
+            torch.cuda.set_device(local_cuda_index)
+            self.state.device = torch.device("cuda", local_cuda_index)
         elif requested_device.startswith("cuda"):
             if torch.cuda.is_available():
                 self.state.device = torch.device(requested_device)

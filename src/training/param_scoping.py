@@ -32,6 +32,15 @@ def apply_generator_trainable_scope(
     if normalized == "all":
         for param in base.parameters():
             param.requires_grad_(True)
+        # External MAR keeps a legacy diffloss module for compatibility. When
+        # training with a flow head, diffloss is not used in the loss path and
+        # must stay frozen to avoid DDP unused-parameter errors.
+        if getattr(base, "head_type", None) == "flowmatch":
+            mar_module = getattr(base, "mar", None)
+            diffloss_module = getattr(mar_module, "diffloss", None)
+            if isinstance(diffloss_module, torch.nn.Module):
+                for param in diffloss_module.parameters():
+                    param.requires_grad_(False)
         return base
 
     for param in base.parameters():
