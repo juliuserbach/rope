@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping
 
 from omegaconf import DictConfig, OmegaConf
 
 
-def _to_plain_dict(cfg: Any) -> Dict[str, Any]:
+def _to_plain_dict(cfg: Any, *, path: str) -> Dict[str, Any]:
     if cfg is None:
-        return {}
+        raise ValueError(f"Missing required mapping at {path}.")
     if OmegaConf.is_config(cfg):
         raw = OmegaConf.to_container(cfg, resolve=True)
         if not isinstance(raw, dict):
-            raise TypeError("Expected mapping config")
+            raise TypeError(f"{path} must resolve to a mapping.")
         return dict(raw)
     if isinstance(cfg, dict):
         return dict(cfg)
-    raise TypeError("Expected mapping config")
+    raise TypeError(f"{path} must be a mapping.")
 
 
 def _validate_keys(mapping: Mapping[str, Any], allowed: set[str], path: str) -> None:
@@ -28,6 +28,32 @@ def _validate_keys(mapping: Mapping[str, Any], allowed: set[str], path: str) -> 
             f"Unknown keys in {path}: {', '.join(sorted(unknown))}. "
             f"Allowed keys: {', '.join(sorted(allowed))}"
         )
+
+
+def _require_key(mapping: Mapping[str, Any], key: str, path: str) -> Any:
+    if key not in mapping:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return mapping[key]
+
+
+def _parse_bool(value: Any, path: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{path} must be a bool.")
+    return value
+
+
+def _parse_non_negative_int(value: Any, path: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError(f"{path} must be >= 0.")
+    return parsed
+
+
+def _parse_positive_int(value: Any, path: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise ValueError(f"{path} must be >= 1.")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -47,7 +73,8 @@ class GeneratorEvaluationConfig:
 
 
 def resolve_policy_evaluation_cfg(trainer_cfg: DictConfig) -> PolicyEvaluationConfig:
-    cfg = _to_plain_dict(getattr(trainer_cfg, "evaluation", None))
+    cfg = _to_plain_dict(getattr(trainer_cfg, "evaluation", None), path="trainer.evaluation")
+    path = "trainer.evaluation"
     _validate_keys(
         cfg,
         {
@@ -56,41 +83,43 @@ def resolve_policy_evaluation_cfg(trainer_cfg: DictConfig) -> PolicyEvaluationCo
             "sample_mode",
             "num_images",
             "eval_batch_size",
-            # Shared generator fields tolerated in policy mode.
-            "log_image_interval",
-            "num_eval_samples",
         },
-        "trainer.evaluation",
+        path,
     )
-    sample_mode = str(cfg.get("sample_mode", "greedy")).strip().lower()
+
+    sample_mode = str(_require_key(cfg, "sample_mode", path)).strip().lower()
     if sample_mode not in {"greedy", "sample"}:
         raise ValueError("trainer.evaluation.sample_mode must be 'greedy' or 'sample'.")
 
     return PolicyEvaluationConfig(
-        eval_only=bool(cfg.get("eval_only", False)),
-        interval=max(0, int(cfg.get("interval", 0))),
+        eval_only=_parse_bool(_require_key(cfg, "eval_only", path), f"{path}.eval_only"),
+        interval=_parse_non_negative_int(_require_key(cfg, "interval", path), f"{path}.interval"),
         sample_mode=sample_mode,
-        num_images=max(
-            1,
-            int(cfg.get("num_images", int(getattr(trainer_cfg, "num_fid_eval_images", 10000)))),
+        num_images=_parse_positive_int(_require_key(cfg, "num_images", path), f"{path}.num_images"),
+        eval_batch_size=_parse_positive_int(
+            _require_key(cfg, "eval_batch_size", path), f"{path}.eval_batch_size"
         ),
-        eval_batch_size=max(1, int(cfg.get("eval_batch_size", int(getattr(trainer_cfg, "batch_size", 1))))),
     )
 
 
 def resolve_generator_evaluation_cfg(trainer_cfg: DictConfig) -> GeneratorEvaluationConfig:
-    cfg = _to_plain_dict(getattr(trainer_cfg, "evaluation", None))
+    cfg = _to_plain_dict(getattr(trainer_cfg, "evaluation", None), path="trainer.evaluation")
+    path = "trainer.evaluation"
     _validate_keys(
         cfg,
         {"interval", "log_image_interval", "num_eval_samples"},
-        "trainer.evaluation",
+        path,
     )
-    interval = max(0, int(cfg.get("interval", 0)))
-    log_image_interval = int(cfg.get("log_image_interval", interval))
-    if log_image_interval < 0:
-        raise ValueError("trainer.evaluation.log_image_interval must be >= 0")
+
+    interval = _parse_non_negative_int(_require_key(cfg, "interval", path), f"{path}.interval")
+    log_image_interval = _parse_non_negative_int(
+        _require_key(cfg, "log_image_interval", path), f"{path}.log_image_interval"
+    )
     return GeneratorEvaluationConfig(
         interval=interval,
         log_image_interval=log_image_interval,
-        num_eval_samples=max(0, int(cfg.get("num_eval_samples", 4))),
+        num_eval_samples=_parse_non_negative_int(
+            _require_key(cfg, "num_eval_samples", path),
+            f"{path}.num_eval_samples",
+        ),
     )

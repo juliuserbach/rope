@@ -40,7 +40,10 @@ checkpoint:
   dir: ${hydra:run.dir}/checkpoints
   interval: 5000
   keep_last: 5
-  save_on_exit: true
+  save_best: false
+  best_metric: null
+  best_mode: max
+  save_final: true
   load_path: null
   load_strict: true
 

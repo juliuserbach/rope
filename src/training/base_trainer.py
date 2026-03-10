@@ -81,7 +81,11 @@ class BaseTrainer:
     # ------------------------------------------------------------------
 
     def _setup_distributed(self) -> None:
-        dist_timeout = int(getattr(self.cfg.trainer, "distributed_timeout_seconds", 7200))
+        if not hasattr(self.cfg, "trainer") or "distributed_timeout_seconds" not in self.cfg.trainer:
+            raise ValueError(
+                "Missing required config key 'trainer.distributed_timeout_seconds'."
+            )
+        dist_timeout = int(self.cfg.trainer.distributed_timeout_seconds)
         distributed, rank, world_size, local_rank = init_distributed(
             timeout_seconds=dist_timeout,
         )
@@ -92,12 +96,14 @@ class BaseTrainer:
         self.state.is_main_process = rank == 0
 
     def _setup_seed(self) -> None:
-        seed = getattr(getattr(self.cfg, "run", None), "seed", None)
-        if seed is not None:
-            set_seed(int(seed) + self.state.rank)
+        if not hasattr(self.cfg, "run") or "seed" not in self.cfg.run:
+            raise ValueError("Missing required config key 'run.seed'.")
+        set_seed(int(self.cfg.run.seed) + self.state.rank)
 
     def _setup_device(self) -> None:
-        requested_device = str(getattr(self.cfg, "device", "cuda"))
+        if not hasattr(self.cfg, "run") or "device" not in self.cfg.run:
+            raise ValueError("Missing required config key 'run.device'.")
+        requested_device = str(self.cfg.run.device)
         if self.state.distributed and torch.cuda.is_available():
             visible_cuda_devices = torch.cuda.device_count()
             local_cuda_index = self.state.local_rank % max(visible_cuda_devices, 1)
@@ -107,12 +113,16 @@ class BaseTrainer:
             if torch.cuda.is_available():
                 self.state.device = torch.device(requested_device)
             else:
-                self.state.device = torch.device("cpu")
+                raise RuntimeError(
+                    f"CUDA device requested ({requested_device}) but CUDA is unavailable."
+                )
         else:
             self.state.device = torch.device(requested_device)
 
     def _setup_amp(self) -> None:
-        precision = str(getattr(self.cfg.trainer, "precision", "fp32")).lower()
+        if not hasattr(self.cfg, "trainer") or "precision" not in self.cfg.trainer:
+            raise ValueError("Missing required config key 'trainer.precision'.")
+        precision = str(self.cfg.trainer.precision).lower()
         self.amp_context = make_amp_context(self.state.device, precision)
 
     def _setup_wandb(self) -> None:
@@ -125,10 +135,9 @@ class BaseTrainer:
             )
 
     def _setup_checkpoint_manager(self) -> None:
-        checkpoint_cfg = None
-        if isinstance(self.cfg.trainer, DictConfig) and "checkpoint" in self.cfg.trainer:
-            checkpoint_cfg = self.cfg.trainer.checkpoint
-        self.ckpt_manager = CheckpointManager(checkpoint_cfg)
+        if not isinstance(self.cfg.trainer, DictConfig) or "checkpoint" not in self.cfg.trainer:
+            raise ValueError("Missing required config key 'trainer.checkpoint'.")
+        self.ckpt_manager = CheckpointManager(self.cfg.trainer.checkpoint)
 
     # ------------------------------------------------------------------
     # Subclass hooks

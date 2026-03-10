@@ -42,17 +42,15 @@ trainer:
     interval: 500
     eval_batch_size: 384
   observability:
-    hooks: [qualitative_rollout]
+    mode: artifacts
     qualitative:
       interval: 500
       num_samples: 1
       sample_mode: greedy
       fps: 4.0
-      log_policy_sequence: true
-      log_policy_sequence_table: true
-      highlight_rule_violations: true
-      policy_sequence_max_steps: 0
       dir: ${run.output_dir}/qualitative
+    rollout_timing:
+      interval: ${grpo.log_interval}
 
 grpo:
   total_updates: 50000
@@ -69,7 +67,6 @@ grpo:
   entropy_coef: 0.00
   max_grad_norm: 1
   log_interval: 10
-  debug_cache_compare: false
 
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt

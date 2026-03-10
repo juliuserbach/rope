@@ -6,6 +6,7 @@ pointer_d: 64
 teacher_forcing: false
 terminate_on_invalid: false
 prefill: sudoku
+cfg_scale: 1.0
 given_ratio: null
 given_ratio_sampling: per_update  # per_update | per_group
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
@@ -25,6 +26,7 @@ reward:
   lpips_weight: 0.0
   diffusion_reward: false
   diffusion_reward_scale: 0.0
+  diffusion_reward_batch_chunk: 0
   log_prob_reward: true
   log_prob_reward_scale: 1.0
   log_prob_reward_mode: per_step

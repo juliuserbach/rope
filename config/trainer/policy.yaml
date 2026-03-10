@@ -34,37 +34,13 @@ evaluation:
   eval_batch_size: ${trainer.batch_size}
 
 observability:
-  profile: minimal
-  hooks: []
+  mode: off
   interval: ${grpo.log_interval}
-  policy_viz_interval: 100
   qualitative:
     interval: ${grpo.log_interval}
     num_samples: 1
     sample_mode: greedy
     fps: 4.0
-    log_policy_sequence: false
-    log_policy_sequence_table: true
-    highlight_rule_violations: true
-    policy_sequence_max_steps: 0
     dir: ${run.output_dir}/qualitative
-  gradient_details:
-    interval: ${grpo.log_interval}
-    prefix: gradients/policy
-    log_histograms: true
-    max_histograms: 4
-    per_parameter: false
-    per_layer: true
-  signal_noise_diag:
-    interval: ${grpo.log_interval}
-    batch_size: 1
-    num_actions: 1
-    num_samples: 8
-    step: 0
-    mode: sample
-    include_policy_action: true
-    share_noise_across_actions: false
   rollout_timing:
-    interval: ${grpo.log_interval}
-  logprob_step_trace:
     interval: ${grpo.log_interval}

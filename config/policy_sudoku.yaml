@@ -17,7 +17,7 @@ run:
 model:
   generator:
     diffusion_batch_mul: 1
-    num_diffusion_steps: 10
+    num_diffusion_steps: 12
     log_prob_reward_precision: bf16
 
 generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
@@ -38,6 +38,8 @@ trainer:
   num_fid_eval_images: 10000
   generator_batch_size: 198
   policy_ema_decay: 0.99
+  generator_ema_decay: 0.99
+
   eval_metrics: 
     accuracy: pretrained_models/classifier/mnist_classifier.pth
     fid: false
@@ -46,20 +48,18 @@ trainer:
     interval: 500
     eval_batch_size: 384
   observability:
-    hooks: [qualitative_rollout]
+    mode: artifacts
     qualitative:
       interval: 500
       num_samples: 1
       sample_mode: greedy
       fps: 4.0
-      log_policy_sequence: true
-      log_policy_sequence_table: true
-      highlight_rule_violations: true
-      policy_sequence_max_steps: 0
       dir: ${run.output_dir}/qualitative
+    rollout_timing:
+      interval: ${grpo.log_interval}
 
 optim:
-  lr: 1e-4
+  lr: 1e-5
 
 grpo:
   total_updates: 50000
@@ -70,13 +70,12 @@ grpo:
   outcome_coef: 0.
   process_coef: 1.
   outcome_terminal_only: false
-  lr: 1e-4
+  lr: 1e-5
   clip_coef: 0.2
   gamma: 1.
   entropy_coef: 0.00
   max_grad_norm: 1
   log_interval: 10
-  debug_cache_compare: false
 
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt

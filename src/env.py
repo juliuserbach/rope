@@ -11,6 +11,19 @@ if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
 
+def _require_key(mapping: Any, key: str, path: str) -> Any:
+    if mapping is None or key not in mapping:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return mapping[key]
+
+
+def _require_mapping(mapping: Any, key: str, path: str) -> Any:
+    value = _require_key(mapping, key, path)
+    if value is None or not hasattr(value, "__contains__"):
+        raise TypeError(f"{path}.{key} must be a mapping.")
+    return value
+
+
 def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
     if history_mask is None:
         return False
@@ -126,17 +139,40 @@ class Environment():
         self.device = device
         self.vae = vae
         self.online_encode = online_encode
-        reward_cfg = config.get("reward", {})
+        reward_cfg = _require_mapping(config, "reward", "env")
+        self.teacher_forcing = bool(_require_key(config, "teacher_forcing", "env"))
+        self.classifier_path = str(_require_key(config, "classifier_path", "env"))
+        self.condition_mode = str(
+            _require_key(config, "condition_mode", "env")
+        ).lower().strip()
+        if self.condition_mode not in {"labels", "givens_tokens", "none"}:
+            raise ValueError(
+                "env.condition_mode must be one of: labels, givens_tokens, none."
+            )
+        self.cfg_scale = float(_require_key(config, "cfg_scale", "env"))
+        self.terminate_on_invalid = bool(_require_key(config, "terminate_on_invalid", "env"))
+        givens_cfg = _require_mapping(config, "givens", "env")
+        self.givens_mode = str(_require_key(givens_cfg, "mode", "env.givens")).lower().strip()
+        if self.givens_mode not in {"random", "fixed"}:
+            raise ValueError("env.givens.mode must be 'random' or 'fixed'.")
+        self.givens_seed = int(_require_key(givens_cfg, "seed", "env.givens"))
+        self.givens_history_order = str(
+            _require_key(givens_cfg, "history_order", "env.givens")
+        ).lower().strip()
+        if self.givens_history_order not in {"random", "sorted", "canonical"}:
+            raise ValueError(
+                "env.givens.history_order must be 'random', 'sorted', or 'canonical'."
+            )
         self.lpips_fn = None
-        lpips_weight = float(reward_cfg.get("lpips_weight", 0.0))
-        if bool(config.get("use_lpips", False)) or lpips_weight > 0.0:
+        lpips_weight = float(_require_key(reward_cfg, "lpips_weight", "env.reward"))
+        if bool(_require_key(config, "use_lpips", "env")) or lpips_weight > 0.0:
             import lpips
 
             self.lpips_fn = lpips.LPIPS(net="alex").to(device)
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
         self.config = config
-        prefill_mode = str(config.get("prefill", "sudoku")).lower().strip()
+        prefill_mode = str(_require_key(config, "prefill", "env")).lower().strip()
         if prefill_mode not in {"none", "sudoku"}:
             raise ValueError(f"Unsupported prefill mode '{prefill_mode}'.")
         self.prefill_mode = prefill_mode
@@ -147,32 +183,43 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.group_size = 1
         self.base_batch_size = None
-        self.diffusion_reward = reward_cfg.get("diffusion_reward", False)
-        self.diffusion_reward_scale = reward_cfg.get("diffusion_reward_scale", 0.1)
+        self.diffusion_reward = bool(
+            _require_key(reward_cfg, "diffusion_reward", "env.reward")
+        )
+        self.diffusion_reward_scale = float(
+            _require_key(reward_cfg, "diffusion_reward_scale", "env.reward")
+        )
+        self.diffusion_reward_batch_chunk = int(
+            _require_key(reward_cfg, "diffusion_reward_batch_chunk", "env.reward")
+        )
+        if self.diffusion_reward_batch_chunk < 0:
+            raise ValueError("env.reward.diffusion_reward_batch_chunk must be >= 0.")
         self.diffusion_reward_mode = str(
-            reward_cfg.get("diffusion_reward_mode", "per_step")
+            _require_key(reward_cfg, "diffusion_reward_mode", "env.reward")
         ).lower()
-        self.log_prob_reward = reward_cfg.get("log_prob_reward", False)
-        self.log_prob_reward_scale = reward_cfg.get("log_prob_reward_scale", 1.0)
+        self.log_prob_reward = bool(_require_key(reward_cfg, "log_prob_reward", "env.reward"))
+        self.log_prob_reward_scale = float(
+            _require_key(reward_cfg, "log_prob_reward_scale", "env.reward")
+        )
         self.log_prob_reward_mode = str(
-            reward_cfg.get("log_prob_reward_mode", "per_step")
+            _require_key(reward_cfg, "log_prob_reward_mode", "env.reward")
         ).lower()
         self.log_prob_reward_jacfwd = bool(
-            reward_cfg.get("log_prob_reward_jacfwd", True)
+            _require_key(reward_cfg, "log_prob_reward_jacfwd", "env.reward")
         )
         self.log_prob_reward_num_samples = int(
-            reward_cfg.get("log_prob_reward_num_samples", 1)
+            _require_key(reward_cfg, "log_prob_reward_num_samples", "env.reward")
         )
         if self.log_prob_reward_num_samples < 1:
             raise ValueError("log_prob_reward_num_samples must be >= 1.")
         self.log_prob_reward_noise_by_index = bool(
-            reward_cfg.get("log_prob_reward_noise_by_index", False)
+            _require_key(reward_cfg, "log_prob_reward_noise_by_index", "env.reward")
         )
         self.log_prob_reward_compile = bool(
-            reward_cfg.get("log_prob_reward_compile", False)
+            _require_key(reward_cfg, "log_prob_reward_compile", "env.reward")
         )
         log_prob_precision = str(
-            reward_cfg.get("log_prob_reward_precision", "fp32")
+            _require_key(reward_cfg, "log_prob_reward_precision", "env.reward")
         ).lower()
         if log_prob_precision not in {"fp32", "match"}:
             raise ValueError(
@@ -180,28 +227,40 @@ class Environment():
             )
         self.log_prob_reward_precision = log_prob_precision
         self.log_prob_reward_target = str(
-            reward_cfg.get("log_prob_reward_target", "sample")
+            _require_key(reward_cfg, "log_prob_reward_target", "env.reward")
         ).lower()
         if self.log_prob_reward_target not in {"sample", "ground_truth"}:
             raise ValueError(
                 "log_prob_reward_target must be 'sample' or 'ground_truth'."
             )
         self.divergence_method = str(
-            reward_cfg.get("divergence_method", "exact")
+            _require_key(reward_cfg, "divergence_method", "env.reward")
         ).lower()
         self.hutchinson_noise_type = str(
-            reward_cfg.get("hutchinson_noise_type", "rademacher")
+            _require_key(reward_cfg, "hutchinson_noise_type", "env.reward")
         ).lower()
         self.hutchinson_samples = int(
-            reward_cfg.get("hutchinson_samples", 1)
+            _require_key(reward_cfg, "hutchinson_samples", "env.reward")
         )
-        self.solution_set_enabled = bool(reward_cfg.get("solution_set", False))
-        self.solution_set_max = int(reward_cfg.get("solution_set_max", 6))
-        validity_mode = str(reward_cfg.get("validity_mode", "solvable")).lower().strip()
+        self.solution_set_enabled = bool(_require_key(reward_cfg, "solution_set", "env.reward"))
+        self.solution_set_max = int(_require_key(reward_cfg, "solution_set_max", "env.reward"))
+        self.accuracy_reward_weight = float(_require_key(reward_cfg, "accuracy", "env.reward"))
+        self.positive_accuracy_reward = float(
+            _require_key(reward_cfg, "positive_accuracy_reward", "env.reward")
+        )
+        self.digit_accuracy_weight = float(_require_key(reward_cfg, "digit_accuracy", "env.reward"))
+        self.positive_digit_accuracy_reward = float(
+            _require_key(reward_cfg, "positive_digit_accuracy_reward", "env.reward")
+        )
+        self.negative_accuracy_penalty = float(
+            _require_key(reward_cfg, "negative_accuracy_penalty", "env.reward")
+        )
+        validity_mode = str(
+            _require_key(reward_cfg, "validity_mode", "env.reward")
+        ).lower().strip()
         if validity_mode not in {"solvable", "local"}:
             raise ValueError("reward.validity_mode must be 'solvable' or 'local'.")
         self.validity_mode = validity_mode
-        self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
         self._fixed_givens_permutation = None
         self._fixed_givens_seed = None
@@ -289,8 +348,8 @@ class Environment():
             )
         given_ratio_tensor = given_ratio_tensor.clamp(0.0, 1.0)
         self.given_ratio = given_ratio_tensor
-        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
-        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        digit_accuracy_weight = self.digit_accuracy_weight
+        positive_digit_accuracy_reward = self.positive_digit_accuracy_reward
         if (digit_accuracy_weight > 0.0 or positive_digit_accuracy_reward > 0.0) and gt_digits is None:
             raise ValueError(
                 "Digit accuracy reward enabled but ground-truth digits were not provided."
@@ -332,16 +391,9 @@ class Environment():
         if self.sudoku_mode:
             num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
             permutation = None
-            givens_cfg = self.config.get("givens", None)
-            givens_mode = "random"
-            givens_seed = 0
-            givens_history_order = "random"
-            if givens_cfg is not None:
-                givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
-                givens_seed = int(givens_cfg.get("seed", givens_seed))
-                givens_history_order = str(
-                    givens_cfg.get("history_order", givens_history_order)
-                ).lower().strip()
+            givens_mode = self.givens_mode
+            givens_seed = self.givens_seed
+            givens_history_order = self.givens_history_order
 
             if givens_mode == "fixed":
                 needs_init = (
@@ -408,7 +460,7 @@ class Environment():
             mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
-        condition_mode = str(self.config.get("condition_mode", "labels")).lower()
+        condition_mode = self.condition_mode
         if condition_mode == "labels":
             condition = label_condition
         elif condition_mode in {"givens_tokens", "none"}:
@@ -966,10 +1018,10 @@ class Environment():
             return next_state, reward, done, diffusion_loss
 
         # reward-mode flags (computed early to decide if we need a sampled patch)
-        accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
-        positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
-        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
-        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        accuracy_reward_weight = self.accuracy_reward_weight
+        positive_accuracy_reward = self.positive_accuracy_reward
+        digit_accuracy_weight = self.digit_accuracy_weight
+        positive_digit_accuracy_reward = self.positive_digit_accuracy_reward
         solution_set_mode = bool(self.solution_set_enabled and solution_set is not None)
         digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
         structural_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
@@ -978,7 +1030,7 @@ class Environment():
             self.terminate_on_invalid
             or structural_reward_mode
         )
-        need_sampled_patch = (not self.config.teacher_forcing) or needs_digit_check or needs_structural_check
+        need_sampled_patch = (not self.teacher_forcing) or needs_digit_check or needs_structural_check
 
         # predict the next patch conditioning
         log_prob = None
@@ -1150,19 +1202,16 @@ class Environment():
                 history_idx=history_idx,
                 query_idx=safe_query_idx,
                 condition=condition,
-                cfg_scale=float(self.config.get("cfg_scale", 1.0)),
+                cfg_scale=self.cfg_scale,
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )
             generate_out = None
             if timing is not None:
-                try:
-                    generate_out = self.generator.generate(
-                        **generate_kwargs,
-                        return_timing=True,
-                    )
-                except TypeError:
-                    generate_out = self.generator.generate(**generate_kwargs)
+                generate_out = self.generator.generate(
+                    **generate_kwargs,
+                    return_timing=True,
+                )
             else:
                 generate_out = self.generator.generate(**generate_kwargs)
             if (
@@ -1171,10 +1220,8 @@ class Environment():
                 and isinstance(generate_out[2], dict)
             ):
                 sampled_patch, sampled_patch_latent, generator_timing = generate_out
-                conditioning_time = float(
-                    generator_timing.get("conditioning_forward", 0.0)
-                )
-                diffusion_time = float(generator_timing.get("diffusion_sample", 0.0))
+                conditioning_time = float(generator_timing["conditioning_forward"])
+                diffusion_time = float(generator_timing["diffusion_sample"])
                 _add_timing(timing, "env/generator_conditioning", conditioning_time)
                 _add_timing(timing, "env/diffusion_head_sample", diffusion_time)
             else:
@@ -1210,7 +1257,7 @@ class Environment():
                 deterministic_loss=True,
                 return_per_sample=True,
             )
-            reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            reward = reward - diffusion_loss * self.diffusion_reward_scale
             _timing_end(timing, "env/diffusion_reward", diffusion_timer, mask.device)
         if self.log_prob_reward and log_prob is not None:
             # Overwrite contribution for regenerated patch indices so reward reflects
@@ -1239,7 +1286,7 @@ class Environment():
             or self.terminate_on_invalid
             or positive_accuracy_reward
             or positive_digit_accuracy_reward
-            or self.config.reward.get("negative_accuracy_penalty", 0.0)
+            or self.negative_accuracy_penalty
         ):
             raise NotImplementedError(
                 "K-action policy mode currently supports log-prob and diffusion rewards only."
@@ -1270,12 +1317,8 @@ class Environment():
                 raise ValueError("Digit or solution-set accuracy mode requires patch_size=1.")
             from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = self.config.get(
-                    "classifier_path",
-                    "pretrained_models/classifiers/mnist_classifier.pth",
-                )
                 self.sudoku_evaluator = MNISTSudokuEvaluation(
-                    classifier_path,
+                    self.classifier_path,
                     device=self.device,
                 )
             if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
@@ -1334,12 +1377,8 @@ class Environment():
         if needs_structural_check:
             from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = self.config.get(
-                    "classifier_path",
-                    "pretrained_models/classifiers/mnist_classifier.pth",
-                )
                 self.sudoku_evaluator = MNISTSudokuEvaluation(
-                    classifier_path,
+                    self.classifier_path,
                     device=self.device,
                 )
             # Build a partial canvas by scattering known patches + the newly predicted patch.
@@ -1391,15 +1430,15 @@ class Environment():
         # Early termination when Sudoku becomes invalid
         if self.terminate_on_invalid:
             done_by_invalid = torch.logical_not(valid_bool)
-            if self.config.reward.get("negative_accuracy_penalty", 0.0):
-                reward = reward + done_by_invalid.float() * self.config.reward.negative_accuracy_penalty
+            if self.negative_accuracy_penalty:
+                reward = reward + done_by_invalid.float() * self.negative_accuracy_penalty
         else:
             done_by_invalid = torch.zeros_like(done_mask)
         _timing_end(timing, "env/validity_checks", validity_timer, mask.device)
 
         # update history
         history_update_timer = _timing_start(timing, mask.device)
-        if self.config.teacher_forcing:
+        if self.teacher_forcing:
             new_patch = target_patch
             # encode target patch to latent space
             target_latent_patch = self.generator.to_latent(new_patch)
@@ -1533,12 +1572,8 @@ class Environment():
                 )
                 from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
                 if not hasattr(self, "sudoku_evaluator"):
-                    classifier_path = self.config.get(
-                        "classifier_path",
-                        "pretrained_models/classifiers/mnist_classifier.pth",
-                    )
                     self.sudoku_evaluator = MNISTSudokuEvaluation(
-                        classifier_path,
+                        self.classifier_path,
                         device=self.device,
                     )
                 if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
@@ -1565,9 +1600,9 @@ class Environment():
                 reward = reward + valid_per_sample * positive_accuracy_reward
             if digit_mode and positive_digit_accuracy_reward:
                 reward = reward + valid_per_sample * positive_digit_accuracy_reward
-            if self.config.reward.get("negative_accuracy_penalty", 0.0):
+            if self.negative_accuracy_penalty:
                 remaining_invalid = torch.logical_and(torch.logical_not(valid_bool), torch.logical_not(done_by_invalid))
-                reward = reward + remaining_invalid.float() * self.config.reward.negative_accuracy_penalty
+                reward = reward + remaining_invalid.float() * self.negative_accuracy_penalty
             _timing_end(timing, "env/final_sudoku_eval", final_eval_timer, mask.device)
 
         next_state = {

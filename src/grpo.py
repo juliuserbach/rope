@@ -12,7 +12,6 @@ from torch import Tensor, nn
 
 from src.env import Environment
 from src.policy import PointerPlanner
-from src.evaluation.policy_eval import _compare_cache_vs_sequence_logprobs
 
 
 def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
@@ -178,168 +177,6 @@ def compute_process_advantages(
             running = normalized_rewards[t] + gamma * running
             advantages[t] = running
     return advantages
-
-
-@torch.no_grad()
-def compute_signal_noise_diagnostics(
-    env: Environment,
-    trajectory: Dict[str, Any],
-    *,
-    step_idx: int,
-    num_actions: int,
-    num_samples: int,
-    batch_size: int,
-    mode: str,
-    include_policy_action: bool,
-    share_noise_across_actions: bool,
-) -> Dict[str, float]:
-    """
-    Estimate reward signal vs sampling noise by comparing variance across actions
-    (signal) to variance across repeated samples for the same action (noise).
-    """
-    if num_actions <= 0 or num_samples <= 0 or batch_size <= 0:
-        return {}
-    histories = trajectory.get("histories")
-    history_idx_steps = trajectory.get("history_idx")
-    masks = trajectory.get("masks")
-    actions = trajectory.get("actions")
-    if not histories or not history_idx_steps or not masks or actions is None:
-        return {}
-    if step_idx < 0 or step_idx >= len(histories):
-        return {}
-    mode = str(mode).lower().strip()
-    if mode not in {"sample", "ground_truth"}:
-        raise ValueError("signal_noise mode must be 'sample' or 'ground_truth'.")
-
-    history = histories[step_idx]
-    history_idx = history_idx_steps[step_idx]
-    mask = masks[step_idx]
-    history_masks_list = trajectory.get("history_masks") or []
-    history_mask = (
-        history_masks_list[step_idx]
-        if step_idx < len(history_masks_list)
-        else None
-    )
-    actions_step = actions[step_idx]
-    conditions = trajectory.get("conditions")
-    condition_step = (
-        conditions[step_idx]
-        if conditions is not None and conditions.numel() > 0
-        else trajectory.get("condition")
-    )
-    gt_patches = None
-    if mode == "ground_truth":
-        init_state = trajectory.get("init_state", {})
-        gt_patches = init_state.get("gt_patches")
-        if gt_patches is None:
-            return {}
-
-    device = history.device
-    batch_count = min(batch_size, history.shape[0])
-    if batch_count <= 0:
-        return {}
-
-    base_generator = env.generator
-    was_training = base_generator.training
-    base_generator.eval()
-    try:
-        signal_vars: List[Tensor] = []
-        noise_vars: List[Tensor] = []
-        actions_used = 0
-        for b in range(batch_count):
-            mask_b = mask[b].to(torch.bool)
-            candidate_indices = torch.nonzero(mask_b, as_tuple=False).squeeze(-1)
-            if candidate_indices.numel() == 0:
-                continue
-            selected_actions: List[int] = []
-            if include_policy_action:
-                policy_actions = actions_step[b].reshape(-1).tolist()
-                for policy_action in policy_actions:
-                    action_int = int(policy_action)
-                    if action_int >= 0 and mask_b[action_int]:
-                        selected_actions.append(action_int)
-            remaining = max(0, num_actions - len(selected_actions))
-            if remaining > 0:
-                candidates = candidate_indices.tolist()
-                if selected_actions:
-                    selected_set = set(selected_actions)
-                    candidates = [idx for idx in candidates if idx not in selected_set]
-                if candidates:
-                    if remaining >= len(candidates):
-                        selected_actions.extend(candidates)
-                    else:
-                        perm = torch.randperm(len(candidates), device=device)
-                        chosen = [candidates[i] for i in perm[:remaining].tolist()]
-                        selected_actions.extend(chosen)
-            if not selected_actions:
-                continue
-
-            history_b = history[b : b + 1]
-            history_idx_b = history_idx[b : b + 1]
-            history_mask_b = history_mask[b : b + 1] if history_mask is not None else None
-            condition_b = condition_step[b : b + 1] if condition_step is not None else None
-
-            action_logs: Dict[int, List[Tensor]] = {action: [] for action in selected_actions}
-            for _ in range(num_samples):
-                log_prob_noise = None
-                if share_noise_across_actions and mode == "sample":
-                    log_prob_noise = torch.randn(
-                        1,
-                        base_generator.dim_patch,
-                        device=history_b.device,
-                        dtype=history_b.dtype,
-                    ).unsqueeze(1)
-                for action in selected_actions:
-                    log_prob_target = None
-                    if mode == "ground_truth":
-                        target_patch = gt_patches[b, action]
-                        log_prob_target = target_patch.view(1, 1, -1)
-                    _, _, log_prob = base_generator.generate(
-                        history=history_b,
-                        history_idx=history_idx_b,
-                        query_idx=history_idx_b.new_tensor([[action]]),
-                        condition=condition_b,
-                        history_mask=history_mask_b,
-                        cache=None,
-                        return_log_prob=True,
-                        log_prob_target=log_prob_target,
-                        log_prob_use_jacfwd=env.log_prob_reward_jacfwd,
-                        log_prob_noise=log_prob_noise,
-                        divergence_method=env.divergence_method,
-                        hutchinson_noise_type=env.hutchinson_noise_type,
-                        hutchinson_samples=env.hutchinson_samples,
-                    )
-                    log_prob_value = log_prob.sum(dim=1).squeeze(0)
-                    action_logs[action].append(log_prob_value)
-            action_means: List[Tensor] = []
-            action_noise_vars: List[Tensor] = []
-            for action in selected_actions:
-                log_probs_tensor = torch.stack(action_logs[action])
-                action_means.append(log_probs_tensor.mean())
-                action_noise_vars.append(log_probs_tensor.var(unbiased=False))
-            if len(action_means) < 2:
-                continue
-            action_means_tensor = torch.stack(action_means)
-            noise_tensor = torch.stack(action_noise_vars)
-            signal_vars.append(action_means_tensor.var(unbiased=False))
-            noise_vars.append(noise_tensor.mean())
-            actions_used += len(action_means)
-
-        if not signal_vars or not noise_vars:
-            return {}
-        signal_mean = torch.stack(signal_vars).mean()
-        noise_mean = torch.stack(noise_vars).mean()
-        snr = signal_mean / (noise_mean + 1e-8)
-        return {
-            f"diagnostics/signal_noise/{mode}_signal_var": signal_mean.item(),
-            f"diagnostics/signal_noise/{mode}_noise_var": noise_mean.item(),
-            f"diagnostics/signal_noise/{mode}_snr": snr.item(),
-            f"diagnostics/signal_noise/{mode}_actions_avg": float(actions_used) / max(1, len(signal_vars)),
-            f"diagnostics/signal_noise/{mode}_step": float(step_idx),
-        }
-    finally:
-        if was_training:
-            base_generator.train()
 
 
 def collect_episode(
@@ -602,7 +439,7 @@ def collect_episode(
             trajectory["timing"] = timing_stats
     trajectory["start_t"] = start_t
     trajectory["start_t_per_sample"] = start_t_per_sample.detach().clone()
-    diffusion_reward_mode = getattr(env, "diffusion_reward_mode", "per_step")
+    diffusion_reward_mode = env.diffusion_reward_mode
     if (
         (not minimal_trajectory)
         and diffusion_reward_mode == "post_episode"
@@ -629,7 +466,7 @@ def collect_episode(
             if rollout_start_per_sample is None:
                 rollout_start_per_sample = torch.full(
                     (loss_mask.shape[0],),
-                    int(trajectory.get("start_t", 0)),
+                    int(trajectory["start_t"]),
                     device=loss_mask.device,
                     dtype=torch.long,
                 )
@@ -643,9 +480,7 @@ def collect_episode(
                 .lt(rollout_start_per_sample.unsqueeze(1))
             )
             loss_mask = loss_mask & ~given_prefix_mask
-            batch_chunk = int(
-                env.config["reward"].get("diffusion_reward_batch_chunk", 0)
-            )
+            batch_chunk = int(env.diffusion_reward_batch_chunk)
             if batch_chunk <= 0 or batch_chunk >= history_full.shape[0]:
                 diffusion_loss_seq = env.generator.train_step(
                     history=history_full,
@@ -723,7 +558,6 @@ def grpo_update(
     policy_amp_context: Callable[[], Any] | None = None,
 ) -> Dict[str, float]:
     actions: Tensor = trajectory["actions"]  # (T, B) or (T, B, K)
-    old_log_probs: Tensor = trajectory["log_probs"]  # (T, B)
     masks: List[Tensor] = trajectory["masks"]
 
     if actions.ndim == 2:
@@ -753,10 +587,9 @@ def grpo_update(
     else:
         active_mask = active_mask_tensor.to(device=device, dtype=torch.bool)
 
-    clip_coef = float(grpo_cfg.clip_coef)
     ent_coef = float(grpo_cfg.entropy_coef)
     max_grad_norm = float(grpo_cfg.max_grad_norm)
-    num_grpo_steps = max(1, int(getattr(grpo_cfg, "grpo_epochs", 1)))
+    num_grpo_steps = max(1, int(grpo_cfg.grpo_epochs))
 
     stats = {
         "policy_loss": 0.0,
@@ -862,24 +695,16 @@ def grpo_update(
             logits_steps.append(dist.logits)
         return torch.stack(logits_steps, dim=0)  # (T, B, N) or (T, B, K, N)
 
-    old_log_flat = old_log_probs.reshape(-1).detach()
     adv_flat = advantages.reshape(-1).detach()
     active_mask_flat = active_mask.reshape(-1)
     if not active_mask_flat.any():
         return stats
-    old_log = old_log_flat[active_mask_flat]
     adv = adv_flat[active_mask_flat]
-
-    debug_cache_compare = bool(getattr(grpo_cfg, "debug_cache_compare", False))
-    debug_steps = int(getattr(grpo_cfg, "debug_cache_compare_steps", 0))
-    debug_batch = int(getattr(grpo_cfg, "debug_cache_compare_batch", 0))
 
     policy_loss_sum = 0.0
     entropy_sum = 0.0
     entropy_raw_sum = 0.0
     grad_norm_sum = 0.0
-    approx_kl_last = 0.0
-    clipfrac_last = 0.0
     updates_done = 0
     context_factory = policy_amp_context or nullcontext
 
@@ -965,22 +790,6 @@ def grpo_update(
             logits = logits.masked_fill(~candidate_masks, mask_fill)
             logits_flat = logits.reshape(-1, logits.shape[-1])
             log_probs_flat = torch.log_softmax(logits_flat, dim=-1)
-
-            if debug_cache_compare and step_idx == 0:
-                log_probs_raw = torch.log_softmax(logits, dim=-1)
-                stats.update(
-                    _compare_cache_vs_sequence_logprobs(
-                        policy,
-                        trajectory,
-                        log_probs_raw,
-                        actions,
-                        active_mask,
-                        condition,
-                        candidate_masks,
-                        max_steps=debug_steps,
-                        max_batch=debug_batch,
-                    )
-                )
             actions_flat = actions.reshape(-1)
             logprob_all = log_probs_flat.gather(-1, actions_flat.unsqueeze(-1)).squeeze(-1)
             entropy_all = -(log_probs_flat.exp() * log_probs_flat).sum(dim=-1)
@@ -991,9 +800,7 @@ def grpo_update(
             entropy_mask = active_mask & (n_valid > 1)
             logprob = logprob_all[active_mask_flat]
 
-        ratio = torch.exp(logprob - old_log)
-        clipped_ratio = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-        policy_loss = -torch.min(ratio * adv, clipped_ratio * adv).mean()
+        policy_loss = -(logprob * adv).mean()
         if entropy_mask.any():
             entropy = entropy_norm[entropy_mask].mean()
             entropy_raw = entropy_all[entropy_mask].mean()
@@ -1010,24 +817,19 @@ def grpo_update(
         grad_norm = nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
         optimiser.step()
 
-        with torch.no_grad():
-            approx_kl = (old_log - logprob).mean().clamp_min(0.0)
-            clip_fraction = (torch.abs(ratio - 1.0) > clip_coef).float().mean()
-
         policy_loss_sum += policy_loss.item()
         entropy_sum += entropy.item()
         entropy_raw_sum += entropy_raw.item()
         grad_norm_sum += float(grad_norm)
-        approx_kl_last = approx_kl.item()
-        clipfrac_last = clip_fraction.item()
         updates_done += 1
 
     if updates_done > 0:
         stats["policy_loss"] = policy_loss_sum / updates_done
         stats["entropy"] = entropy_sum / updates_done
         stats["entropy_raw"] = entropy_raw_sum / updates_done
-        stats["approx_kl"] = approx_kl_last
-        stats["clipfrac"] = clipfrac_last
+        # PPO clipping is disabled in this update path; keep these keys for logger compatibility.
+        stats["approx_kl"] = 0.0
+        stats["clipfrac"] = 0.0
         stats["grad_norm"] = grad_norm_sum / updates_done
         stats["updates"] = updates_done
     return stats

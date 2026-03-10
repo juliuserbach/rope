@@ -124,13 +124,15 @@ def evaluate_policy_metrics(
     accuracy_ckpt = metrics_cfg.get("accuracy")
     if accuracy_ckpt and accuracy_classifier_path:
         accuracy_ckpt = accuracy_classifier_path
-    real_dataset = metrics_cfg.get("real_dataset_path", None)
+    real_dataset = metrics_cfg.get("real_dataset_path")
     if real_dataset_path is not None:
         real_dataset = real_dataset_path
     if isinstance(real_dataset, str):
         real_dataset = Path(real_dataset)
 
     sample_mode = sample_mode.lower().strip()
+    if sample_mode not in {"sample", "greedy"}:
+        raise ValueError("sample_mode must be 'sample' or 'greedy'.")
     greedy_sampling = sample_mode == "greedy"
 
     if want_fid or want_is:
@@ -143,9 +145,7 @@ def evaluate_policy_metrics(
             batch_size=sample_batch_size,
             num_classes=num_classes if num_classes and num_classes > 0 else None,
             tmp_dir=fid_tmp_dir,
-            sample_mode=(
-                sample_mode if sample_mode in {"sample", "greedy"} else "sample"
-            ),
+            sample_mode=sample_mode,
             real_dataset_path=real_dataset,
             want_fid=want_fid,
             want_inception_score=want_is,
@@ -155,14 +155,10 @@ def evaluate_policy_metrics(
             distributed_mode=bool(fid_distributed),
         )
         if want_fid:
-            results["fid"] = fid_metrics.get("frechet_inception_distance", float("nan"))
+            results["fid"] = float(fid_metrics["frechet_inception_distance"])
         if want_is:
-            results["inception_score_mean"] = fid_metrics.get(
-                "inception_score_mean", float("nan")
-            )
-            results["inception_score_std"] = fid_metrics.get(
-                "inception_score_std", float("nan")
-            )
+            results["inception_score_mean"] = float(fid_metrics["inception_score_mean"])
+            results["inception_score_std"] = float(fid_metrics["inception_score_std"])
 
     if accuracy_ckpt and eval_loader is not None and given_sudoku_numbers:
         results["accuracy"] = {}
@@ -186,10 +182,9 @@ def evaluate_policy_metrics(
                 processed = 0
                 valid_scores: list[torch.Tensor] = []
                 l1_scores: list[torch.Tensor] = []
-                eval_loader_batch_size = int(
-                    getattr(eval_loader, "batch_size", sample_batch_size)
-                    or sample_batch_size
-                )
+                eval_loader_batch_size = int(eval_loader.batch_size or 0)
+                if eval_loader_batch_size <= 0:
+                    raise ValueError("Evaluation dataloader batch_size must be > 0.")
                 max_batches = max(
                     1, math.ceil(num_eval_images / max(eval_loader_batch_size, 1))
                 )
@@ -284,8 +279,12 @@ def evaluate_policy_metrics(
             if was_generator_train:
                 generator.train()
     elif accuracy_ckpt and eval_loader is None:
-        print(
-            "[Eval] Accuracy metric requested but no evaluation dataloader is available; skipping."
+        raise ValueError(
+            "Accuracy metric requested but no evaluation dataloader was provided."
+        )
+    elif accuracy_ckpt and not given_sudoku_numbers:
+        raise ValueError(
+            "Accuracy metric requested but given_sudoku_numbers is empty or missing."
         )
 
     return results
@@ -336,10 +335,9 @@ def _compute_final_sudoku_l1(
 
     evaluator = getattr(env, "sudoku_evaluator", None)
     if evaluator is None:
-        classifier_path = env.config.get(
-            "classifier_path",
-            "pretrained_models/classifiers/mnist_classifier.pth",
-        )
+        classifier_path = getattr(env, "classifier_path", None)
+        if classifier_path is None:
+            raise ValueError("Environment is missing required classifier_path.")
         evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
             classifier_path,
             device=env.device,
@@ -350,7 +348,7 @@ def _compute_final_sudoku_l1(
         pred_digits = evaluator.classify_latents(canvas)
     else:
         if env.vae is None:
-            return None
+            raise ValueError("Pixel classifier requires a VAE to decode latents.")
         latents = canvas
         scale = getattr(env.vae, "scale_factor", None)
         if scale is not None:
@@ -476,133 +474,3 @@ def greedy_success_rate(
     if final_valid is None:
         return float("nan")
     return final_valid.to(torch.float32).mean().item()
-
-
-def _compare_cache_vs_sequence_logprobs(
-    policy: PointerPlanner,
-    trajectory: Dict[str, Any],
-    seq_logprobs: Tensor,
-    actions: Tensor,
-    active_mask: Tensor,
-    condition: Optional[Tensor],
-    candidate_masks: Optional[Tensor],
-    *,
-    max_steps: int = 0,
-    max_batch: int = 0,
-) -> Dict[str, float]:
-    base_policy = policy.module if hasattr(policy, "module") else policy
-    init_kv_cache = getattr(base_policy, "init_kv_cache", None)
-    if not callable(init_kv_cache):
-        return {}
-
-    histories = trajectory.get("histories")
-    history_idx = trajectory.get("history_idx")
-    masks = trajectory.get("masks")
-    if not histories or not history_idx or not masks:
-        return {}
-
-    device = seq_logprobs.device
-    total_steps = min(len(histories), seq_logprobs.shape[0])
-    total_batch = seq_logprobs.shape[1]
-    steps = min(max_steps, total_steps) if max_steps > 0 else total_steps
-    batch = min(max_batch, total_batch) if max_batch > 0 else total_batch
-
-    history_masks_list = trajectory.get("history_masks") or []
-    policy_cache_reset_flags = trajectory.get("policy_cache_reset") or []
-    policy_cache_rewind_flags = trajectory.get("policy_cache_rewind") or []
-    cache = init_kv_cache()
-    prefix_rows_steps: List[Tensor] = []
-
-    if condition is not None:
-        condition = condition.to(device=device, dtype=torch.long)
-        if condition.dim() >= 1 and condition.size(0) == total_batch:
-            condition = condition[:batch]
-
-    cache_logits: List[Tensor] = []
-    with torch.no_grad():
-        for t in range(steps):
-            if t < len(policy_cache_reset_flags) and bool(policy_cache_reset_flags[t]):
-                cache = init_kv_cache()
-            elif t < len(policy_cache_rewind_flags) and bool(policy_cache_rewind_flags[t]):
-                rewound = _rewind_policy_cache_one(cache)
-                if not rewound:
-                    cache = init_kv_cache()
-
-            history_t = histories[t][:batch].to(device=device)
-            history_idx_t = history_idx[t][:batch].to(device=device, dtype=torch.long)
-            mask_t = masks[t][:batch].to(device=device, dtype=torch.bool)
-            done_t = ~active_mask[:steps, :batch][t].to(device=device, dtype=torch.bool)
-            policy_mask_t = _ensure_policy_candidate_mask(mask_t, done_t)
-            if t < len(history_masks_list):
-                history_mask_t = history_masks_list[t][:batch].to(
-                    device=device, dtype=torch.bool
-                )
-            else:
-                history_mask_t = None
-            prefix_rows_t = _prefix_history_rows(history_mask_t)
-            if prefix_rows_t is None:
-                prefix_rows_t = torch.ones(batch, device=device, dtype=torch.bool)
-            prefix_rows_steps.append(prefix_rows_t)
-
-            policy_out = base_policy(
-                history_t,
-                history_idx_t,
-                policy_mask_t,
-                condition,
-                history_mask=history_mask_t,
-                cache=cache,
-            )
-            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
-            cache_logits.append(dist.logits)
-
-    if not cache_logits:
-        return {}
-
-    cache_logits_tensor = torch.stack(cache_logits, dim=0)
-    prefix_rows_tensor = torch.stack(prefix_rows_steps, dim=0)
-    seq_logprobs_slice = seq_logprobs[:steps, :batch]
-    if cache_logits_tensor.shape != seq_logprobs_slice.shape:
-        return {}
-
-    cache_logprobs_tensor = torch.log_softmax(cache_logits_tensor, dim=-1)
-
-    diff = (cache_logprobs_tensor - seq_logprobs_slice).abs()
-    active_slice = active_mask[:steps, :batch] & prefix_rows_tensor
-    candidate_slice = (
-        candidate_masks[:steps, :batch] if candidate_masks is not None else None
-    )
-    active_flat = active_slice.reshape(-1)
-    diff_flat = diff.reshape(-1, diff.shape[-1])
-    if candidate_slice is not None:
-        valid_token_mask = candidate_slice.reshape(-1, candidate_slice.shape[-1])
-        valid_flat = active_flat.unsqueeze(-1) & valid_token_mask
-    else:
-        valid_flat = active_flat.unsqueeze(-1)
-
-    metrics: Dict[str, float] = {}
-    if valid_flat.any():
-        diff_active = diff_flat[valid_flat]
-        metrics["cache_seq_logprob_abs_mean"] = float(diff_active.mean().item())
-        metrics["cache_seq_logprob_abs_max"] = float(diff_active.max().item())
-
-    actions_slice = actions[:steps, :batch]
-    cache_action = cache_logprobs_tensor.gather(
-        -1, actions_slice.unsqueeze(-1)
-    ).squeeze(-1)
-    seq_action = seq_logprobs_slice.gather(
-        -1, actions_slice.unsqueeze(-1)
-    ).squeeze(-1)
-    action_diff = (cache_action - seq_action).abs()
-    if active_slice.any():
-        action_diff_active = action_diff[active_slice]
-        metrics["cache_seq_action_logprob_abs_mean"] = float(
-            action_diff_active.mean().item()
-        )
-        metrics["cache_seq_action_logprob_abs_max"] = float(
-            action_diff_active.max().item()
-        )
-    metrics["cache_seq_prefix_row_fraction"] = float(
-        prefix_rows_tensor.to(dtype=torch.float32).mean().item()
-    )
-
-    return metrics

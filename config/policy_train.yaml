@@ -35,13 +35,15 @@ trainer:
     interval: 1000
     eval_batch_size: 128
   observability:
-    hooks: [qualitative_rollout]
+    mode: artifacts
     qualitative:
       interval: ${grpo.log_interval}
       num_samples: 1
       sample_mode: greedy
       fps: 4.0
       dir: ${run.output_dir}/qualitative
+    rollout_timing:
+      interval: ${grpo.log_interval}
 
 grpo:
   total_updates: 100000

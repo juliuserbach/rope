@@ -7,7 +7,6 @@ import math
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-import matplotlib.pyplot as plt
 from hydra.utils import instantiate, to_absolute_path
 from omegaconf import DictConfig, OmegaConf
 import torch
@@ -15,21 +14,14 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 import torch.distributed as torch_dist
-from torchvision.utils import save_image
 import wandb
 
-from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta
+from src.model_factory import build_generator_from_cfg, resolve_model_meta
 from src.env import Environment
 from src.policy import PointerPlanner
 from src.visualization import save_attention_heatmap
-from src.visualize_policy import (
-    visualize_sudoku_policy_heatmap,
-    visualize_sudoku_value_heatmap,
-)
-from src.logging_utils import log_gradients_to_wandb
 from src.utils import get_vae_scale_factor
 from src.vae import AutoencoderKL
-from src import mnist_sudoku_evaluation
 from src.grpo import (
     compute_group_advantages,
     compute_process_advantages,
@@ -43,7 +35,6 @@ from src.policy_visualization import (
     build_rollout_policy_sequence_artifacts,
 )
 from src.evaluation.policy_eval import (
-    greedy_success_rate,
     _cohens_d,
     _compute_final_sudoku_l1,
 )
@@ -62,7 +53,6 @@ from .seed import set_seed
 from .policy_dataloader import build_dataloader
 from .policy_checkpointing import load_pretrained_generator
 from .policy_rollout import (
-    ensure_policy_candidate_mask,
     normalize_given_ratio_sampling_mode,
     sample_given_ratio_for_update,
     swap_env_generator,
@@ -80,9 +70,14 @@ from .param_scoping import (
     collect_trainable_parameters,
     normalize_generator_trainable_scope,
 )
-from src.patch_utils import sample_permutations
 
 WandbRun = Any
+
+
+def _require_key(mapping: DictConfig | Dict[str, Any], key: str, path: str) -> Any:
+    if key not in mapping:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return mapping[key]
 
 
 def run_policy_training(
@@ -90,38 +85,36 @@ def run_policy_training(
     *,
     trainer: Any | None = None,
 ) -> None:
-    inject_generator_defaults(cfg.model)
-    missing_generator_checkpoint = OmegaConf.is_missing(cfg, "generator_checkpoint")
-    if missing_generator_checkpoint:
-        print(OmegaConf.to_yaml(cfg, resolve=False))
-    else:
-        print(OmegaConf.to_yaml(cfg, resolve=True))
+    if OmegaConf.is_missing(cfg, "generator_checkpoint"):
+        raise ValueError("Missing required key 'generator_checkpoint'.")
 
-    generator_checkpoint = None
-    if not missing_generator_checkpoint:
-        generator_checkpoint = cfg.generator_checkpoint
-        if isinstance(generator_checkpoint, str):
-            if generator_checkpoint.strip() in {"", "???"}:
-                generator_checkpoint = None
+    generator_checkpoint = cfg.generator_checkpoint
+    if isinstance(generator_checkpoint, str):
+        if generator_checkpoint.strip() in {"", "???"}:
+            generator_checkpoint = None
 
     if generator_checkpoint is None and bool(cfg.freeze_generator):
         raise ValueError(
             "Set `generator_checkpoint` to a pretrained checkpoint path "
             "or set freeze_generator=false to train from scratch."
-        )
+    )
     generator_training_enabled = not bool(cfg.freeze_generator)
     generator_trainable_scope = normalize_generator_trainable_scope(
-        getattr(cfg.trainer, "generator_trainable_scope", "all")
+        str(_require_key(cfg.trainer, "generator_trainable_scope", "trainer"))
     )
 
     if trainer is None:
-        dist_timeout_seconds = int(getattr(cfg.trainer, "distributed_timeout_seconds", 7200))
+        dist_timeout_seconds = int(
+            _require_key(cfg.trainer, "distributed_timeout_seconds", "trainer")
+        )
         distributed, rank, world_size, local_rank = init_distributed(
             timeout_seconds=dist_timeout_seconds
         )
         device_str = cfg.run.device
         if cfg.run.device.startswith("cuda") and not torch.cuda.is_available():
-            device_str = "cpu"
+            raise RuntimeError(
+                f"CUDA device requested ({cfg.run.device}) but CUDA is unavailable."
+            )
         if distributed and device_str.startswith("cuda"):
             torch.cuda.set_device(local_rank)
             device = torch.device(f"cuda:{local_rank}")
@@ -136,12 +129,12 @@ def run_policy_training(
         torch.backends.cudnn.allow_tf32 = True
         if hasattr(torch, "set_float32_matmul_precision"):
             torch.set_float32_matmul_precision("high")
-    default_precision = str(getattr(cfg.trainer, "precision", "fp32")).lower()
+    default_precision = str(_require_key(cfg.trainer, "precision", "trainer")).lower()
     policy_precision = str(
-        getattr(cfg.trainer, "policy_precision", default_precision)
+        _require_key(cfg.trainer, "policy_precision", "trainer")
     ).lower()
     generator_precision = str(
-        getattr(cfg.trainer, "generator_precision", default_precision)
+        _require_key(cfg.trainer, "generator_precision", "trainer")
     ).lower()
     policy_amp_context = make_amp_context(device, policy_precision)
     generator_amp_context = make_amp_context(device, generator_precision)
@@ -161,9 +154,9 @@ def run_policy_training(
         generator, generator_meta = build_generator_from_cfg(cfg.model, device=device)
     else:
         checkpoint_path = Path(to_absolute_path(str(generator_checkpoint)))
-        state_dict_key = OmegaConf.select(
-            cfg, "generator_checkpoint_state_key", default=None
-        )
+        if OmegaConf.is_missing(cfg, "generator_checkpoint_state_key"):
+            raise ValueError("Missing required key 'generator_checkpoint_state_key'.")
+        state_dict_key = cfg.generator_checkpoint_state_key
         generator, generator_cfg, generator_ema_state = load_pretrained_generator(
             checkpoint_path,
             device=device,
@@ -182,9 +175,7 @@ def run_policy_training(
         if is_rank0(rank):
             print(f"[Params] Generator trainable scope: {generator_trainable_scope}")
     generator_base = generator
-    generator_ema_decay = float(
-        getattr(cfg.trainer, "generator_ema_decay", getattr(cfg.trainer, "ema_decay", 0.0))
-    )
+    generator_ema_decay = float(_require_key(cfg.trainer, "generator_ema_decay", "trainer"))
     ema_model: EMA | None = None
     if generator_ema_decay > 0.0:
         ema_model = EMA(
@@ -197,16 +188,10 @@ def run_policy_training(
         ema_model.ema_model.eval()
         if generator_ema_state is not None:
             load_ema_state(ema_model, generator_ema_state)
-    if bool(cfg.trainer.get("compile_generator", False)):
-        if hasattr(torch, "compile"):
-            try:
-                generator = torch.compile(generator, dynamic=True)
-            except TypeError:
-                generator = torch.compile(generator)
-        else:
-            print(
-                "[Warning] torch.compile is unavailable; skipping generator compilation."
-            )
+    if bool(_require_key(cfg.trainer, "compile_generator", "trainer")):
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("trainer.compile_generator=true requires torch.compile support.")
+        generator = torch.compile(generator, dynamic=True)
 
     image_size = int(generator_meta["img_size"])
     patch_size = int(generator_meta["patch_size"])
@@ -221,11 +206,8 @@ def run_policy_training(
 
     grid_side = int(math.isqrt(num_patches))
     log_attention_heatmaps = observability_cfg.enabled("attention_heatmaps")
-    log_policy_heatmaps = observability_cfg.enabled("attention_heatmaps")
-    log_generator_logprob_heatmaps = observability_cfg.enabled("attention_heatmaps")
-    policy_viz_interval = int(observability_cfg.policy_viz_interval)
     latent_mode = bool(cfg.env.latent)
-    online_encoding = bool(cfg.trainer.online_encoding)
+    online_encoding = bool(_require_key(cfg.trainer, "online_encoding", "trainer"))
 
     dataloader = build_dataloader(
         cfg.data,
@@ -238,9 +220,7 @@ def run_policy_training(
         world_size=world_size,
     )
     policy_batch_size = int(cfg.trainer.batch_size)
-    generator_batch_size = int(
-        cfg.trainer.get("generator_batch_size", int(cfg.trainer.batch_size))
-    )
+    generator_batch_size = int(_require_key(cfg.trainer, "generator_batch_size", "trainer"))
     if not generator_training_enabled:
         generator_batch_size = policy_batch_size
     generator_dataloader = dataloader
@@ -255,7 +235,7 @@ def run_policy_training(
             rank=rank,
             world_size=world_size,
         )
-    given_sudoku_numbers_cfg = getattr(cfg.data, "given_numbers", None)
+    given_sudoku_numbers_cfg = cfg.data.given_numbers if "given_numbers" in cfg.data else None
     if OmegaConf.is_config(given_sudoku_numbers_cfg):
         given_sudoku_numbers = OmegaConf.to_object(given_sudoku_numbers_cfg)
     else:
@@ -270,10 +250,12 @@ def run_policy_training(
     eval_batch_size = int(evaluation_cfg.eval_batch_size)
     eval_loader: Optional[DataLoader] = None
     if eval_metrics.get("accuracy"):
-        overfit_cfg = OmegaConf.select(cfg.data, "overfit", default=None)
-        overfit_enabled = bool(
-            overfit_cfg is not None and bool(getattr(overfit_cfg, "enabled", False))
-        )
+        overfit_cfg = cfg.data.overfit if "overfit" in cfg.data else None
+        overfit_enabled = False
+        if overfit_cfg is not None:
+            if "enabled" not in overfit_cfg:
+                raise ValueError("Missing required key 'data.overfit.enabled'.")
+            overfit_enabled = bool(overfit_cfg.enabled)
         accuracy_eval_split = "train" if overfit_enabled else "val"
         if overfit_enabled:
             print(
@@ -360,19 +342,20 @@ def run_policy_training(
             image_size=image_size,
             online_encode=online_encoding,
         )
-    prefill_mode = getattr(env, "prefill_mode", "sudoku")
-    given_ratio_cfg = OmegaConf.select(cfg, "env.given_ratio", default=None)
+    given_ratio_cfg = cfg.env.given_ratio
     if given_ratio_cfg is not None and OmegaConf.is_config(given_ratio_cfg):
         given_ratio_cfg = OmegaConf.to_object(given_ratio_cfg)
     given_ratio_sampling = normalize_given_ratio_sampling_mode(
-        getattr(cfg.env, "given_ratio_sampling", "per_update")
+        cfg.env.given_ratio_sampling
     )
 
-    policy_target = str(getattr(cfg.policy, "_target_", ""))
+    if "_target_" not in cfg.policy:
+        raise ValueError("Missing required key 'policy._target_'.")
+    policy_target = str(cfg.policy._target_)
     if policy_target.endswith("GreedySudokuPlanner"):
         from src.greedy_sudoku_policy import GreedySudokuPlanner
 
-        needs_vae = bool(getattr(cfg.env, "latent", False))
+        needs_vae = bool(cfg.env.latent)
         if needs_vae and vae is None:
             raise ValueError(
                 "GreedySudokuPlanner requires a VAE when running in latent mode."
@@ -402,7 +385,7 @@ def run_policy_training(
             use_class_conditioning=use_class_conditioning,
         ).to(device)
     policy_base = policy
-    policy_ema_decay = float(getattr(cfg.trainer, "policy_ema_decay", 0.0))
+    policy_ema_decay = float(_require_key(cfg.trainer, "policy_ema_decay", "trainer"))
     policy_ema_model: EMA | None = None
     if policy_ema_decay > 0.0:
         policy_ema_model = EMA(
@@ -414,16 +397,10 @@ def run_policy_training(
         )
         policy_ema_model.ema_model.eval()
 
-    if bool(cfg.trainer.compile_policy):
-        if hasattr(torch, "compile"):
-            try:
-                policy = torch.compile(policy, dynamic=True)
-            except TypeError:
-                policy = torch.compile(policy)
-        else:
-            print(
-                "[Warning] torch.compile is unavailable; skipping policy compilation."
-            )
+    if bool(_require_key(cfg.trainer, "compile_policy", "trainer")):
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("trainer.compile_policy=true requires torch.compile support.")
+        policy = torch.compile(policy, dynamic=True)
 
     if distributed:
         policy = torch.nn.parallel.DistributedDataParallel(
@@ -451,6 +428,8 @@ def run_policy_training(
     else:
         optimiser_generator = None
     resolved_cfg = OmegaConf.to_container(cfg, resolve=True)
+    if not isinstance(resolved_cfg, dict):
+        raise TypeError("Resolved training config must be a mapping.")
     if trainer is None:
         wandb_run = setup_wandb(cfg.logging, resolved_cfg, is_main_process=is_rank0(rank))
     else:
@@ -490,63 +469,51 @@ def run_policy_training(
     last_metrics: Dict[str, Any] = {}
     last_step = 0
     resume_step = 0
-    load_path_cfg = checkpoint_cfg.get("load_path") if checkpoint_cfg else None
-    load_strict = (
-        bool(checkpoint_cfg.get("load_strict", True)) if checkpoint_cfg else True
-    )
-    if load_path_cfg:
+    load_path_cfg = checkpoint_cfg.load_path
+    load_strict = bool(checkpoint_cfg.load_strict)
+    if load_path_cfg is not None:
         load_path = Path(to_absolute_path(str(load_path_cfg))).expanduser()
-        if load_path.is_file():
-            payload = torch.load(load_path, map_location=device)
-            if "policy_state" not in payload:
+        if not load_path.is_file():
+            raise ValueError(f"trainer.checkpoint.load_path does not exist: {load_path}")
+        payload = torch.load(load_path, map_location=device)
+        if "policy_state" not in payload:
+            raise ValueError(f"Checkpoint at {load_path} is missing 'policy_state'.")
+        if "optim_state" not in payload:
+            raise ValueError(f"Checkpoint at {load_path} is missing 'optim_state'.")
+        target_policy = policy.module if hasattr(policy, "module") else policy
+        target_policy.load_state_dict(payload["policy_state"], strict=load_strict)
+        optimiser.load_state_dict(payload["optim_state"])
+
+        if generator_training_enabled:
+            if "generator_state" not in payload:
                 raise ValueError(
-                    f"Checkpoint at {load_path} is missing 'policy_state'."
+                    f"Checkpoint at {load_path} is missing 'generator_state' while generator training is enabled."
                 )
-            target_policy = policy.module if hasattr(policy, "module") else policy
-            target_policy.load_state_dict(payload["policy_state"], strict=load_strict)
-
-            optim_state = payload.get("optim_state")
-            if optim_state:
-                try:
-                    optimiser.load_state_dict(optim_state)
-                except Exception as exc:  # pragma: no cover - warn only
-                    print(f"[Checkpoint] Failed to load policy optimiser state: {exc}")
-
-            if generator_training_enabled:
-                if "generator_state" in payload:
-                    target_generator = (
-                        generator.module if hasattr(generator, "module") else generator
-                    )
-                    target_generator.load_state_dict(
-                        payload["generator_state"], strict=load_strict
-                    )
-                if (
-                    optimiser_generator is not None
-                    and "optim_state_generator" in payload
-                ):
-                    try:
-                        optimiser_generator.load_state_dict(
-                            payload["optim_state_generator"]
-                        )
-                    except Exception as exc:  # pragma: no cover - warn only
-                        print(
-                            f"[Checkpoint] Failed to load generator optimiser state: {exc}"
-                        )
-            ema_state = payload.get("ema")
-            if ema_model is not None and ema_state is not None:
-                load_ema_state(ema_model, ema_state)
-            policy_ema_state = payload.get("policy_ema")
-            if policy_ema_model is not None and policy_ema_state is not None:
-                load_ema_state(policy_ema_model, policy_ema_state)
-
-            resume_step = int(payload.get("step", 0))
-            last_metrics = payload.get("metrics", {}) or {}
-            last_step = resume_step
-            print(
-                f"[Checkpoint] Resumed training from {load_path} at step {resume_step}."
+            target_generator = (
+                generator.module if hasattr(generator, "module") else generator
             )
-        else:
-            print(f"[Checkpoint] Specified load_path does not exist: {load_path}")
+            target_generator.load_state_dict(
+                payload["generator_state"], strict=load_strict
+            )
+            if optimiser_generator is not None:
+                if "optim_state_generator" not in payload:
+                    raise ValueError(
+                        f"Checkpoint at {load_path} is missing 'optim_state_generator' while generator training is enabled."
+                    )
+                optimiser_generator.load_state_dict(payload["optim_state_generator"])
+        ema_state = payload.get("ema")
+        if ema_model is not None and ema_state is not None:
+            load_ema_state(ema_model, ema_state)
+        policy_ema_state = payload.get("policy_ema")
+        if policy_ema_model is not None and policy_ema_state is not None:
+            load_ema_state(policy_ema_model, policy_ema_state)
+
+        if "step" not in payload:
+            raise ValueError(f"Checkpoint at {load_path} is missing 'step'.")
+        resume_step = int(payload["step"])
+        last_metrics = payload.get("metrics", {}) or {}
+        last_step = resume_step
+        print(f"[Checkpoint] Resumed training from {load_path} at step {resume_step}.")
 
     total_updates = int(cfg.grpo.total_updates)
     start_update = resume_step + 1
@@ -566,62 +533,25 @@ def run_policy_training(
         log_interval=log_interval,
         start_step=start_update,
     )
-    fid_distributed_eval = bool(getattr(cfg.trainer, "fid_distributed", False))
+    fid_distributed_eval = bool(cfg.trainer.fid_distributed)
     wants_fid_eval = bool(eval_metrics.get("fid")) or bool(
         eval_metrics.get("inception_score")
     )
     run_eval_all_ranks = bool(distributed and fid_distributed_eval and wants_fid_eval)
     eval_sample_mode = str(evaluation_cfg.sample_mode)
     eval_num_images = int(evaluation_cfg.num_images)
-    real_dataset_path = getattr(cfg.trainer, "real_dataset_path", None)
+    real_dataset_path = cfg.trainer.real_dataset_path
 
     qual_cfg = dict(observability_cfg.qualitative)
-    qual_enabled = observability_cfg.enabled("qualitative_rollout")
-    qual_sudoku_evaluator: Optional[Any] = None
+    qual_enabled = observability_cfg.enabled("policy_rollout_sequence")
+    qual_interval = int(qual_cfg["interval"])
+    qual_num = int(qual_cfg["num_samples"])
+    qual_mode = str(qual_cfg["sample_mode"])
+    qual_fps = float(qual_cfg["fps"])
+    qual_dir = Path(to_absolute_path(str(qual_cfg["dir"])))
     if qual_enabled:
-        qual_interval = max(1, int(qual_cfg.get("interval", log_interval)))
-        qual_num = max(1, int(qual_cfg.get("num_samples", 1)))
-        qual_mode = str(qual_cfg.get("sample_mode", "greedy"))
-        qual_fps = float(qual_cfg.get("fps", 4.0))
-        qual_log_policy_sequence = bool(qual_cfg.get("log_policy_sequence", False))
-        qual_log_policy_sequence_table = bool(
-            qual_cfg.get("log_policy_sequence_table", True)
-        )
-        qual_policy_sequence_max_steps = max(
-            0, int(qual_cfg.get("policy_sequence_max_steps", 0))
-        )
-        qual_highlight_rule_violations = bool(
-            qual_cfg.get("highlight_rule_violations", True)
-        )
-        qual_dir = Path(
-            to_absolute_path(
-                str(qual_cfg.get("dir", Path(cfg.run.output_dir) / "qualitative"))
-            )
-        )
         qual_dir.mkdir(parents=True, exist_ok=True)
-        if qual_highlight_rule_violations:
-            classifier_path = getattr(cfg.env, "classifier_path", None)
-            if classifier_path:
-                try:
-                    qual_sudoku_evaluator = mnist_sudoku_evaluation.MNISTSudokuEvaluation(
-                        str(classifier_path),
-                        device=device,
-                    )
-                except Exception as exc:
-                    print(
-                        "[Qualitative] Failed to initialize Sudoku evaluator for rule "
-                        f"highlights: {exc}"
-                    )
-                    qual_sudoku_evaluator = None
     else:
-        qual_interval = 0
-        qual_num = 0
-        qual_mode = "greedy"
-        qual_fps = 4.0
-        qual_log_policy_sequence = False
-        qual_log_policy_sequence_table = False
-        qual_policy_sequence_max_steps = 0
-        qual_highlight_rule_violations = False
         qual_dir = None
 
     policy_mod = policy.module if hasattr(policy, "module") else policy
@@ -659,9 +589,6 @@ def run_policy_training(
             normalized = _normalize_render_labels(labels, num_items=qual_num)
             if normalized is not None:
                 return normalized
-        print(
-            f"[Qualitative] Skipping rollout at update {update_idx}: class-conditioned model has no labels."
-        )
         return None
 
     def _log_qualitative_rollout(
@@ -673,7 +600,7 @@ def run_policy_training(
     ) -> None:
         if not qual_enabled or qual_dir is None or not is_rank0(rank):
             return
-        images_render, frame_stack, attention_records, rollout_viz = render_policy_rollout(
+        _, _, attention_records, rollout_viz = render_policy_rollout(
             rollout_policy,
             rollout_generator,
             render_labels,
@@ -686,79 +613,30 @@ def run_policy_training(
             given_sudoku_numbers=0,
             givens_batch=next_givens_batch(qual_num),
         )
-        if frame_stack is None:
-            return
-
-        policy_sequence_logged = False
-        for sample_idx in range(min(qual_num, frame_stack.shape[1])):
-            frames = frame_stack[:, sample_idx]
-            gif_path = qual_dir / f"update_{update_idx:05d}_sample_{sample_idx:02d}.gif"
-            save_animation(frames, gif_path, qual_fps)
-            if wandb_run is not None and sample_idx == 0:
-                wandb_run.log(
-                    {"qualitative/animation": wandb.Video(str(gif_path), format="gif")},
-                    step=update_idx,
-                )
-            if (
-                not policy_sequence_logged
-                and qual_log_policy_sequence
-                and rollout_viz is not None
-                and sample_idx == 0
-            ):
-                try:
-                    sequence_frames, sequence_table = (
-                        build_rollout_policy_sequence_artifacts(
-                            rollout_viz,
-                            sample_idx=sample_idx,
-                            grid_side=grid_side,
-                            max_steps=qual_policy_sequence_max_steps,
-                            include_table=qual_log_policy_sequence_table,
-                            sudoku_evaluator=qual_sudoku_evaluator,
-                            highlight_rule_violations=qual_highlight_rule_violations,
-                        )
-                    )
-                    if sequence_frames is not None:
-                        sequence_path = (
-                            qual_dir
-                            / f"update_{update_idx:05d}_sample_{sample_idx:02d}_policy_rollout.gif"
-                        )
-                        save_animation(sequence_frames, sequence_path, qual_fps)
-                        if wandb_run is not None:
-                            wandb_payload: Dict[str, Any] = {
-                                "qualitative/policy_rollout_sequence": wandb.Video(
-                                    str(sequence_path),
-                                    format="gif",
-                                )
-                            }
-                            if sequence_table is not None:
-                                wandb_payload["qualitative/policy_rollout_steps"] = (
-                                    sequence_table
-                                )
-                            wandb_run.log(
-                                wandb_payload,
-                                step=update_idx,
-                            )
-                except Exception as exc:
-                    print(
-                        "[Qualitative] Failed to build policy rollout sequence "
-                        f"at update {update_idx}: {exc}"
-                    )
-                finally:
-                    policy_sequence_logged = True
-
-        png_path = qual_dir / f"update_{update_idx:05d}_grid.png"
-        save_image(
-            images_render,
-            png_path,
-            nrow=min(images_render.shape[0], qual_num),
-            normalize=True,
-            value_range=(0, 1),
-        )
-        if wandb_run is not None:
-            wandb_run.log(
-                {"qualitative/grid": wandb.Image(str(png_path))},
-                step=update_idx,
+        if rollout_viz is not None:
+            sequence_frames, _ = build_rollout_policy_sequence_artifacts(
+                rollout_viz,
+                sample_idx=0,
+                grid_side=grid_side,
+                max_steps=0,
+                include_table=False,
+                sudoku_evaluator=None,
+                highlight_rule_violations=False,
             )
+            if sequence_frames is not None:
+                sequence_path = (
+                    qual_dir / f"update_{update_idx:05d}_sample_00_policy_rollout.gif"
+                )
+                save_animation(sequence_frames, sequence_path, qual_fps)
+                if wandb_run is not None:
+                    wandb_run.log(
+                        {
+                            "qualitative/policy_rollout_sequence": wandb.Video(
+                                str(sequence_path), format="gif"
+                            )
+                        },
+                        step=update_idx,
+                    )
         if log_attention_heatmaps and attention_records:
             attn_dir = qual_dir / "attention" / f"update_{update_idx:05d}"
             attn_dir.mkdir(parents=True, exist_ok=True)
@@ -810,10 +688,10 @@ def run_policy_training(
         vae_scale_factor=vae_scale_factor,
         sample_mode=eval_sample_mode,
         real_dataset_path=real_dataset_path,
-        fid_tmp_dir=getattr(cfg.trainer, "fid_tmp_dir", None),
-        fid_cache_root=getattr(cfg.trainer, "fid_cache_root", None),
-        fid_real_cache_name=getattr(cfg.trainer, "fid_real_cache_name", None),
-        fid_samples_find_deep=bool(getattr(cfg.trainer, "fid_samples_find_deep", False)),
+        fid_tmp_dir=cfg.trainer.fid_tmp_dir,
+        fid_cache_root=cfg.trainer.fid_cache_root,
+        fid_real_cache_name=cfg.trainer.fid_real_cache_name,
+        fid_samples_find_deep=bool(cfg.trainer.fid_samples_find_deep),
         fid_distributed=fid_distributed_eval,
         given_sudoku_numbers=given_sudoku_numbers,
         online_encoding=online_encoding,
@@ -854,78 +732,17 @@ def run_policy_training(
             wandb_run.finish()
         return
 
-    grad_logging_cfg = dict(observability_cfg.gradient_details)
-    default_grad_interval = log_interval
-    log_gradients_enabled = observability_cfg.enabled("gradient_details")
-    grad_log_prefix = "gradients/policy"
-    grad_log_histograms = True
-    grad_max_histograms = 4
-    grad_log_interval = default_grad_interval
-    grad_log_per_parameter = False
-    grad_log_per_layer = True
-    grad_layer_keywords: Optional[List[str]] = None
-    if grad_logging_cfg:
-        grad_log_prefix = str(grad_logging_cfg.get("prefix", grad_log_prefix))
-        grad_log_histograms = bool(
-            grad_logging_cfg.get("log_histograms", grad_log_histograms)
-        )
-        grad_max_histograms = int(
-            grad_logging_cfg.get("max_histograms", grad_max_histograms)
-        )
-        grad_log_interval = max(
-            1, int(grad_logging_cfg.get("interval", grad_log_interval))
-        )
-        grad_log_per_parameter = bool(
-            grad_logging_cfg.get("per_parameter", grad_log_per_parameter)
-        )
-        grad_log_per_layer = bool(grad_logging_cfg.get("per_layer", grad_log_per_layer))
-        keywords_value = grad_logging_cfg.get("layer_keywords", None)
-        if keywords_value is not None:
-            if isinstance(keywords_value, (list, tuple)):
-                grad_layer_keywords = [str(item) for item in keywords_value]
-            else:
-                grad_layer_keywords = [str(keywords_value)]
-
     running_return_mean: Optional[float] = None
     running_return_momentum = 0.1
     grpo_group_size = max(1, int(cfg.grpo.group_size))
-    greedy_rate_enabled = False
-    greedy_rate_interval = log_interval
-    greedy_rate_interval = max(1, greedy_rate_interval)
-    signal_noise_cfg = dict(observability_cfg.signal_noise_diag)
-    signal_noise_enabled = observability_cfg.enabled("signal_noise_diag")
-    signal_noise_interval = (
-        int(signal_noise_cfg.get("interval", log_interval))
-        if signal_noise_cfg
-        else log_interval
-    )
-    signal_noise_interval = max(1, signal_noise_interval)
     rollout_timing_cfg = dict(observability_cfg.rollout_timing)
     rollout_timing_enabled = observability_cfg.enabled("rollout_timing")
-    rollout_timing_interval = (
-        max(1, int(rollout_timing_cfg.get("interval", log_interval)))
-        if rollout_timing_cfg
-        else log_interval
-    )
-    log_prob_logging_enabled = bool(getattr(env, "log_prob_reward", False))
-    logprob_trace_cfg = dict(observability_cfg.logprob_step_trace)
-    log_logprob_by_step = log_prob_logging_enabled and observability_cfg.enabled(
-        "logprob_step_trace"
-    )
-    log_logprob_by_step_interval = (
-        max(1, int(logprob_trace_cfg.get("interval", log_interval)))
-        if log_logprob_by_step
-        else 0
-    )
-    if observability_cfg.enabled("logprob_step_trace") and not log_prob_logging_enabled:
-        print(
-            "[Logging] Disabled log-prob diagnostics because env.reward.log_prob_reward is false."
-        )
+    rollout_timing_interval = int(rollout_timing_cfg["interval"])
+    log_prob_logging_enabled = bool(env.log_prob_reward)
     policy_module = policy.module if hasattr(policy, "module") else policy
     policy_has_sequence_logits = hasattr(policy_module, "sequence_logits")
 
     for update_idx in range(start_update, total_updates + 1):
-        policy_viz_fig = None  # Initialize visualization figure for this iteration
         if distributed and isinstance(dataloader.sampler, DistributedSampler):
             dataloader.sampler.set_epoch(update_idx)
         if (
@@ -946,25 +763,7 @@ def run_policy_training(
             base_batch_size=int(cfg.trainer.batch_size),
             device=device,
         )
-        want_policy_viz = bool(
-            log_policy_heatmaps
-            and (update_idx % policy_viz_interval == 0 or update_idx == 1)
-        )
-        want_generator_viz = bool(
-            log_generator_logprob_heatmaps
-            and (update_idx % policy_viz_interval == 0 or update_idx == 1)
-        )
-        want_signal_noise = bool(
-            signal_noise_enabled
-            and (update_idx % signal_noise_interval == 0 or update_idx == 1)
-        )
-        need_step_states = (
-            (not policy_has_sequence_logits)
-            or bool(getattr(cfg.grpo, "debug_cache_compare", False))
-            or want_policy_viz
-            or want_generator_viz
-            or want_signal_noise
-        )
+        need_step_states = not policy_has_sequence_logits
         rollout_generator = select_model_for_eval(generator_base, ema_model)
         with swap_env_generator(env, rollout_generator):
             with torch.no_grad():
@@ -979,171 +778,12 @@ def run_policy_training(
                     store_step_states=need_step_states,
                     collect_timing=rollout_timing_enabled,
                 )
-        greedy_rate_value = None
-        if greedy_rate_enabled and (update_idx % greedy_rate_interval == 0 or update_idx == 1):
-            init_state = trajectory.get("init_state")
-            if isinstance(init_state, dict):
-                with swap_env_generator(env, rollout_generator):
-                    greedy_rate_value = greedy_success_rate(
-                        env,
-                        policy.module if hasattr(policy, "module") else policy,
-                        init_state=init_state,
-                        policy_amp_context=policy_amp_context,
-                        generator_amp_context=generator_amp_context,
-                    )
-
-        # Visualize policy probabilities
-        policy_viz_fig = None
-        generator_logprob_viz_fig = None
-        viz_step_idx = None
-        if (want_policy_viz or want_generator_viz) and len(trajectory.get("histories", [])) > 0:
-            viz_step_idx = torch.randint(0, len(trajectory["histories"]), (1,)).item()
-        if want_policy_viz:
-            init_state = trajectory.get("init_state")
-            if init_state is not None and isinstance(init_state, dict):
-                given_mask = init_state.get("given_mask")
-                gt_digits = init_state.get("gt_digits")
-
-                if given_mask is not None and viz_step_idx is not None:
-                    try:
-                        # Use the shared sampled step across policy and generator visualizations.
-                        history = trajectory["histories"][viz_step_idx]
-                        history_idx = trajectory["history_idx"][viz_step_idx]
-                        mask = trajectory["masks"][viz_step_idx]
-                        active_steps = trajectory.get("active")
-                        done_mask_viz = None
-                        if active_steps is not None and active_steps.shape[0] > viz_step_idx:
-                            done_mask_viz = ~active_steps[viz_step_idx].to(
-                                device=mask.device, dtype=torch.bool
-                            )
-                        policy_mask = ensure_policy_candidate_mask(mask, done_mask_viz)
-                        unavailable_mask = mask.logical_not()
-                        condition_steps = trajectory.get("conditions")
-                        condition = (
-                            condition_steps[viz_step_idx]
-                            if condition_steps is not None
-                            else trajectory.get("condition")
-                        )
-
-                        # Run policy forward to get probabilities
-                        with torch.no_grad():
-                            policy_module = policy.module if hasattr(policy, "module") else policy
-                            policy_out = policy_module(
-                                history,
-                                history_idx,
-                                policy_mask,
-                                condition,
-                                cache=None,
-                            )
-                            dist = policy_out[0] if isinstance(policy_out, tuple) else policy_out
-                            policy_probs = dist.probs
-
-                        # Create visualization
-                        policy_viz_fig = visualize_sudoku_policy_heatmap(
-                            policy_probs=policy_probs,
-                            given_mask=given_mask,
-                            unavailable_mask=unavailable_mask,
-                            gt_digits=gt_digits,
-                            batch_idx=0,
-                            grid_size=grid_side,
-                            title=f"Policy Heatmap - Step {update_idx}",
-                            save_path=f"{cfg.run.output_dir}/policy_viz/heatmap_step_{update_idx:06d}.png" if is_rank0(rank) else None,
-                        )
-
-                        if is_rank0(rank):
-                            print(f"✓ Created policy visualization for step {update_idx}")
-
-                    except Exception as e:
-                        print(f"Warning: Failed to create policy visualization: {e}")
-                        policy_viz_fig = None
-        if want_generator_viz:
-            with swap_env_generator(env, rollout_generator):
-                init_state = trajectory.get("init_state")
-                if init_state is not None and isinstance(init_state, dict):
-                    given_mask = init_state.get("given_mask")
-                    gt_digits = init_state.get("gt_digits")
-
-                    if (
-                        given_mask is not None
-                        and viz_step_idx is not None
-                        and len(trajectory.get("actions", [])) > 0
-                    ):
-                        try:
-                            history = trajectory["histories"][viz_step_idx][:1]
-                            history_idx = trajectory["history_idx"][viz_step_idx][:1]
-                            mask = trajectory["masks"][viz_step_idx]
-                            unavailable_mask = mask.logical_not()
-                            history_mask = None
-                            if trajectory.get("history_masks"):
-                                history_mask = trajectory["history_masks"][viz_step_idx][:1]
-                            elif history_idx is not None:
-                                history_mask = history_idx >= 0
-                            condition_steps = trajectory.get("conditions")
-                            condition = (
-                                condition_steps[viz_step_idx]
-                                if condition_steps is not None
-                                else trajectory.get("condition")
-                            )
-                            if condition is not None:
-                                condition = condition[:1]
-                            with torch.no_grad():
-                                gen = env.generator
-                                num_patches = int(given_mask.shape[1])
-                                query_all = torch.arange(
-                                    num_patches, device=history.device
-                                ).view(1, -1)
-                                # generate() uses cross-attn only; all queries see full history without interacting.
-                                _, _, log_prob_grid = gen.generate(
-                                    history,
-                                    history_idx,
-                                    query_idx=query_all,
-                                    condition=condition,
-                                    history_mask=history_mask,
-                                    return_log_prob=True,
-                                    log_prob_use_jacfwd=env.log_prob_reward_jacfwd,
-                                    divergence_method=env.divergence_method,
-                                    hutchinson_noise_type=env.hutchinson_noise_type,
-                                    hutchinson_samples=env.hutchinson_samples,
-                                    log_prob_compile=env.log_prob_reward_compile,
-                                )
-                            generator_logprob_viz_fig = visualize_sudoku_value_heatmap(
-                                values=log_prob_grid,
-                                given_mask=given_mask,
-                                unavailable_mask=unavailable_mask,
-                                gt_digits=gt_digits,
-                                batch_idx=0,
-                                grid_size=grid_side,
-                                title=(
-                                    "Generator Log-Prob Heatmap "
-                                    f"(Sampled per location) - Step {update_idx}"
-                                ),
-                                cmap="YlOrRd",
-                                colorbar_label="Log Prob",
-                                legend_label="Generator log-prob",
-                                save_path=(
-                                    f"{cfg.run.output_dir}/policy_viz/logprob_heatmap_step_{update_idx:06d}.png"
-                                    if is_rank0(rank)
-                                    else None
-                                ),
-                            )
-
-                            if is_rank0(rank):
-                                print(
-                                    f"✓ Created generator log-prob visualization for step {update_idx}"
-                                )
-                        except Exception as e:
-                            print(
-                                f"Warning: Failed to create generator log-prob visualization: {e}"
-                            )
-                            generator_logprob_viz_fig = None
-
         if device.type == "cuda":
             toc.record()
             torch.cuda.synchronize()
             collection_time = tic.elapsed_time(toc) / 1000.0  # convert
         else:
             collection_time = time.time() - tic
-        print(f"[Timing] Episode collection took {collection_time:.3f}s")
         rollout_timing_stats = trajectory.get("timing")
         rollout_timing_metrics: Dict[str, float] = {}
         if (
@@ -1154,10 +794,8 @@ def run_policy_training(
                 or update_idx == start_update
             )
         ):
-            steps_value = float(rollout_timing_stats.get("rollout/steps", 0.0))
-            active_rows_value = float(
-                rollout_timing_stats.get("rollout/active_rows", 0.0)
-            )
+            steps_value = float(rollout_timing_stats["rollout/steps"])
+            active_rows_value = float(rollout_timing_stats["rollout/active_rows"])
             rollout_timing_metrics = {
                 f"rollout_timing/{key}": float(value)
                 for key, value in rollout_timing_stats.items()
@@ -1173,19 +811,6 @@ def run_policy_training(
                     ] = (
                         1000.0 * float(collection_time) / active_rows_value
                     )
-            top_timing = sorted(
-                (
-                    (k, float(v))
-                    for k, v in rollout_timing_stats.items()
-                    if isinstance(v, (int, float)) and k != "rollout/steps"
-                ),
-                key=lambda item: item[1],
-                reverse=True,
-            )[:6]
-            if top_timing and is_rank0(rank):
-                summary = " | ".join(f"{k}={v:.3f}s" for k, v in top_timing)
-                print(f"[Timing][Rollout Breakdown] {summary}")
-
         rewards = trajectory["rewards"]
         active_mask = trajectory.get("active")
         if active_mask is None:
@@ -1197,7 +822,7 @@ def run_policy_training(
         # Logging metric: mean reward per predicted step.
         normalized_rewards = rewards / predicted_steps.unsqueeze(0)
         gamma = float(cfg.grpo.gamma)
-        use_terminal_reward = bool(cfg.grpo.get("outcome_terminal_only", False))
+        use_terminal_reward = bool(cfg.grpo.outcome_terminal_only)
         if use_terminal_reward:
             returns = rewards[-1]
         else:
@@ -1228,8 +853,8 @@ def run_policy_training(
         mean = returns_grouped.mean(dim=-1, keepdim=True)
         return_std_per_group = returns_grouped.std(dim=-1, unbiased=False)
         adv_norm_eps = float(cfg.grpo.adv_norm_eps)
-        outcome_coef = float(cfg.grpo.get("outcome_coef", 1.0))
-        process_coef = float(cfg.grpo.get("process_coef", 0.0))
+        outcome_coef = float(cfg.grpo.outcome_coef)
+        process_coef = float(cfg.grpo.process_coef)
 
         outcome_adv = torch.zeros_like(rewards)
         if outcome_coef != 0.0:
@@ -1282,64 +907,13 @@ def run_policy_training(
                     device=first_invalid_step.device, dtype=first_invalid_step.dtype
                 )
             else:
-                start_t = int(trajectory.get("start_t", 0))
+                start_t = int(trajectory["start_t"])
                 first_invalid_step_global = first_invalid_step + start_t
             first_invalid_step = first_invalid_step_global
             valid_prefix_len_mean = float(first_invalid_step.float().mean().item())
             valid_prefix_fraction_mean = float(
                 (first_invalid_step.float() / float(env.seq_len)).mean().item()
             )
-        log_prob_step_metrics: Dict[str, float] = {}
-        log_prob_step_table_data: Optional[Tuple[Tensor, Tensor, Tensor]] = None
-        if log_logprob_by_step:
-            log_probs = trajectory.get("log_probs")
-            if log_probs is not None:
-                step_mask = active_mask
-                if step_mask is None:
-                    step_mask = torch.ones_like(log_probs, dtype=torch.bool)
-                else:
-                    if step_mask.shape != log_probs.shape:
-                        max_t = min(step_mask.shape[0], log_probs.shape[0])
-                        max_b = min(step_mask.shape[1], log_probs.shape[1])
-                        step_mask = step_mask[:max_t, :max_b]
-                        log_probs = log_probs[:max_t, :max_b]
-                    step_mask = step_mask.to(device=log_probs.device, dtype=torch.bool)
-                mask_f = step_mask.to(dtype=log_probs.dtype)
-                counts = mask_f.sum(dim=1)
-                step_means = (log_probs * mask_f).sum(dim=1) / counts.clamp(min=1)
-                centered = (log_probs - step_means.unsqueeze(1)) * mask_f
-                step_var = (centered.pow(2)).sum(dim=1) / counts.clamp(min=1)
-                step_std = step_var.sqrt()
-                valid_steps = counts > 0
-                if valid_steps.any():
-                    step_means_valid = step_means[valid_steps]
-                    step_std_valid = step_std[valid_steps]
-                    start_t = int(trajectory.get("start_t", 0))
-                    step_indices = torch.arange(
-                        start_t,
-                        start_t + log_probs.shape[0],
-                        device=log_probs.device,
-                    )[valid_steps]
-                    first_mean = step_means_valid[0]
-                    last_mean = step_means_valid[-1]
-                    delta = last_mean - first_mean
-                    step_span = int(
-                        step_indices[-1].item() - step_indices[0].item()
-                    )
-                    slope = float(delta.item()) / float(step_span) if step_span > 0 else 0.0
-                    log_prob_step_metrics = {
-                        "log_prob_step_mean_first": float(first_mean.item()),
-                        "log_prob_step_mean_last": float(last_mean.item()),
-                        "log_prob_step_delta": float(delta.item()),
-                        "log_prob_step_slope": slope,
-                        "log_prob_step_mean": float(step_means_valid.mean().item()),
-                        "log_prob_step_std_mean": float(step_std_valid.mean().item()),
-                    }
-                    log_prob_step_table_data = (
-                        step_indices.detach(),
-                        step_means_valid.detach(),
-                        step_std_valid.detach(),
-                    )
         # Reward variance diagnostics.
         # - within-group: var across samples inside each GRPO group (per step)
         # - between-groups: var across group means (per step)
@@ -1389,7 +963,7 @@ def run_policy_training(
             dim_patch,
             policy_amp_context=policy_amp_context,
         )
-        if policy_ema_model is not None and stats.get("updates", 0) > 0:
+        if policy_ema_model is not None and stats["updates"] > 0:
             policy_ema_model.update()
         if device.type == "cuda":
             toc.record()
@@ -1397,7 +971,6 @@ def run_policy_training(
             update_time = tic.elapsed_time(toc) / 1000.0
         else:
             update_time = time.time() - tic
-        print(f"[Timing] GRPO update took {update_time:.3f}s")
 
         generator_loss_value: Optional[float] = None
         if optimiser_generator is not None:
@@ -1406,7 +979,7 @@ def run_policy_training(
                 start_event = torch.cuda.Event(enable_timing=True)
                 end_event = torch.cuda.Event(enable_timing=True)
                 start_event.record()
-                use_tf_rollout = bool(getattr(cfg.trainer, "generator_teacher_forcing", False))
+                use_tf_rollout = bool(cfg.trainer.generator_teacher_forcing)
                 gen_trajectory = collect_episode(
                     generator_env,
                     policy,
@@ -1428,27 +1001,13 @@ def run_policy_training(
                 max_grad_norm=float(cfg.grpo.max_grad_norm),
                 generator_amp_context=generator_amp_context,
             )
-            if ema_model is not None and gen_stats.get("updates", 0) > 0:
+            if ema_model is not None and gen_stats["updates"] > 0:
                 ema_model.update()
             end_event.record()
             torch.cuda.synchronize()
             gen_update_time = start_event.elapsed_time(end_event) / 1000.0
-            print(f"[Timing] Generator update took {gen_update_time:.3f}s")
-            if gen_stats.get("updates", 0) > 0:
+            if gen_stats["updates"] > 0:
                 generator_loss_value = float(gen_stats["generator_loss"])
-
-        if log_gradients_enabled and (update_idx % grad_log_interval == 0):
-            log_gradients_to_wandb(
-                policy,
-                wandb_run,
-                step=update_idx,
-                prefix=grad_log_prefix,
-                log_histograms=grad_log_histograms,
-                max_histograms=grad_max_histograms,
-                per_parameter=grad_log_per_parameter,
-                per_layer=grad_log_per_layer,
-                layer_keywords=grad_layer_keywords,
-            )
 
         episode_reward = rewards.sum(dim=0).mean().item()
         # track the average given ratio used this iteration for logging
@@ -1457,7 +1016,7 @@ def run_policy_training(
             "normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
             "policy_loss": stats["policy_loss"],
             "entropy": stats["entropy"],
-            "entropy_raw": stats.get("entropy_raw", 0.0),
+            "entropy_raw": stats["entropy_raw"],
             "approx_kl": stats["approx_kl"],
             "clipfrac": stats["clipfrac"],
             "grad_norm": stats["grad_norm"],
@@ -1501,25 +1060,12 @@ def run_policy_training(
                 metrics["log_prob_mean_var_mean"] = float(
                     log_prob_mean_var.mean().item()
                 )
-        if greedy_rate_value is not None:
-            metrics["success_rate_greedy"] = float(greedy_rate_value)
-        if "cache_seq_logprob_abs_mean" in stats:
-            metrics["cache_seq_logprob_abs_mean"] = stats["cache_seq_logprob_abs_mean"]
-            metrics["cache_seq_logprob_abs_max"] = stats["cache_seq_logprob_abs_max"]
-            metrics["cache_seq_action_logprob_abs_mean"] = stats[
-                "cache_seq_action_logprob_abs_mean"
-            ]
-            metrics["cache_seq_action_logprob_abs_max"] = stats[
-                "cache_seq_action_logprob_abs_max"
-            ]
         if valid_prefix_len_mean is not None:
             metrics["valid_prefix_len_mean"] = valid_prefix_len_mean
         if valid_prefix_fraction_mean is not None:
             metrics["valid_prefix_fraction"] = valid_prefix_fraction_mean
         if generator_loss_value is not None:
             metrics["generator_loss"] = generator_loss_value
-        if log_prob_step_metrics:
-            metrics.update(log_prob_step_metrics)
         diagnostics_metrics: Dict[str, float] = {}
         final_valid = trajectory.get("final_valid")
         final_l1 = trajectory.get("final_l1")
@@ -1527,9 +1073,6 @@ def run_policy_training(
             with swap_env_generator(env, rollout_generator):
                 final_l1 = _compute_final_sudoku_l1(trajectory, env)
         accumulated_log_probs = trajectory.get("accumulated_log_probs")
-        log_prob_l1_effect_rows: List[Tuple[int, float, float, float, float]] = [
-            (k, float("nan"), 0.0, 0.0, 0.0) for k in range(1, 7)
-        ]
 
         if final_l1 is not None and final_l1.numel() > 0:
             l1_values = final_l1.to(dtype=torch.float32)
@@ -1580,7 +1123,6 @@ def run_policy_training(
                 n_correct = int(correct_mask.sum().item())
                 if n_correct > 0:
                     correct_logprobs = log_probs[correct_mask]
-                    effect_rows: List[Tuple[int, float, float, float, float]] = []
                     for l1_bucket in range(1, 7):
                         bucket_mask = final_l1 == l1_bucket
                         n_bucket = int(bucket_mask.sum().item())
@@ -1588,16 +1130,13 @@ def run_policy_training(
                         if n_bucket > 0:
                             bucket_logprobs = log_probs[bucket_mask]
                             cohens_d = _cohens_d(correct_logprobs, bucket_logprobs)
-                        effect_rows.append(
-                            (
-                                l1_bucket,
-                                float(cohens_d) if cohens_d is not None else float("nan"),
-                                float(cohens_d) if cohens_d is not None else 0.0,
-                                float(n_bucket),
-                                1.0 if cohens_d is not None else 0.0,
+                        if cohens_d is not None:
+                            metrics[f"log_prob_l1_bucket_{l1_bucket}_cohens_d"] = float(
+                                cohens_d
                             )
-                        )
-                    log_prob_l1_effect_rows = effect_rows
+                            metrics[f"log_prob_l1_bucket_{l1_bucket}_count"] = float(
+                                n_bucket
+                            )
 
         if diagnostics_metrics:
             metrics.update(diagnostics_metrics)
@@ -1622,7 +1161,7 @@ def run_policy_training(
                 "train/normalized_reward": normalized_rewards.sum(dim=0).mean().item(),
                 "train/policy_loss": stats["policy_loss"],
                 "train/entropy": stats["entropy"],
-                "train/entropy_raw": stats.get("entropy_raw", 0.0),
+                "train/entropy_raw": stats["entropy_raw"],
                 "train/approx_kl": stats["approx_kl"],
                 "train/clipfrac": stats["clipfrac"],
                 "train/grad_norm": stats["grad_norm"],
@@ -1631,19 +1170,6 @@ def run_policy_training(
             }
             if rollout_timing_metrics:
                 wandb_metrics.update(rollout_timing_metrics)
-            if "cache_seq_logprob_abs_mean" in stats:
-                wandb_metrics["train/cache_seq_logprob_abs_mean"] = float(
-                    stats["cache_seq_logprob_abs_mean"]
-                )
-                wandb_metrics["train/cache_seq_logprob_abs_max"] = float(
-                    stats["cache_seq_logprob_abs_max"]
-                )
-                wandb_metrics["train/cache_seq_action_logprob_abs_mean"] = float(
-                    stats["cache_seq_action_logprob_abs_mean"]
-                )
-                wandb_metrics["train/cache_seq_action_logprob_abs_max"] = float(
-                    stats["cache_seq_action_logprob_abs_max"]
-                )
             if generator_loss_value is not None:
                 wandb_metrics["train/generator_loss"] = generator_loss_value
             if diagnostics_metrics:
@@ -1654,25 +1180,12 @@ def run_policy_training(
                 if cohens_d is not None:
                     wandb_metrics["train/log_prob_cohens_d"] = float(cohens_d)
 
-            # Log policy heatmap visualization
-            if policy_viz_fig is not None:
-                wandb_metrics["policy_viz/first_iteration_heatmap"] = wandb.Image(policy_viz_fig)
-            if generator_logprob_viz_fig is not None:
-                wandb_metrics["policy_viz/first_iteration_logprob_heatmap"] = wandb.Image(
-                    generator_logprob_viz_fig
-                )
-
             wandb_run.log(wandb_metrics, step=update_idx)
             if eval_results:
                 wandb_run.log(
                     {f"eval/{key}": value for key, value in eval_results.items()},
                     step=update_idx,
                 )
-        # Close policy visualization figure to free memory
-        if policy_viz_fig is not None:
-            plt.close(policy_viz_fig)
-        if generator_logprob_viz_fig is not None:
-            plt.close(generator_logprob_viz_fig)
         if ckpt_manager.enabled and is_rank0(rank):
             ckpt_manager.save_step(
                 update_idx, lambda step=update_idx: build_payload(step), metrics
@@ -1684,20 +1197,6 @@ def run_policy_training(
                 if generator_loss_value is not None
                 else ""
             )
-            greedy_str = (
-                f" greedy_success: {greedy_rate_value:.4f}"
-                if greedy_rate_value is not None
-                else ""
-            )
-            cache_compare_str = ""
-            if "cache_seq_logprob_abs_mean" in stats:
-                cache_compare_str = (
-                    " cache_cmp(mean/max/action_mean/action_max): "
-                    f"{stats['cache_seq_logprob_abs_mean']:.3e}/"
-                    f"{stats['cache_seq_logprob_abs_max']:.3e}/"
-                    f"{stats['cache_seq_action_logprob_abs_mean']:.3e}/"
-                    f"{stats['cache_seq_action_logprob_abs_max']:.3e}"
-                )
             if is_rank0(rank):
                 print(
                     f"[Update {update_idx:05d}] "
@@ -1707,8 +1206,6 @@ def run_policy_training(
                     f"collection_time: {collection_time:.3f}s"
                     f" update_time: {update_time:.3f}s"
                     f"{gen_loss_str}"
-                    f"{greedy_str}"
-                    f"{cache_compare_str}"
                 )
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
             render_labels = _resolve_qual_labels(

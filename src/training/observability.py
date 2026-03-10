@@ -1,16 +1,13 @@
-"""Observability hook contracts and strict config parsing."""
+"""Observability config contracts with strict parsing."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, MutableMapping, Set
+from typing import Any, Dict, Mapping, Set
 
 from omegaconf import DictConfig, OmegaConf
 
-PROFILE_MINIMAL = "minimal"
-PROFILE_RESEARCH = "research"
-
-ALLOWED_HOOKS: Set[str] = {
+ALLOWED_GENERATOR_HOOKS: Set[str] = {
     "qualitative_rollout",
     "attention_heatmaps",
     "logprob_step_trace",
@@ -20,32 +17,192 @@ ALLOWED_HOOKS: Set[str] = {
     "diagnostics",
 }
 
-PROFILE_DEFAULT_HOOKS: Dict[str, Set[str]] = {
-    PROFILE_MINIMAL: set(),
-    PROFILE_RESEARCH: {
-        "qualitative_rollout",
-        "attention_heatmaps",
-        "signal_noise_diag",
-        "rollout_timing",
-        "diagnostics",
-    },
-}
+ALLOWED_POLICY_MODES: Set[str] = {"off", "metrics", "artifacts"}
+
+
+def _to_plain_dict(cfg: Any, *, path: str) -> Dict[str, Any]:
+    if cfg is None:
+        raise ValueError(f"Missing required mapping at {path}.")
+    if OmegaConf.is_config(cfg):
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+        if not isinstance(resolved, dict):
+            raise TypeError(f"{path} must resolve to a mapping.")
+        return dict(resolved)
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    raise TypeError(f"{path} must be a mapping.")
+
+
+def _require_key(mapping: Mapping[str, Any], key: str, path: str) -> Any:
+    if key not in mapping:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return mapping[key]
+
+
+def _validate_keys(mapping: Mapping[str, Any], allowed: Set[str], path: str) -> None:
+    unknown = set(mapping.keys()) - set(allowed)
+    if unknown:
+        unknown_fmt = ", ".join(sorted(unknown))
+        allowed_fmt = ", ".join(sorted(allowed))
+        raise ValueError(
+            f"Unknown keys in {path}: {unknown_fmt}. Allowed keys: {allowed_fmt}"
+        )
+
+
+def _parse_positive_int(value: Any, path: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise ValueError(f"{path} must be >= 1.")
+    return parsed
+
+
+def _parse_non_negative_int(value: Any, path: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError(f"{path} must be >= 0.")
+    return parsed
+
+
+def _parse_bool(value: Any, path: str) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{path} must be a bool.")
+    return value
+
+
+def _parse_policy_mode(value: Any, *, path: str) -> str:
+    mode = str(value).strip().lower()
+    if mode not in ALLOWED_POLICY_MODES:
+        allowed = ", ".join(sorted(ALLOWED_POLICY_MODES))
+        raise ValueError(f"{path} must be one of: {allowed}.")
+    return mode
+
+
+def _parse_profile(value: Any, *, path: str) -> str:
+    profile = str(value).strip().lower()
+    if profile not in {"minimal", "research"}:
+        raise ValueError(f"{path} must be 'minimal' or 'research'.")
+    return profile
+
+
+def _parse_hooks(value: Any, *, path: str) -> Set[str]:
+    if isinstance(value, str):
+        hooks = {value}
+    elif isinstance(value, (list, tuple, set)):
+        hooks = {str(item) for item in value}
+    else:
+        raise TypeError(f"{path} must be a string or list of strings.")
+    unknown = hooks - ALLOWED_GENERATOR_HOOKS
+    if unknown:
+        unknown_fmt = ", ".join(sorted(unknown))
+        allowed_fmt = ", ".join(sorted(ALLOWED_GENERATOR_HOOKS))
+        raise ValueError(
+            f"Unknown hooks in {path}: {unknown_fmt}. Allowed hooks: {allowed_fmt}"
+        )
+    return hooks
+
+
+def _parse_policy_qualitative(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    path = "trainer.observability.qualitative"
+    _validate_keys(
+        cfg,
+        {
+            "interval",
+            "num_samples",
+            "sample_mode",
+            "fps",
+            "dir",
+        },
+        path,
+    )
+    interval = _parse_positive_int(_require_key(cfg, "interval", path), f"{path}.interval")
+    num_samples = _parse_positive_int(
+        _require_key(cfg, "num_samples", path), f"{path}.num_samples"
+    )
+    sample_mode = str(_require_key(cfg, "sample_mode", path)).strip().lower()
+    if sample_mode not in {"greedy", "sample"}:
+        raise ValueError(f"{path}.sample_mode must be 'greedy' or 'sample'.")
+    fps = float(_require_key(cfg, "fps", path))
+    if fps <= 0.0:
+        raise ValueError(f"{path}.fps must be > 0.")
+    out_dir = str(_require_key(cfg, "dir", path))
+    return {
+        "interval": interval,
+        "num_samples": num_samples,
+        "sample_mode": sample_mode,
+        "fps": fps,
+        "dir": out_dir,
+    }
+
+
+def _parse_policy_rollout_timing(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    path = "trainer.observability.rollout_timing"
+    _validate_keys(cfg, {"interval"}, path)
+    interval = _parse_positive_int(_require_key(cfg, "interval", path), f"{path}.interval")
+    return {"interval": interval}
+
+
+def _parse_generator_diagnostics(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    path = "trainer.observability.diagnostics"
+    _validate_keys(
+        cfg,
+        {
+            "all_ranks",
+            "interval",
+            "stall_trace_timeout_seconds",
+        },
+        path,
+    )
+    return {
+        "all_ranks": _parse_bool(_require_key(cfg, "all_ranks", path), f"{path}.all_ranks"),
+        "interval": _parse_positive_int(_require_key(cfg, "interval", path), f"{path}.interval"),
+        "stall_trace_timeout_seconds": _parse_non_negative_int(
+            _require_key(cfg, "stall_trace_timeout_seconds", path),
+            f"{path}.stall_trace_timeout_seconds",
+        ),
+    }
+
+
+def _parse_generator_artifacts(cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    path = "trainer.observability.artifacts"
+    _validate_keys(
+        cfg,
+        {
+            "save_eval_samples_to_disk",
+            "num_eval_samples",
+        },
+        path,
+    )
+    return {
+        "save_eval_samples_to_disk": _parse_bool(
+            _require_key(cfg, "save_eval_samples_to_disk", path),
+            f"{path}.save_eval_samples_to_disk",
+        ),
+        "num_eval_samples": _parse_non_negative_int(
+            _require_key(cfg, "num_eval_samples", path),
+            f"{path}.num_eval_samples",
+        ),
+    }
 
 
 @dataclass(frozen=True)
 class PolicyObservability:
-    profile: str
-    hooks: Set[str]
+    mode: str
     interval: int
-    policy_viz_interval: int
     qualitative: Dict[str, Any]
-    gradient_details: Dict[str, Any]
-    signal_noise_diag: Dict[str, Any]
     rollout_timing: Dict[str, Any]
-    logprob_step_trace: Dict[str, Any]
 
-    def enabled(self, hook_name: str) -> bool:
-        return hook_name in self.hooks
+    def metrics_enabled(self) -> bool:
+        return self.mode in {"metrics", "artifacts"}
+
+    def artifacts_enabled(self) -> bool:
+        return self.mode == "artifacts"
+
+    def enabled(self, capability: str) -> bool:
+        if capability == "rollout_timing":
+            return self.metrics_enabled()
+        if capability in {"attention_heatmaps", "policy_rollout_sequence"}:
+            return self.artifacts_enabled()
+        raise ValueError(f"Unknown policy observability capability '{capability}'.")
 
 
 @dataclass(frozen=True)
@@ -60,155 +217,47 @@ class GeneratorObservability:
         return hook_name in self.hooks
 
 
-def _to_plain_dict(cfg: Any) -> Dict[str, Any]:
-    if cfg is None:
-        return {}
-    if OmegaConf.is_config(cfg):
-        resolved = OmegaConf.to_container(cfg, resolve=True)
-        if not isinstance(resolved, dict):
-            raise TypeError("observability config must resolve to a mapping")
-        return dict(resolved)
-    if isinstance(cfg, dict):
-        return dict(cfg)
-    raise TypeError("observability config must be a mapping")
-
-
-def _validate_keys(mapping: Mapping[str, Any], allowed: Set[str], path: str) -> None:
-    unknown = set(mapping.keys()) - set(allowed)
-    if unknown:
-        unknown_fmt = ", ".join(sorted(unknown))
-        allowed_fmt = ", ".join(sorted(allowed))
-        raise ValueError(
-            f"Unknown keys in {path}: {unknown_fmt}. Allowed keys: {allowed_fmt}"
-        )
-
-
-def _resolve_hooks(profile: str, hook_values: Any) -> Set[str]:
-    if profile not in PROFILE_DEFAULT_HOOKS:
-        supported = ", ".join(sorted(PROFILE_DEFAULT_HOOKS.keys()))
-        raise ValueError(f"Unsupported observability.profile '{profile}'. Supported: {supported}")
-
-    hooks = set(PROFILE_DEFAULT_HOOKS[profile])
-    if hook_values is None:
-        return hooks
-
-    if isinstance(hook_values, str):
-        hooks.add(hook_values)
-    elif isinstance(hook_values, (list, tuple, set)):
-        hooks.update(str(item) for item in hook_values)
-    else:
-        raise TypeError("observability.hooks must be a string or list of strings")
-
-    unknown = hooks - ALLOWED_HOOKS
-    if unknown:
-        unknown_fmt = ", ".join(sorted(unknown))
-        allowed_fmt = ", ".join(sorted(ALLOWED_HOOKS))
-        raise ValueError(
-            f"Unknown observability hooks: {unknown_fmt}. Allowed hooks: {allowed_fmt}"
-        )
-    return hooks
-
-
 def resolve_policy_observability(trainer_cfg: DictConfig) -> PolicyObservability:
-    cfg = _to_plain_dict(getattr(trainer_cfg, "observability", None))
+    cfg = _to_plain_dict(getattr(trainer_cfg, "observability", None), path="trainer.observability")
     allowed_top = {
-        "profile",
-        "hooks",
+        "mode",
         "interval",
-        "policy_viz_interval",
         "qualitative",
-        "gradient_details",
-        "signal_noise_diag",
         "rollout_timing",
-        "logprob_step_trace",
-        # Shared base trainer fields tolerated by policy parser.
-        "diagnostics",
-        "artifacts",
     }
     _validate_keys(cfg, allowed_top, "trainer.observability")
 
-    profile = str(cfg.get("profile", PROFILE_MINIMAL)).strip().lower()
-    hooks = _resolve_hooks(profile, cfg.get("hooks"))
-    interval = max(1, int(cfg.get("interval", 50)))
-    policy_viz_interval = max(1, int(cfg.get("policy_viz_interval", 100)))
-
-    qualitative = dict(cfg.get("qualitative") or {})
-    _validate_keys(
-        qualitative,
-        {
-            "interval",
-            "num_samples",
-            "sample_mode",
-            "fps",
-            "log_policy_sequence",
-            "log_policy_sequence_table",
-            "highlight_rule_violations",
-            "policy_sequence_max_steps",
-            "dir",
-        },
-        "trainer.observability.qualitative",
+    mode = _parse_policy_mode(
+        _require_key(cfg, "mode", "trainer.observability"),
+        path="trainer.observability.mode",
+    )
+    interval = _parse_positive_int(
+        _require_key(cfg, "interval", "trainer.observability"),
+        "trainer.observability.interval",
     )
 
-    gradient = dict(cfg.get("gradient_details") or {})
-    _validate_keys(
-        gradient,
-        {
-            "interval",
-            "prefix",
-            "log_histograms",
-            "max_histograms",
-            "per_parameter",
-            "per_layer",
-            "layer_keywords",
-        },
-        "trainer.observability.gradient_details",
+    qualitative_cfg = _to_plain_dict(
+        _require_key(cfg, "qualitative", "trainer.observability"),
+        path="trainer.observability.qualitative",
+    )
+    rollout_timing_cfg = _to_plain_dict(
+        _require_key(cfg, "rollout_timing", "trainer.observability"),
+        path="trainer.observability.rollout_timing",
     )
 
-    signal_noise = dict(cfg.get("signal_noise_diag") or {})
-    _validate_keys(
-        signal_noise,
-        {
-            "interval",
-            "batch_size",
-            "num_actions",
-            "num_samples",
-            "step",
-            "mode",
-            "include_policy_action",
-            "share_noise_across_actions",
-        },
-        "trainer.observability.signal_noise_diag",
-    )
-
-    rollout_timing = dict(cfg.get("rollout_timing") or {})
-    _validate_keys(
-        rollout_timing,
-        {"interval"},
-        "trainer.observability.rollout_timing",
-    )
-
-    logprob_trace = dict(cfg.get("logprob_step_trace") or {})
-    _validate_keys(
-        logprob_trace,
-        {"interval"},
-        "trainer.observability.logprob_step_trace",
-    )
+    qualitative = _parse_policy_qualitative(qualitative_cfg)
+    rollout_timing = _parse_policy_rollout_timing(rollout_timing_cfg)
 
     return PolicyObservability(
-        profile=profile,
-        hooks=hooks,
+        mode=mode,
         interval=interval,
-        policy_viz_interval=policy_viz_interval,
         qualitative=qualitative,
-        gradient_details=gradient,
-        signal_noise_diag=signal_noise,
         rollout_timing=rollout_timing,
-        logprob_step_trace=logprob_trace,
     )
 
 
 def resolve_generator_observability(trainer_cfg: DictConfig) -> GeneratorObservability:
-    cfg = _to_plain_dict(getattr(trainer_cfg, "observability", None))
+    cfg = _to_plain_dict(getattr(trainer_cfg, "observability", None), path="trainer.observability")
     allowed_top = {
         "profile",
         "hooks",
@@ -218,30 +267,30 @@ def resolve_generator_observability(trainer_cfg: DictConfig) -> GeneratorObserva
     }
     _validate_keys(cfg, allowed_top, "trainer.observability")
 
-    profile = str(cfg.get("profile", PROFILE_MINIMAL)).strip().lower()
-    hooks = _resolve_hooks(profile, cfg.get("hooks"))
-    interval = max(1, int(cfg.get("interval", 50)))
-
-    diagnostics = dict(cfg.get("diagnostics") or {})
-    _validate_keys(
-        diagnostics,
-        {
-            "all_ranks",
-            "interval",
-            "stall_trace_timeout_seconds",
-        },
-        "trainer.observability.diagnostics",
+    profile = _parse_profile(
+        _require_key(cfg, "profile", "trainer.observability"),
+        path="trainer.observability.profile",
+    )
+    hooks = _parse_hooks(
+        _require_key(cfg, "hooks", "trainer.observability"),
+        path="trainer.observability.hooks",
+    )
+    interval = _parse_positive_int(
+        _require_key(cfg, "interval", "trainer.observability"),
+        "trainer.observability.interval",
     )
 
-    artifacts = dict(cfg.get("artifacts") or {})
-    _validate_keys(
-        artifacts,
-        {
-            "save_eval_samples_to_disk",
-            "num_eval_samples",
-        },
-        "trainer.observability.artifacts",
+    diagnostics_cfg = _to_plain_dict(
+        _require_key(cfg, "diagnostics", "trainer.observability"),
+        path="trainer.observability.diagnostics",
     )
+    artifacts_cfg = _to_plain_dict(
+        _require_key(cfg, "artifacts", "trainer.observability"),
+        path="trainer.observability.artifacts",
+    )
+
+    diagnostics = _parse_generator_diagnostics(diagnostics_cfg)
+    artifacts = _parse_generator_artifacts(artifacts_cfg)
 
     return GeneratorObservability(
         profile=profile,

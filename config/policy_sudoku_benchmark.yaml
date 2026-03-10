@@ -10,7 +10,7 @@ trainer:
   evaluation:
     interval: 0
   observability:
-    hooks: [rollout_timing]
+    mode: metrics
     rollout_timing:
       interval: 1
   checkpoint:
