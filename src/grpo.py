@@ -39,6 +39,26 @@ def _timed_call(
     return out
 
 
+def _ensure_finite_tensor(
+    value: Optional[Tensor],
+    name: str,
+    *,
+    step: Optional[int] = None,
+) -> None:
+    if not torch.is_tensor(value):
+        return
+    finite = torch.isfinite(value)
+    if bool(finite.all()):
+        return
+    bad = int((~finite).sum().item())
+    total = int(value.numel())
+    step_info = f" at step {step}" if step is not None else ""
+    raise FloatingPointError(
+        f"GRPO rollout encountered non-finite tensor '{name}'{step_info} "
+        f"(bad={bad}/{total})."
+    )
+
+
 def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> Tensor:
     """
     Keep planner input valid when some samples are already done.
@@ -336,6 +356,7 @@ def collect_episode(
                     history_idx,
                     policy_mask,
                     condition,
+                    history_mask=history_mask,
                     cache=policy_cache,
                 ),
                 device=device,
@@ -347,6 +368,8 @@ def collect_episode(
             dist = policy_out[0]
         else:
             dist = policy_out
+        if hasattr(dist, "logits"):
+            _ensure_finite_tensor(getattr(dist, "logits"), "policy_logits", step=t)
         action = _timed_call(
             lambda: dist.sample(),
             device=device,
@@ -359,6 +382,7 @@ def collect_episode(
             stats=timing_stats,
             key="rollout/policy_log_prob",
         )  # (B,)
+        _ensure_finite_tensor(log_prob, "policy_log_prob", step=t)
 
         with generator_context_factory():
             next_state, reward, done, _ = _timed_call(
@@ -373,6 +397,7 @@ def collect_episode(
                 stats=timing_stats,
                 key="rollout/env_step_total",
             )
+        _ensure_finite_tensor(reward, "env_reward", step=t)
         step_log_prob_sample_var = next_state.get("log_prob_sample_var")
         if (not minimal_trajectory) and step_log_prob_sample_var is not None:
             log_prob_sample_vars.append(step_log_prob_sample_var.detach())
@@ -614,6 +639,7 @@ def grpo_update(
     history_masks_list: List[Tensor] = []
     conditions_steps = None
     init_kv_cache = None
+    seq_start_per_sample: Optional[Tensor] = None
     if hasattr(base_policy, "sequence_logits"):
         history_full = trajectory.get("history_full")
         history_idx_full = trajectory.get("history_idx_full")
@@ -626,6 +652,23 @@ def grpo_update(
         history_mask_full = trajectory.get("history_mask_full")
         if history_mask_full is not None:
             history_mask_full = history_mask_full.to(device=device)
+        start_t_per_sample = trajectory.get("start_t_per_sample")
+        if torch.is_tensor(start_t_per_sample):
+            if start_t_per_sample.shape[0] != batch_size:
+                raise ValueError(
+                    "Trajectory start_t_per_sample batch size does not match actions."
+                )
+            seq_start_per_sample = start_t_per_sample.to(
+                device=device, dtype=torch.long
+            )
+        else:
+            start_t = int(trajectory.get("start_t", 0))
+            seq_start_per_sample = torch.full(
+                (batch_size,),
+                start_t,
+                device=device,
+                dtype=torch.long,
+            )
     else:
         histories = trajectory.get("histories")
         history_idx_steps = trajectory.get("history_idx")
@@ -657,15 +700,50 @@ def grpo_update(
                 ) from exc
             if logits_seq.ndim not in {3, 4}:
                 raise ValueError("sequence_logits must return (B, T, N) or (B, T, K, N) logits.")
-            if logits_seq.shape[1] < T:
-                raise ValueError(
-                    "Sequence logits shorter than action sequence; check history length."
-                )
-            if logits_seq.shape[1] > T:
-                logits_seq = logits_seq[:, -T:]
+            if seq_start_per_sample is None:
+                if logits_seq.shape[1] < T:
+                    raise ValueError(
+                        "Sequence logits shorter than action sequence; check history length."
+                    )
+                if logits_seq.shape[1] > T:
+                    logits_seq = logits_seq[:, -T:]
+                if logits_seq.ndim == 3:
+                    return logits_seq.transpose(0, 1)  # (T, B, N)
+                return logits_seq.permute(1, 0, 2, 3)  # (T, B, K, N)
+
+            # Align per-step logits using each sample's rollout start offset.
+            seq_len = logits_seq.shape[1]
+            if seq_len <= 0:
+                raise ValueError("sequence_logits returned an empty sequence.")
+            step_offsets = torch.arange(
+                T, device=device, dtype=torch.long
+            ).unsqueeze(0)
+            gather_idx = seq_start_per_sample.unsqueeze(1) + step_offsets
+            valid_idx = (gather_idx >= 0) & (gather_idx < seq_len)
+            gather_idx = gather_idx.clamp(min=0, max=seq_len - 1)
             if logits_seq.ndim == 3:
-                return logits_seq.transpose(0, 1)  # (T, B, N)
-            return logits_seq.permute(1, 0, 2, 3)  # (T, B, K, N)
+                gather_index = gather_idx.unsqueeze(-1).expand(
+                    -1, -1, logits_seq.shape[-1]
+                )
+                aligned = torch.gather(logits_seq, 1, gather_index)
+                if not bool(valid_idx.all()):
+                    aligned = torch.where(
+                        valid_idx.unsqueeze(-1),
+                        aligned,
+                        torch.zeros_like(aligned),
+                    )
+                return aligned.transpose(0, 1)  # (T, B, N)
+            gather_index = gather_idx.unsqueeze(-1).unsqueeze(-1).expand(
+                -1, -1, logits_seq.shape[2], logits_seq.shape[3]
+            )
+            aligned = torch.gather(logits_seq, 1, gather_index)
+            if not bool(valid_idx.all()):
+                aligned = torch.where(
+                    valid_idx.unsqueeze(-1).unsqueeze(-1),
+                    aligned,
+                    torch.zeros_like(aligned),
+                )
+            return aligned.permute(1, 0, 2, 3)  # (T, B, K, N)
 
         cache = init_kv_cache() if callable(init_kv_cache) else None
         logits_steps: List[Tensor] = []
@@ -771,6 +849,7 @@ def grpo_update(
         with context_factory():
             logits = compute_logits()
         logits = logits.float()
+        _ensure_finite_tensor(logits, "policy_update_logits", step=step_idx)
         if logits.shape[0] != candidate_masks.shape[0]:
             raise ValueError("Candidate masks do not align with sequence logits.")
 
@@ -799,6 +878,7 @@ def grpo_update(
             entropy_norm = entropy_all / norm
             entropy_mask = active_mask & (n_valid > 1)
             logprob = logprob_all[active_mask_flat]
+        _ensure_finite_tensor(logprob, "policy_update_logprob", step=step_idx)
 
         policy_loss = -(logprob * adv).mean()
         if entropy_mask.any():
@@ -811,6 +891,7 @@ def grpo_update(
             )
 
         loss = policy_loss - ent_coef * entropy_raw
+        _ensure_finite_tensor(loss, "policy_update_loss", step=step_idx)
 
         optimiser.zero_grad(set_to_none=True)
         loss.backward()
