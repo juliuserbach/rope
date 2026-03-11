@@ -18,7 +18,7 @@ import einops
 from einops.layers.torch import Rearrange
 from torch.distributions.categorical import Categorical
 from typing import Any, List, Optional, Tuple
-from x_transformers.attend import Intermediates
+from src.torch_transformer import Intermediates
 from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
 
@@ -446,6 +446,7 @@ class CausalOrderPlannerCache:
     layer_states: List[CausalSelfAttentionCache]
     key_padding_mask: Optional[torch.Tensor] = None  # True for padded positions.
     cached_len: int = 0
+    cached_valid_lens: Optional[torch.Tensor] = None
     last_hidden: Optional[torch.Tensor] = None
 
     def clone(self) -> "CausalOrderPlannerCache":
@@ -459,6 +460,9 @@ class CausalOrderPlannerCache:
             ],
             key_padding_mask=self.key_padding_mask.clone() if self.key_padding_mask is not None else None,
             cached_len=int(self.cached_len),
+            cached_valid_lens=(
+                self.cached_valid_lens.clone() if self.cached_valid_lens is not None else None
+            ),
             last_hidden=self.last_hidden.clone() if self.last_hidden is not None else None,
         )
     
@@ -952,6 +956,18 @@ class CausalOrderPlanner(nn.Module):
         effective_mask[batch_idx[enable_last], last_patch[enable_last]] = True
         return effective_mask
 
+    @staticmethod
+    def _last_valid_indices(token_mask: torch.Tensor) -> torch.Tensor:
+        if token_mask.ndim != 2:
+            raise ValueError("token_mask must have shape (B, L).")
+        if token_mask.shape[1] == 0:
+            return torch.zeros(token_mask.shape[0], device=token_mask.device, dtype=torch.long)
+        pos = torch.arange(token_mask.shape[1], device=token_mask.device, dtype=torch.long).unsqueeze(0)
+        pos = pos.expand(token_mask.shape[0], -1)
+        masked_pos = torch.where(token_mask, pos, torch.full_like(pos, -1))
+        last_idx = masked_pos.max(dim=1).values
+        return last_idx.clamp_min(0)
+
     def forward(
         self,
         history: torch.Tensor,
@@ -996,6 +1012,7 @@ class CausalOrderPlanner(nn.Module):
             cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
             cache.key_padding_mask = None
             cache.cached_len = 0
+            cache.cached_valid_lens = None
             cache.last_hidden = None
             cache = None
 
@@ -1050,8 +1067,7 @@ class CausalOrderPlanner(nn.Module):
                 if return_attn and attn_records is not None:
                     attn_records.append(attn)
 
-            token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
-            last_indices = (token_lengths - 1).long()
+            last_indices = self._last_valid_indices(token_mask_cat)
             batch_idx = torch.arange(B, device=device)
             last_hidden = x[batch_idx, last_indices]
         else:
@@ -1060,6 +1076,17 @@ class CausalOrderPlanner(nn.Module):
             if cached_len > total_len:
                 raise ValueError("CausalOrderPlanner cache length exceeds token length.")
             key_padding_mask = ~token_mask_cat
+            valid_lens = token_mask_cat.to(dtype=torch.long).sum(dim=1)
+            if cache.cached_valid_lens is not None:
+                if cache.cached_valid_lens.shape != valid_lens.shape:
+                    raise ValueError("CausalOrderPlanner cache valid-length tensor shape mismatch.")
+                decreased = valid_lens < cache.cached_valid_lens
+                if bool(decreased.any()):
+                    bad_rows = decreased.nonzero(as_tuple=False).flatten().tolist()
+                    raise ValueError(
+                        "CausalOrderPlanner cache valid length decreased; append-only cache was violated "
+                        f"(bad_rows={bad_rows})."
+                    )
             if cached_len == 0:
                 attn_mask = self._build_causal_mask(total_len, device=device)
                 x = tokens_cat
@@ -1071,13 +1098,13 @@ class CausalOrderPlanner(nn.Module):
                         return_attn=False,
                         cache=layer_cache,
                     )
-                token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
-                last_indices = (token_lengths - 1).long()
+                last_indices = self._last_valid_indices(token_mask_cat)
                 batch_idx = torch.arange(B, device=device)
                 last_hidden = x[batch_idx, last_indices]
                 cache.last_hidden = last_hidden
                 cache.cached_len = total_len
                 cache.key_padding_mask = key_padding_mask
+                cache.cached_valid_lens = valid_lens
             else:
                 delta = total_len - cached_len
                 if delta == 0:
@@ -1085,6 +1112,7 @@ class CausalOrderPlanner(nn.Module):
                         cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
                         cache.key_padding_mask = None
                         cache.cached_len = 0
+                        cache.cached_valid_lens = None
                         cache.last_hidden = None
                         return self.forward(
                             history,
@@ -1094,6 +1122,12 @@ class CausalOrderPlanner(nn.Module):
                             history_mask=history_mask,
                             cache=None,
                             return_attn=False,
+                        )
+                    if cache.cached_valid_lens is not None and bool(
+                        (valid_lens != cache.cached_valid_lens).any()
+                    ):
+                        raise ValueError(
+                            "CausalOrderPlanner cache valid lengths changed without appending tokens."
                         )
                     last_hidden = cache.last_hidden
                 else:
@@ -1117,6 +1151,7 @@ class CausalOrderPlanner(nn.Module):
                         cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
                         cache.key_padding_mask = None
                         cache.cached_len = 0
+                        cache.cached_valid_lens = None
                         cache.last_hidden = None
                         return self.forward(
                             history,
@@ -1127,11 +1162,20 @@ class CausalOrderPlanner(nn.Module):
                             cache=None,
                             return_attn=False,
                         )
-                    update_mask = new_token_mask[:, -1].to(torch.bool)
-                    if update_mask.any():
+                    update_mask = new_token_mask.any(dim=1)
+                    if bool(update_mask.any()):
+                        rel_pos = torch.arange(delta, device=device, dtype=torch.long).unsqueeze(0)
+                        rel_pos = rel_pos.expand(B, -1)
+                        rel_last = torch.where(
+                            new_token_mask,
+                            rel_pos,
+                            torch.full_like(rel_pos, -1),
+                        ).max(dim=1).values.clamp_min(0)
+                        batch_idx = torch.arange(B, device=device)
+                        candidate_hidden = x[batch_idx, rel_last]
                         last_hidden = torch.where(
                             update_mask.unsqueeze(-1),
-                            x[:, -1, :],
+                            candidate_hidden,
                             cache.last_hidden,
                         )
                     else:
@@ -1139,6 +1183,7 @@ class CausalOrderPlanner(nn.Module):
                     cache.last_hidden = last_hidden
                     cache.cached_len = total_len
                     cache.key_padding_mask = key_padding_mask
+                    cache.cached_valid_lens = valid_lens
 
         effective_candidate_mask = self._effective_candidate_mask(
             candidate_mask=candidate_mask,

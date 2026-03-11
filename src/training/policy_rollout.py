@@ -110,17 +110,6 @@ def ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> T
     return safe_mask
 
 
-def prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
-    """Return per-row mask for prefix-packed history rows."""
-    if history_mask is None:
-        return None
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
-        return torch.ones(mask_bool.shape[0], device=mask_bool.device, dtype=torch.bool)
-    non_prefix = ((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any(dim=1)
-    return ~non_prefix
-
-
 @contextmanager
 def swap_env_generator(env: Environment, generator: nn.Module) -> Iterator[None]:
     original = env.generator

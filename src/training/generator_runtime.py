@@ -22,7 +22,6 @@ from tqdm import tqdm
 import wandb
 from hydra.utils import instantiate, to_absolute_path
 
-from x_transformers.attend import Intermediates
 from ema_pytorch import EMA
 
 from src.model_factory import build_generator_from_cfg, inject_generator_defaults, resolve_model_meta

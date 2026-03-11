@@ -24,25 +24,6 @@ def _require_mapping(mapping: Any, key: str, path: str) -> Any:
     return value
 
 
-def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
-    if history_mask is None:
-        return False
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
-        return False
-    return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
-
-
-def _has_non_uniform_history_lengths(history_mask: Optional[torch.Tensor]) -> bool:
-    if history_mask is None:
-        return False
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[0] <= 1:
-        return False
-    lengths = mask_bool.sum(dim=1)
-    return not bool((lengths == lengths[0]).all().item())
-
-
 def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
     if stats is None:
         return
@@ -575,20 +556,6 @@ class Environment():
         if fast_rollout:
             # Fast rollout does not call the generator decoder, so skip cache checks.
             active_kv_cache = None
-        elif active_kv_cache is not None:
-            if _has_non_prefix_history_mask(history_mask):
-                group_id = state.get("rollout_group_id", -1)
-                raise ValueError(
-                    f"Non-prefix history mask with active KV cache at step {t} "
-                    f"(group_id={group_id})."
-                )
-            elif _has_non_uniform_history_lengths(history_mask):
-                lengths = history_mask.to(torch.bool).sum(dim=1).tolist()
-                group_id = state.get("rollout_group_id", -1)
-                raise ValueError(
-                    f"Non-uniform history lengths with active KV cache at step {t} "
-                    f"(group_id={group_id}, lengths={lengths})."
-                )
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)

@@ -7,7 +7,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
-from omegaconf import DictConfig
 from torch import Tensor, nn
 
 from src.env import Environment
@@ -79,18 +78,74 @@ def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> 
     return safe_mask
 
 
-def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
+def _assert_monotonic_cached_history(
+    history_idx: Tensor,
+    history_mask: Optional[Tensor],
+    *,
+    prev_history_idx: Optional[Tensor],
+    prev_history_mask: Optional[Tensor],
+    step: int,
+    group_id: int,
+    cache_name: str,
+) -> tuple[Tensor, Tensor]:
     """
-    Return per-row bool mask indicating whether valid entries are prefix-packed
-    (no 0->1 transitions).
+    Enforce append-only cache semantics for cached rollouts.
+    Existing positions may not be rewritten, and valid counts may not decrease.
     """
     if history_mask is None:
-        return None
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
-        return torch.ones(mask_bool.shape[0], device=mask_bool.device, dtype=torch.bool)
-    non_prefix = ((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any(dim=1)
-    return ~non_prefix
+        mask_bool = history_idx >= 0
+    else:
+        mask_bool = history_mask.to(torch.bool)
+    if mask_bool.shape != history_idx.shape:
+        raise ValueError(
+            f"history_idx/history_mask shape mismatch for cached {cache_name} forward at step {step} "
+            f"(group_id={group_id}, idx_shape={tuple(history_idx.shape)}, mask_shape={tuple(mask_bool.shape)})."
+        )
+    if prev_history_idx is None or prev_history_mask is None:
+        return history_idx.detach(), mask_bool.detach()
+    if prev_history_idx.shape[0] != history_idx.shape[0]:
+        raise ValueError(
+            f"Batch size changed for cached {cache_name} forward at step {step} "
+            f"(group_id={group_id}, prev_batch={prev_history_idx.shape[0]}, batch={history_idx.shape[0]})."
+        )
+    prev_len = prev_history_idx.shape[1]
+    cur_len = history_idx.shape[1]
+    if cur_len < prev_len:
+        raise ValueError(
+            f"History length decreased for cached {cache_name} forward at step {step} "
+            f"(group_id={group_id}, prev_len={prev_len}, len={cur_len})."
+        )
+
+    cur_idx_prefix = history_idx[:, :prev_len]
+    cur_mask_prefix = mask_bool[:, :prev_len]
+    mask_changed = cur_mask_prefix != prev_history_mask
+    bad_mask_rows = mask_changed.any(dim=1)
+    if bool(bad_mask_rows.any()):
+        bad_rows = bad_mask_rows.nonzero(as_tuple=False).flatten().tolist()
+        raise ValueError(
+            f"History mask rewrites cached {cache_name} entries at step {step} "
+            f"(group_id={group_id}, bad_rows={bad_rows})."
+        )
+
+    idx_changed_on_valid = prev_history_mask & (cur_idx_prefix != prev_history_idx)
+    bad_idx_rows = idx_changed_on_valid.any(dim=1)
+    if bool(bad_idx_rows.any()):
+        bad_rows = bad_idx_rows.nonzero(as_tuple=False).flatten().tolist()
+        raise ValueError(
+            f"History index rewrites cached {cache_name} entries at step {step} "
+            f"(group_id={group_id}, bad_rows={bad_rows})."
+        )
+
+    prev_valid_counts = prev_history_mask.sum(dim=1)
+    cur_valid_counts = mask_bool.sum(dim=1)
+    decreased = cur_valid_counts < prev_valid_counts
+    if bool(decreased.any()):
+        bad_rows = decreased.nonzero(as_tuple=False).flatten().tolist()
+        raise ValueError(
+            f"Valid-history count decreased for cached {cache_name} forward at step {step} "
+            f"(group_id={group_id}, bad_rows={bad_rows})."
+        )
+    return history_idx.detach(), mask_bool.detach()
 
 
 def compute_group_advantages(
@@ -169,104 +224,15 @@ def collect_episode(
     minimal_trajectory: bool = False,
 ) -> Dict[str, Any]:
 
-    def _assert_cached_group_history(
-        history_mask: Optional[Tensor],
-        *,
-        step: int,
-        group_id: int,
-        cache_name: str,
-    ) -> None:
-        prefix_rows = _prefix_history_rows(history_mask)
-        if prefix_rows is not None and not bool(prefix_rows.all()):
-            bad_rows = (~prefix_rows).nonzero(as_tuple=False).flatten().tolist()
-            raise ValueError(
-                f"Non-prefix history mask for cached {cache_name} forward at step {step} "
-                f"(group_id={group_id}, bad_rows={bad_rows})."
-            )
-        if history_mask is None:
-            return
-        lengths = history_mask.to(torch.bool).sum(dim=1)
-        if lengths.numel() > 1 and not bool((lengths == lengths[0]).all().item()):
-            raise ValueError(
-                f"Non-uniform history lengths for cached {cache_name} forward at step {step} "
-                f"(group_id={group_id}, lengths={lengths.tolist()})."
-            )
-
-    def _slice_group_state(full_state: Dict[str, Any], start: int, end: int, group_id: int) -> Dict[str, Any]:
-        def _slice(value: Any) -> Any:
-            if not torch.is_tensor(value):
-                return value
-            return value[start:end]
-
-        history_mask = full_state.get("history_mask")
-        history = full_state["history"][start:end].detach().clone()
-        history_latent = full_state["history_latent"][start:end].detach().clone()
-        history_idx = full_state["history_idx"][start:end].detach().clone()
-        history_mask_group = (
-            history_mask[start:end].detach().clone()
-            if torch.is_tensor(history_mask)
-            else history_mask
-        )
-        if torch.is_tensor(history_mask_group):
-            # Trim away global batch padding introduced by env.reset(max_prefill over
-            # the whole batch). Each group rollout must start from its own local
-            # prefix length so cache appends remain prefix-packed.
-            local_lengths = history_mask_group.to(torch.bool).sum(dim=1)
-            local_prefix_len = int(local_lengths.max().item()) if local_lengths.numel() else 0
-            history = history[:, :local_prefix_len]
-            history_latent = history_latent[:, :local_prefix_len]
-            history_idx = history_idx[:, :local_prefix_len]
-            history_mask_group = history_mask_group[:, :local_prefix_len]
-        sliced = {
-            "mask": full_state["mask"][start:end].detach().clone(),
-            "gt_image": full_state["gt_image"][start:end].detach().clone(),
-            "gt": full_state["gt"][start:end].detach().clone(),
-            "gt_patches": full_state["gt_patches"][start:end],
-            "condition": _slice(full_state.get("condition")),
-            "gt_digits": _slice(full_state.get("gt_digits")),
-            "given_mask": _slice(full_state.get("given_mask")),
-            "given_ratio": _slice(full_state.get("given_ratio")),
-            "history": history,
-            "history_latent": history_latent,
-            "history_idx": history_idx,
-            "history_mask": history_mask_group,
-            "kv_cache": env.generator.init_kv_cache(),
-            "solution_set": _slice(full_state.get("solution_set")),
-            "solution_mask": _slice(full_state.get("solution_mask")),
-            "valid": _slice(full_state.get("valid")),
-            "done_mask": _slice(full_state.get("done_mask")),
-            "accumulated_log_probs": _slice(full_state.get("accumulated_log_probs")),
-            "log_prob_per_patch": _slice(full_state.get("log_prob_per_patch")),
-            "log_prob_noise_by_index": (
-                full_state["log_prob_noise_by_index"][:, start:end]
-                if torch.is_tensor(full_state.get("log_prob_noise_by_index"))
-                else None
-            ),
-            "final_l1": (
-                _slice(full_state.get("final_l1"))
-                if torch.is_tensor(full_state.get("final_l1"))
-                else full_state.get("final_l1")
-            ),
-            "rollout_group_id": group_id,
-        }
-        for key, value in full_state.items():
-            if key in sliced:
-                continue
-            if torch.is_tensor(value):
-                if value.ndim >= 1 and value.shape[0] == full_state["mask"].shape[0]:
-                    sliced[key] = value[start:end]
-                    continue
-                if value.ndim >= 2 and value.shape[1] == full_state["mask"].shape[0]:
-                    sliced[key] = value[:, start:end]
-                    continue
-            sliced[key] = value
-        return sliced
-
     def _collect_group(group_state: Dict[str, Any], *, group_id: int) -> Dict[str, Any]:
         policy_cache = None
         init_cache = getattr(policy, "init_kv_cache", None)
         if callable(init_cache):
             policy_cache = init_cache()
+        policy_prev_history_idx: Tensor | None = None
+        policy_prev_history_mask: Tensor | None = None
+        generator_prev_history_idx: Tensor | None = None
+        generator_prev_history_mask: Tensor | None = None
         policy_context_factory = policy_amp_context or nullcontext
         generator_context_factory = generator_amp_context or nullcontext
 
@@ -327,15 +293,21 @@ def collect_episode(
                 )
             policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
             if policy_cache is not None:
-                _assert_cached_group_history(
+                policy_prev_history_idx, policy_prev_history_mask = _assert_monotonic_cached_history(
+                    history_idx,
                     history_mask,
+                    prev_history_idx=policy_prev_history_idx,
+                    prev_history_mask=policy_prev_history_mask,
                     step=t,
                     group_id=group_id,
                     cache_name="policy",
                 )
             if state_local.get("kv_cache") is not None:
-                _assert_cached_group_history(
+                generator_prev_history_idx, generator_prev_history_mask = _assert_monotonic_cached_history(
+                    history_idx,
                     history_mask,
+                    prev_history_idx=generator_prev_history_idx,
+                    prev_history_mask=generator_prev_history_mask,
                     step=t,
                     group_id=group_id,
                     cache_name="generator",
@@ -343,14 +315,14 @@ def collect_episode(
 
             if not minimal_trajectory:
                 if store_step_states:
-                    histories.append(history.detach().clone())
-                    history_indices.append(history_idx.detach().clone())
+                    histories.append(history.detach())
+                    history_indices.append(history_idx.detach())
                 masks.append(mask.detach().clone())
-                active_masks.append(active_mask.detach().clone())
+                active_masks.append(active_mask.detach())
                 if store_step_states and history_mask is not None:
-                    history_masks.append(history_mask.detach().clone())
+                    history_masks.append(history_mask.detach())
                 if store_step_states and condition is not None:
-                    conditions.append(condition.detach().clone())
+                    conditions.append(condition.detach())
 
             with policy_context_factory():
                 policy_out = _timed_call(
@@ -417,30 +389,30 @@ def collect_episode(
         traj_local: Dict[str, Any] = {
             "state_final": state_local,
             "start_t": start_t_local,
-            "start_t_per_sample": start_t_per_sample_local.detach().clone(),
-            "given_ratio": state_local["given_ratio"].detach().clone(),
-            "history_full": state_local["history"].detach().clone(),
-            "history_idx_full": state_local["history_idx"].detach().clone(),
+            "start_t_per_sample": start_t_per_sample_local.detach(),
+            "given_ratio": state_local["given_ratio"].detach(),
+            "history_full": state_local["history"].detach(),
+            "history_idx_full": state_local["history_idx"].detach(),
             "history_mask_full": (
-                state_local["history_mask"].detach().clone()
+                state_local["history_mask"].detach()
                 if state_local.get("history_mask") is not None
                 else None
             ),
-            "mask_full": state_local["mask"].detach().clone(),
+            "mask_full": state_local["mask"].detach(),
             "condition": (
-                state_local["condition"].detach().clone()
+                state_local["condition"].detach()
                 if state_local.get("condition") is not None
                 else None
             ),
         }
         if not minimal_trajectory:
-            traj_local["final_valid"] = state_local["valid"].detach().clone()
+            traj_local["final_valid"] = state_local["valid"].detach()
             final_l1 = state_local.get("final_l1")
             if final_l1 is not None:
-                traj_local["final_l1"] = final_l1.detach().clone()
+                traj_local["final_l1"] = final_l1.detach()
             accum = state_local.get("accumulated_log_probs")
             if accum is not None:
-                traj_local["accumulated_log_probs"] = accum.detach().clone()
+                traj_local["accumulated_log_probs"] = accum.detach()
             if timing_stats is not None:
                 traj_local["timing"] = timing_stats
 
@@ -477,55 +449,57 @@ def collect_episode(
         pad = torch.full(pad_shape, pad_value, device=tensor.device, dtype=tensor.dtype)
         return torch.cat([tensor, pad], dim=1)
 
-    full_state = env.reset(given_ratio=given_ratio, group_size=group_size)
+    if group_size <= 0:
+        group_size = 1
+
+    # Ragged KV cache path: keep a single rollout batch and rely on per-row
+    # history masks instead of splitting by base sample.
+    init_source = env.reset(given_ratio=given_ratio, group_size=group_size)
+    init_source["rollout_group_id"] = 0
     if minimal_trajectory:
         init_state = {
-            "gt_patches": full_state["gt_patches"],
+            "gt_patches": init_source["gt_patches"],
         }
     else:
         init_state = {
-            "history": full_state["history"].detach().clone(),
-            "history_latent": full_state["history_latent"].detach().clone(),
-            "history_idx": full_state["history_idx"].detach().clone(),
+            "history": init_source["history"].detach(),
+            "history_latent": init_source["history_latent"].detach(),
+            "history_idx": init_source["history_idx"].detach(),
             "history_mask": (
-                full_state["history_mask"].detach().clone()
-                if full_state.get("history_mask") is not None
+                init_source["history_mask"].detach()
+                if init_source.get("history_mask") is not None
                 else None
             ),
-            "mask": full_state["mask"].detach().clone(),
+            "mask": init_source["mask"].detach(),
             "condition": (
-                full_state["condition"].detach().clone()
-                if full_state.get("condition") is not None
+                init_source["condition"].detach()
+                if init_source.get("condition") is not None
                 else None
             ),
-            "gt_patches": full_state["gt_patches"],
-            "gt_image": full_state["gt_image"].detach().clone(),
+            "gt_patches": init_source["gt_patches"],
+            "gt_image": init_source["gt_image"].detach(),
             "gt": (
-                full_state["gt"].detach().clone()
-                if full_state.get("gt") is not None and torch.is_tensor(full_state.get("gt"))
-                else full_state["gt_image"].detach().clone()
+                init_source["gt"].detach()
+                if init_source.get("gt") is not None and torch.is_tensor(init_source.get("gt"))
+                else init_source["gt_image"].detach()
             ),
-            "gt_digits": full_state.get("gt_digits"),
-            "given_mask": full_state.get("given_mask"),
-            "given_ratio": full_state.get("given_ratio"),
-            "valid": full_state.get("valid"),
-            "done_mask": full_state.get("done_mask"),
+            "gt_digits": init_source.get("gt_digits"),
+            "given_mask": init_source.get("given_mask"),
+            "given_ratio": init_source.get("given_ratio"),
+            "valid": init_source.get("valid"),
+            "done_mask": init_source.get("done_mask"),
             "log_prob_per_patch": (
-                full_state["log_prob_per_patch"].detach().clone()
-                if full_state.get("log_prob_per_patch") is not None
+                init_source["log_prob_per_patch"].detach()
+                if init_source.get("log_prob_per_patch") is not None
                 else None
             ),
-            "log_prob_noise_by_index": full_state.get("log_prob_noise_by_index"),
+            "log_prob_noise_by_index": init_source.get("log_prob_noise_by_index"),
         }
 
-    batch_size = int(full_state["mask"].shape[0])
-    if group_size <= 0:
-        group_size = batch_size
-    group_trajs: List[Dict[str, Any]] = []
-    for group_id, start in enumerate(range(0, batch_size, group_size)):
-        end = min(start + group_size, batch_size)
-        group_state = _slice_group_state(full_state, start, end, group_id)
-        group_trajs.append(_collect_group(group_state, group_id=group_id))
+    batch_size = int(init_source["mask"].shape[0])
+    group_trajs: List[Dict[str, Any]] = [
+        _collect_group(init_source, group_id=0),
+    ]
 
     trajectory: Dict[str, Any] = {"init_state": init_state}
     trajectory["given_ratio"] = torch.cat([g["given_ratio"] for g in group_trajs], dim=0)
@@ -841,7 +815,7 @@ def grpo_update(
     optimiser: torch.optim.Optimizer,
     trajectory: Dict[str, Any],
     advantages: Tensor,
-    grpo_cfg: DictConfig,
+    grpo_cfg: Any,
     dim_patch: int,
     *,
     policy_amp_context: Callable[[], Any] | None = None,

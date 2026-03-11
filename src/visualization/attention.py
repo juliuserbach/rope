@@ -9,7 +9,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
 import torch
-from x_transformers.attend import Intermediates
+from src.torch_transformer import Intermediates
 
 
 def average_attention_maps(

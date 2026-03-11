@@ -14,6 +14,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 import torch.distributed as torch_dist
+from tqdm.auto import tqdm
 import wandb
 
 from src.model_factory import build_generator_from_cfg, resolve_model_meta
@@ -422,8 +423,8 @@ def run_policy_training(
     thinking_mode = str(getattr(policy, "thinking_mode", "none")).strip().lower()
     if thinking_mode != "none":
         raise ValueError(
-            "Policy training requires policy.thinking_mode='none' for strict "
-            "uniform-length cached group rollouts."
+            "Policy training currently requires policy.thinking_mode='none' because "
+            "cached rollout mode enforces append-only history updates."
         )
     policy_base = policy
     policy_ema_decay = float(_require_key(cfg.trainer, "policy_ema_decay", "trainer"))
@@ -783,7 +784,24 @@ def run_policy_training(
     policy_module = policy.module if hasattr(policy, "module") else policy
     policy_has_sequence_logits = hasattr(policy_module, "sequence_logits")
 
-    for update_idx in range(start_update, total_updates + 1):
+    progress_bar = None
+    update_iter: Iterator[int]
+    if is_rank0(rank):
+        total_progress_steps = max(0, total_updates - start_update + 1)
+        progress_bar = tqdm(
+            range(start_update, total_updates + 1),
+            total=total_progress_steps,
+            desc="policy-train",
+            unit="upd",
+            dynamic_ncols=True,
+            mininterval=0.5,
+            smoothing=0.1,
+        )
+        update_iter = progress_bar
+    else:
+        update_iter = iter(range(start_update, total_updates + 1))
+
+    for update_idx in update_iter:
         if distributed and isinstance(dataloader.sampler, DistributedSampler):
             dataloader.sampler.set_epoch(update_idx)
         if (
@@ -804,6 +822,13 @@ def run_policy_training(
             base_batch_size=int(cfg.trainer.batch_size),
             device=device,
         )
+        should_collect_rollout_timing = (
+            rollout_timing_enabled
+            and (
+                update_idx % rollout_timing_interval == 0
+                or update_idx == start_update
+            )
+        )
         need_step_states = not policy_has_sequence_logits
         rollout_generator = select_model_for_eval(generator_base, ema_model)
         with swap_env_generator(env, rollout_generator):
@@ -817,7 +842,7 @@ def run_policy_training(
                     policy_amp_context=policy_amp_context,
                     generator_amp_context=generator_amp_context,
                     store_step_states=need_step_states,
-                    collect_timing=rollout_timing_enabled,
+                    collect_timing=should_collect_rollout_timing,
                 )
         if device.type == "cuda":
             toc.record()
@@ -828,12 +853,8 @@ def run_policy_training(
         rollout_timing_stats = trajectory.get("timing")
         rollout_timing_metrics: Dict[str, float] = {}
         if (
-            rollout_timing_enabled
+            should_collect_rollout_timing
             and isinstance(rollout_timing_stats, dict)
-            and (
-                update_idx % rollout_timing_interval == 0
-                or update_idx == start_update
-            )
         ):
             steps_value = float(rollout_timing_stats["rollout/steps"])
             active_rows_value = float(rollout_timing_stats["rollout/active_rows"])
@@ -1249,6 +1270,13 @@ def run_policy_training(
                 update_idx, lambda step=update_idx: build_payload(step), metrics
             )
 
+        if progress_bar is not None:
+            progress_bar.set_postfix(
+                reward=f"{episode_reward:.4f}",
+                collect_s=f"{collection_time:.3f}",
+                update_s=f"{update_time:.3f}",
+            )
+
         if eval_schedule.should_log(update_idx):
             gen_loss_str = (
                 f" generator_loss: {generator_loss_value:.4f}"
@@ -1256,7 +1284,7 @@ def run_policy_training(
                 else ""
             )
             if is_rank0(rank):
-                print(
+                status_line = (
                     f"[Update {update_idx:05d}] "
                     f"reward: {episode_reward:.4f} "
                     f"policy_loss: {stats['policy_loss']:.4f} "
@@ -1265,6 +1293,10 @@ def run_policy_training(
                     f" update_time: {update_time:.3f}s"
                     f"{gen_loss_str}"
                 )
+                if progress_bar is not None:
+                    progress_bar.write(status_line)
+                else:
+                    print(status_line)
         if qual_enabled and (update_idx % qual_interval == 0) and is_rank0(rank):
             render_labels = _resolve_qual_labels(
                 update_idx=update_idx,
@@ -1279,6 +1311,9 @@ def run_policy_training(
                 )
         last_metrics = metrics
         last_step = update_idx
+
+    if progress_bar is not None:
+        progress_bar.close()
 
     if ckpt_manager.enabled and last_step > 0 and is_rank0(rank):
         ckpt_manager.save_final(

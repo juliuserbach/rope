@@ -51,6 +51,7 @@ class _DummyEnv:
         target_steps,
         non_uniform: bool = False,
         history_mask_override: torch.Tensor | None = None,
+        log_prob_noise_num_samples: int | None = None,
     ):
         self.seq_len = 5
         self.group_size = 1
@@ -63,39 +64,75 @@ class _DummyEnv:
         self._target_steps = torch.tensor(target_steps, dtype=torch.long)
         self._non_uniform = non_uniform
         self._history_mask_override = history_mask_override
+        self._log_prob_noise_num_samples = log_prob_noise_num_samples
         self.given_ratio = torch.zeros(batch_size, dtype=torch.float32)
 
     def reset(self, given_ratio=0.0, group_size=1):
         self.group_size = int(group_size)
-        bsz = self._batch_size
-        self.given_ratio = (
-            given_ratio.clone()
+        base_bsz = self._batch_size
+        bsz = base_bsz * self.group_size
+        given_ratio_tensor = (
+            given_ratio.clone().to(dtype=torch.float32).view(-1)
             if torch.is_tensor(given_ratio)
-            else torch.zeros(bsz, dtype=torch.float32)
+            else torch.tensor([float(given_ratio)], dtype=torch.float32)
         )
-        if not torch.is_tensor(self.given_ratio):
-            self.given_ratio = torch.full((bsz,), float(given_ratio), dtype=torch.float32)
-        if self.given_ratio.numel() == 1:
-            self.given_ratio = self.given_ratio.expand(bsz).clone()
+        if given_ratio_tensor.numel() == 1:
+            given_ratio_tensor = given_ratio_tensor.expand(bsz).clone()
+        elif given_ratio_tensor.numel() == base_bsz and self.group_size > 1:
+            given_ratio_tensor = given_ratio_tensor.repeat_interleave(self.group_size)
+        elif given_ratio_tensor.numel() != bsz:
+            raise ValueError(
+                f"given_ratio must have {base_bsz} or {bsz} values for this test env."
+            )
+        self.given_ratio = given_ratio_tensor
         if self._history_mask_override is not None:
             history_mask = self._history_mask_override.clone().to(torch.bool)
-            if history_mask.ndim != 2 or history_mask.shape[0] != bsz:
+            if history_mask.ndim != 2:
                 raise ValueError("history_mask_override must have shape (batch_size, K).")
+            if history_mask.shape[0] == base_bsz and self.group_size > 1:
+                history_mask = history_mask.repeat_interleave(self.group_size, dim=0)
+            elif history_mask.shape[0] != bsz:
+                raise ValueError(
+                    "history_mask_override must match base batch or expanded batch size."
+                )
             k = history_mask.shape[1]
             history = torch.zeros(bsz, k, 4)
             history_idx = torch.zeros(bsz, k, dtype=torch.long).masked_fill(
                 ~history_mask, -1
             )
         elif self._non_uniform:
-            history_mask = torch.tensor(
+            history_mask_base = torch.tensor(
                 [[True, False], [True, True]], dtype=torch.bool
             )
+            history_idx_base = torch.tensor([[0, -1], [0, 1]], dtype=torch.long)
+            if history_mask_base.shape[0] != base_bsz:
+                raise ValueError("non_uniform test fixture requires batch_size=2.")
+            if self.group_size > 1:
+                history_mask = history_mask_base.repeat_interleave(self.group_size, dim=0)
+                history_idx = history_idx_base.repeat_interleave(self.group_size, dim=0)
+            else:
+                history_mask = history_mask_base
+                history_idx = history_idx_base
             history = torch.zeros(bsz, 2, 4)
-            history_idx = torch.tensor([[0, -1], [0, 1]], dtype=torch.long)
         else:
             history_mask = torch.ones(bsz, 1, dtype=torch.bool)
             history = torch.zeros(bsz, 1, 4)
             history_idx = torch.zeros(bsz, 1, dtype=torch.long)
+        log_prob_noise_by_index = None
+        if self._log_prob_noise_num_samples is not None:
+            log_prob_noise_by_index = torch.randn(
+                self._log_prob_noise_num_samples,
+                bsz,
+                self.seq_len,
+                self.generator.dim_patch,
+            )
+
+        target_steps = self._target_steps
+        if target_steps.numel() == base_bsz and self.group_size > 1:
+            target_steps = target_steps.repeat_interleave(self.group_size)
+        elif target_steps.numel() != bsz:
+            raise ValueError("target_steps must match base or expanded batch size.")
+
         return {
             "mask": torch.ones(bsz, self._num_actions, dtype=torch.bool),
             "gt_image": torch.zeros(bsz, 1, 1, 1),
@@ -116,14 +153,22 @@ class _DummyEnv:
             "done_mask": torch.zeros(bsz, dtype=torch.bool),
             "accumulated_log_probs": torch.zeros(bsz),
             "log_prob_per_patch": torch.zeros(bsz, self._num_actions),
-            "log_prob_noise_by_index": None,
+            "log_prob_noise_by_index": log_prob_noise_by_index,
             "progress": torch.zeros(bsz, dtype=torch.long),
-            "target_steps": self._target_steps.clone(),
+            "target_steps": target_steps.clone(),
             "final_l1": None,
         }
 
     def step(self, state, action, t, *, fast_rollout=False, timing=None):
         del fast_rollout, timing
+        if self._log_prob_noise_num_samples is not None:
+            noise = state.get("log_prob_noise_by_index")
+            if not torch.is_tensor(noise):
+                raise ValueError("Expected log_prob_noise_by_index tensor.")
+            if noise.shape[0] != self._log_prob_noise_num_samples:
+                raise ValueError("log_prob_noise_by_index num_samples mismatch.")
+            if noise.shape[1] != state["mask"].shape[0]:
+                raise ValueError("log_prob_noise_by_index batch size mismatch.")
         done_mask = state["done_mask"].clone()
         active = ~done_mask
         progress = state["progress"].clone()
@@ -154,11 +199,47 @@ class _DummyEnv:
         return state, reward, bool(done_mask.all()), None
 
 
+class _RewritingEnv(_DummyEnv):
+    def step(self, state, action, t, *, fast_rollout=False, timing=None):
+        next_state, reward, done, extra = super().step(
+            state, action, t, fast_rollout=fast_rollout, timing=timing
+        )
+        # Illegally rewrite a previously cached valid token.
+        if next_state["history_idx"].shape[1] > 0:
+            next_state["history_idx"][:, 0] = 3
+        return next_state, reward, done, extra
+
+
 class TestGroupRollout(unittest.TestCase):
-    def test_collect_episode_raises_for_non_uniform_cached_group(self):
-        env = _DummyEnv(batch_size=2, num_actions=4, target_steps=[1, 1], non_uniform=True)
+    def test_collect_episode_allows_non_prefix_group_history(self):
+        env = _DummyEnv(
+            batch_size=2,
+            num_actions=4,
+            target_steps=[1, 1],
+            non_uniform=False,
+            history_mask_override=torch.tensor(
+                [[False, True], [True, True]], dtype=torch.bool
+            ),
+        )
         policy = _DummyPolicy(num_actions=4, cache_enabled=True)
-        with self.assertRaisesRegex(ValueError, "Non-uniform history lengths"):
+        traj = collect_episode(
+            env,
+            policy,
+            device=torch.device("cpu"),
+            given_ratio=torch.tensor([0.2, 0.2]),
+            group_size=2,
+        )
+        self.assertEqual(tuple(traj["rewards"].shape), (1, 4))
+
+    def test_collect_episode_raises_on_cached_history_rewrite(self):
+        env = _RewritingEnv(
+            batch_size=2,
+            num_actions=4,
+            target_steps=[2, 2],
+            non_uniform=False,
+        )
+        policy = _DummyPolicy(num_actions=4, cache_enabled=True)
+        with self.assertRaisesRegex(ValueError, "rewrites cached"):
             collect_episode(
                 env,
                 policy,
@@ -184,17 +265,27 @@ class TestGroupRollout(unittest.TestCase):
             group_size=2,
         )
 
-        self.assertEqual(tuple(traj["rewards"].shape), (2, 4))
-        self.assertTrue(torch.equal(traj["active"][0], torch.ones(4, dtype=torch.bool)))
+        self.assertEqual(tuple(traj["rewards"].shape), (2, 8))
+        self.assertTrue(torch.equal(traj["active"][0], torch.ones(8, dtype=torch.bool)))
         self.assertTrue(
             torch.equal(
                 traj["active"][1],
-                torch.tensor([False, False, True, True], dtype=torch.bool),
+                torch.tensor(
+                    [False, False, False, False, True, True, True, True],
+                    dtype=torch.bool,
+                ),
             )
         )
-        self.assertTrue(torch.equal(traj["given_ratio"], given_ratio))
+        self.assertTrue(
+            torch.equal(
+                traj["given_ratio"],
+                torch.tensor(
+                    [0.1, 0.1, 0.1, 0.1, 0.6, 0.6, 0.6, 0.6], dtype=torch.float32
+                ),
+            )
+        )
 
-    def test_collect_episode_trims_global_prefill_padding_per_group(self):
+    def test_collect_episode_keeps_ragged_history_masks(self):
         # Simulate env.reset padding history to a global max prefill width:
         # first group has 0 givens (all False), second group has 2 givens.
         history_mask = torch.tensor(
@@ -222,12 +313,30 @@ class TestGroupRollout(unittest.TestCase):
             group_size=2,
         )
 
-        self.assertEqual(tuple(traj["rewards"].shape), (1, 4))
+        self.assertEqual(tuple(traj["rewards"].shape), (1, 8))
         history_mask_full = traj["history_mask_full"].to(torch.bool)
         non_prefix_rows = (
             (~history_mask_full[:, :-1]) & history_mask_full[:, 1:]
         ).any(dim=1)
-        self.assertFalse(bool(non_prefix_rows.any()))
+        self.assertTrue(bool(non_prefix_rows.any()))
+        self.assertTrue(bool(history_mask_full[:, -1].all()))
+
+    def test_collect_episode_handles_noise_tensor_when_base_batch_is_one(self):
+        env = _DummyEnv(
+            batch_size=1,
+            num_actions=4,
+            target_steps=[1],
+            log_prob_noise_num_samples=1,
+        )
+        policy = _DummyPolicy(num_actions=4, cache_enabled=True)
+        traj = collect_episode(
+            env,
+            policy,
+            device=torch.device("cpu"),
+            given_ratio=torch.tensor([0.3], dtype=torch.float32),
+            group_size=3,
+        )
+        self.assertEqual(tuple(traj["rewards"].shape), (1, 3))
 
 
 if __name__ == "__main__":

@@ -40,30 +40,6 @@ def _ensure_policy_candidate_mask(mask: Tensor, done_mask: Optional[Tensor]) -> 
     return safe_mask
 
 
-def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
-    """
-    Return per-row bool mask indicating whether valid entries are prefix-packed
-    (no 0->1 transitions).
-    """
-    if history_mask is None:
-        return None
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
-        return torch.ones(mask_bool.shape[0], device=mask_bool.device, dtype=torch.bool)
-    non_prefix = ((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any(dim=1)
-    return ~non_prefix
-
-
-def _uniform_history_lengths(history_mask: Optional[Tensor]) -> bool:
-    if history_mask is None:
-        return True
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[0] <= 1:
-        return True
-    lengths = mask_bool.sum(dim=1)
-    return bool((lengths == lengths[0]).all().item())
-
-
 def evaluate_policy_metrics(
     policy: PointerPlanner,
     generator: torch.nn.Module,
@@ -412,17 +388,6 @@ def greedy_success_rate(
             policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
             condition = state.get("condition")
             history_mask = state.get("history_mask")
-            if policy_cache is not None:
-                prefix_rows = _prefix_history_rows(history_mask)
-                if prefix_rows is not None and not bool(prefix_rows.all()):
-                    raise ValueError(
-                        f"Non-prefix history mask in cached eval rollout at step {t}."
-                    )
-                if not _uniform_history_lengths(history_mask):
-                    lengths = history_mask.to(torch.bool).sum(dim=1).tolist()
-                    raise ValueError(
-                        f"Non-uniform history lengths in cached eval rollout at step {t}: {lengths}."
-                    )
 
             with policy_context_factory():
                 policy_out = policy(

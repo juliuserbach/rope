@@ -7,14 +7,7 @@ from typing import List, Optional, Tuple
 import torch
 from torch import Tensor, nn
 
-from x_transformers.attend import Intermediates
-from x_transformers.x_transformers import (
-    Attention,
-    FeedForward,
-    Encoder,
-    RotaryEmbedding,
-    ViTransformerWrapper,
-)
+from src.torch_transformer import Attention, FeedForward, Intermediates, RotaryEmbedding
 from src import diffusion_loss
 from src.vae import AutoencoderKL
 
@@ -217,21 +210,12 @@ class _DecoderBlock(nn.Module):
             attn_inputs["cache"] = cache
         return_intermediates = record_attn or need_cache
         attn_inputs["return_intermediates"] = return_intermediates
-        attend_module = getattr(self.attn, "attend", None)
-        original_flash = getattr(attend_module, "flash", False) if attend_module is not None else False
-        disable_flash = record_attn and original_flash
-        if disable_flash and attend_module is not None:
-            attend_module.flash = False
-        try:
-            attn_result = self.attn(
-                self.norm_attn(queries),
-                rotary_pos_emb=rotary_pos_emb,
-                context_rotary_pos_emb=context_rotary_pos_emb,
-                **attn_inputs,
-            )
-        finally:
-            if disable_flash and attend_module is not None:
-                attend_module.flash = original_flash
+        attn_result = self.attn(
+            self.norm_attn(queries),
+            rotary_pos_emb=rotary_pos_emb,
+            context_rotary_pos_emb=context_rotary_pos_emb,
+            **attn_inputs,
+        )
         if return_intermediates:
             attn_out, intermediates = attn_result
         else:
@@ -298,20 +282,11 @@ class _SelfAttnBlock(nn.Module):
             attn_inputs["cache"] = cache
         return_intermediates = record_attn or need_cache
         attn_inputs["return_intermediates"] = return_intermediates
-        attend_module = getattr(self.attn, "attend", None)
-        original_flash = getattr(attend_module, "flash", False) if attend_module is not None else False
-        disable_flash = record_attn and original_flash
-        if disable_flash and attend_module is not None:
-            attend_module.flash = False
-        try:
-            attn_result = self.attn(
-                self.norm_attn(x),
-                rotary_pos_emb=rotary_pos_emb,
-                **attn_inputs,
-            )
-        finally:
-            if disable_flash and attend_module is not None:
-                attend_module.flash = original_flash
+        attn_result = self.attn(
+            self.norm_attn(x),
+            rotary_pos_emb=rotary_pos_emb,
+            **attn_inputs,
+        )
         if return_intermediates:
             attn_out, intermediates = attn_result
         else:
