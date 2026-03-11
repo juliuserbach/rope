@@ -33,7 +33,7 @@ generator:
   diffloss_w: 1024
   num_sampling_steps: 100
   head:
-    # Supported: diffloss | flowmatch | meanflow (reserved, not implemented yet).
+    # Supported: diffloss | flowmatch | meanflow.
     type: diffloss
     # When true, force FP32 computation in head loss even under BF16 autocast.
     # Defaults to true for flowmatch, false for diffloss if omitted.
@@ -53,5 +53,18 @@ generator:
       enabled: false
       logvar_min: -7.0
       logvar_max: 7.0
+    # MeanFlow-only options.
+    t_r_sampler:
+      distribution: logit-normal  # logit-normal | uniform
+      ratio_r_not_equal_t: 1.0
+      condition_on: t_delta       # t_delta | r_t | r_t_delta
+    adaptive_weight:
+      p: 0.0
+      c: 1.0e-3
+    guidance:
+      enabled: false
+      omega: 1.0
+      kappa: 0.0
+      uncond_prob: 0.1
   diffusion_batch_mul: 4
   grad_checkpointing: ${..grad_checkpointing}

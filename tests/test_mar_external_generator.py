@@ -208,6 +208,45 @@ class TestExternalMARGenerator(unittest.TestCase):
         self.assertEqual(loss.ndim, 0)
         self.assertTrue(torch.isfinite(loss).item())
 
+    def test_meanflow_guidance_train_step_and_mar_forward(self) -> None:
+        gen = self._build_generator(
+            head_cfg={
+                "type": "meanflow",
+                "depth": 2,
+                "width": 16,
+                "num_sampling_steps": 4,
+                "guidance": {
+                    "enabled": True,
+                    "omega": 2.0,
+                    "kappa": 0.0,
+                    "uncond_prob": 0.1,
+                },
+            },
+            use_class_conditioning=True,
+        )
+        bsz, seq, dim = 2, 3, 8
+        history = torch.randn(bsz, seq, dim)
+        history_idx = torch.tensor([[0, 1, 2], [1, 2, 3]], dtype=torch.long)
+        query_idx = history_idx.clone()
+        target = torch.randn(bsz, seq, dim)
+        labels = torch.tensor([0, 1], dtype=torch.long)
+        per_step = gen.train_step(
+            history=history,
+            history_idx=history_idx,
+            query_idx=query_idx,
+            condition=labels,
+            target=target,
+            history_mask=None,
+            return_per_step=True,
+        )
+        self.assertEqual(per_step.shape, (bsz, seq))
+        self.assertTrue(torch.isfinite(per_step).all().item())
+
+        tokens = torch.randn(2, 4, 8)
+        loss = gen.mar_forward_loss(patch_tokens=tokens, condition=labels)
+        self.assertEqual(loss.ndim, 0)
+        self.assertTrue(torch.isfinite(loss).item())
+
     def test_wrapper_state_dict_roundtrip_flowmatch(self) -> None:
         gen1 = self._build_generator(
             head_cfg={"type": "flowmatch", "depth": 2, "width": 16, "num_sampling_steps": 4}

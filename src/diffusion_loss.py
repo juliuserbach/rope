@@ -1,7 +1,7 @@
 import math
 import torch
 import torch.nn as nn
-from torch.func import functional_call, grad as func_grad, jacfwd, jacrev, vmap
+from torch.func import functional_call, grad as func_grad, jacfwd, jacrev, jvp as func_jvp, vmap
 from torch.utils.checkpoint import checkpoint
 
 
@@ -486,7 +486,349 @@ class FlowMatchLoss(nn.Module):
                 hutchinson_samples=hutchinson_samples,
             )
         return compiled(x, z)
-    
+
+class MeanFlowLoss(FlowMatchLoss):
+    """MeanFlow regression head with JVP-based target construction."""
+
+    def __init__(
+        self,
+        target_channels,
+        z_channels,
+        depth,
+        width,
+        num_sampling_steps,
+        grad_checkpointing=False,
+        logit_sampling: bool = False,
+        logit_mean: float = 0.0,
+        logit_std: float = 1.0,
+        predict_uncertainty: bool = False,
+        uncertainty_logvar_min: float = -7.0,
+        uncertainty_logvar_max: float = 7.0,
+        output_space: str = "v",
+        t_r_distribution: str = "logit-normal",
+        ratio_r_not_equal_t: float = 1.0,
+        condition_on: str = "t_delta",
+        adaptive_loss_p: float = 0.0,
+        adaptive_loss_c: float = 1e-3,
+        guidance_enabled: bool = False,
+        guidance_omega: float = 1.0,
+        guidance_kappa: float = 0.0,
+        guidance_uncond_prob: float = 0.1,
+    ):
+        super().__init__(
+            target_channels=target_channels,
+            z_channels=z_channels,
+            depth=depth,
+            width=width,
+            num_sampling_steps=num_sampling_steps,
+            grad_checkpointing=grad_checkpointing,
+            logit_sampling=logit_sampling,
+            logit_mean=logit_mean,
+            logit_std=logit_std,
+            predict_uncertainty=predict_uncertainty,
+            uncertainty_logvar_min=uncertainty_logvar_min,
+            uncertainty_logvar_max=uncertainty_logvar_max,
+            output_space=output_space,
+        )
+        if self.output_space != "v":
+            raise ValueError("MeanFlowLoss currently supports only output_space='v'.")
+        cond_mode = str(condition_on).strip().lower()
+        cond_mode_aliases = {
+            "t_delta": "t_delta",
+            "t-delta": "t_delta",
+            "t,delta": "t_delta",
+            "t_dt": "t_delta",
+            "r_t": "r_t",
+            "r-t": "r_t",
+            "r,t": "r_t",
+            "r_t_delta": "r_t_delta",
+            "r_t_dt": "r_t_delta",
+            "r,t,delta": "r_t_delta",
+        }
+        self.condition_on = cond_mode_aliases.get(cond_mode, cond_mode)
+        if self.condition_on not in {"t_delta", "r_t", "r_t_delta"}:
+            raise ValueError(
+                "Unsupported meanflow conditioning mode "
+                f"'{condition_on}'. Expected one of: t_delta, r_t, r_t_delta."
+            )
+        if self.condition_on == "t_delta":
+            self._extra_cond_dims = 2
+        elif self.condition_on == "r_t":
+            self._extra_cond_dims = 2
+        else:
+            self._extra_cond_dims = 3
+
+        self._base_z_channels = int(z_channels)
+        out_channels = target_channels * (2 if self.predict_uncertainty else 1)
+        # MeanFlow conditioning includes z plus explicit time features.
+        self.net = SimpleMLPAdaLN(
+            in_channels=target_channels,
+            model_channels=width,
+            out_channels=out_channels,
+            z_channels=self._base_z_channels + self._extra_cond_dims,
+            num_res_blocks=depth,
+            grad_checkpointing=grad_checkpointing,
+        )
+
+        sampler_mode = str(t_r_distribution).strip().lower().replace("_", "-")
+        sampler_mode_aliases = {
+            "logit-normal": "logit-normal",
+            "logitnorm": "logit-normal",
+            "lognorm": "logit-normal",
+            "uniform": "uniform",
+        }
+        self.t_r_distribution = sampler_mode_aliases.get(sampler_mode, sampler_mode)
+        if self.t_r_distribution not in {"logit-normal", "uniform"}:
+            raise ValueError(
+                "Unsupported t_r_distribution "
+                f"'{t_r_distribution}'. Expected one of: logit-normal, uniform."
+            )
+        self.ratio_r_not_equal_t = float(ratio_r_not_equal_t)
+        if not 0.0 <= self.ratio_r_not_equal_t <= 1.0:
+            raise ValueError("ratio_r_not_equal_t must be in [0, 1].")
+        self.adaptive_loss_p = float(adaptive_loss_p)
+        self.adaptive_loss_c = float(adaptive_loss_c)
+        if self.adaptive_loss_p < 0.0:
+            raise ValueError("adaptive_loss_p must be >= 0.")
+        if self.adaptive_loss_c <= 0.0:
+            raise ValueError("adaptive_loss_c must be > 0.")
+        self.guidance_enabled = bool(guidance_enabled)
+        self.guidance_omega = float(guidance_omega)
+        self.guidance_kappa = float(guidance_kappa)
+        self.guidance_uncond_prob = float(guidance_uncond_prob)
+        if not 0.0 <= self.guidance_uncond_prob <= 1.0:
+            raise ValueError("guidance_uncond_prob must be in [0, 1].")
+
+    def _augment_condition(self, z, t, r):
+        t_col = self._t_to_column(t).to(device=z.device, dtype=z.dtype)
+        r_col = self._t_to_column(r).to(device=z.device, dtype=z.dtype)
+        if self.condition_on == "t_delta":
+            extra = torch.cat([t_col, t_col - r_col], dim=-1)
+        elif self.condition_on == "r_t":
+            extra = torch.cat([r_col, t_col], dim=-1)
+        else:
+            extra = torch.cat([r_col, t_col, t_col - r_col], dim=-1)
+        if z.ndim != 2:
+            raise ValueError(f"Expected z to have shape (B, D), got {tuple(z.shape)}.")
+        if z.shape[0] != t_col.shape[0]:
+            raise ValueError(
+                "Batch size mismatch between z and timestep tensors in MeanFlow conditioning."
+            )
+        return torch.cat([z, extra], dim=-1)
+
+    def _predict_u(self, x, t, r, z):
+        model_out = self.net(x, t, self._augment_condition(z, t, r))
+        return self._split_model_output(model_out)
+
+    def _loss_from_delta(self, delta, logvar):
+        sq_error = delta.pow(2)
+        if logvar is None:
+            per_dim_loss = sq_error
+        else:
+            per_dim_loss = 0.5 * (torch.exp(-logvar) * sq_error + logvar)
+        loss = per_dim_loss.mean(dim=-1)
+        if self.adaptive_loss_p > 0.0:
+            with torch.no_grad():
+                delta_norm_sq = sq_error.mean(dim=-1)
+                w = 1.0 / (delta_norm_sq + self.adaptive_loss_c).pow(self.adaptive_loss_p)
+            loss = loss * w
+        return loss
+
+    def _meanflow_loss_from_xt(self, x_t, t, r, z, drift):
+        def fn(x_in, r_in, t_in):
+            u_pred, _ = self._predict_u(x_in, t_in, r_in, z)
+            return u_pred
+
+        tangent = (drift, torch.zeros_like(r), torch.ones_like(t))
+        u_pred, du_dt = func_jvp(fn, (x_t, r, t), tangent)
+        _, logvar = self._predict_u(x_t, t, r, z)
+        u_tgt = drift - (t - r) * du_dt
+        delta = u_pred - u_tgt.detach()
+        return self._loss_from_delta(delta, logvar)
+
+    def _sample_t_r(self, batch_size, device):
+        if self.t_r_distribution == "uniform":
+            a = torch.rand(batch_size, 1, device=device)
+            b = torch.rand(batch_size, 1, device=device)
+        else:
+            a = logit_sample(
+                batch_size,
+                mean=self.logit_mean,
+                std=self.logit_std,
+                device=device,
+            ).unsqueeze(-1)
+            b = logit_sample(
+                batch_size,
+                mean=self.logit_mean,
+                std=self.logit_std,
+                device=device,
+            ).unsqueeze(-1)
+        t = torch.maximum(a, b)
+        r = torch.minimum(a, b)
+        if self.ratio_r_not_equal_t < 1.0:
+            keep_not_equal = (
+                torch.rand(batch_size, 1, device=device) < self.ratio_r_not_equal_t
+            )
+            r = torch.where(keep_not_equal, r, t)
+        return t, r
+
+    def mean_flow_step(self, x, t, r, z):
+        eps = torch.randn_like(x)
+        x_t = t * eps + (1 - t) * x
+        v_t = eps - x
+        return self._meanflow_loss_from_xt(x_t, t, r, z, drift=v_t)
+
+    def _prepare_t_r(self, target, z, deterministic):
+        orig_batch = target.shape[0]
+        if deterministic:
+            t = torch.linspace(
+                0.0, 1.0, self.num_sampling_steps + 2, device=target.device
+            )[1:-1].unsqueeze(-1)
+            t = t.repeat(1, target.shape[0]).view(-1, 1)
+            r = t.clone()
+            target = target.repeat(self.num_sampling_steps, 1).view(-1, target.shape[1])
+            z = z.repeat(self.num_sampling_steps, 1).view(-1, z.shape[1])
+        else:
+            t, r = self._sample_t_r(target.shape[0], target.device)
+        return target, z, t, r, orig_batch, deterministic
+
+    def _reduce_loss(self, loss, loss_weight, reduction):
+        if loss_weight is not None:
+            loss_weight = loss_weight.reshape(-1)
+            if loss_weight.shape[0] == loss.shape[0] * 2:
+                half = loss_weight.shape[0] // 2
+                w_first = loss_weight[:half]
+                w_second = loss_weight[half:]
+                loss_weight = 0.5 * (w_first + w_second)
+            if loss_weight.shape[0] != loss.shape[0]:
+                raise ValueError(
+                    "loss_weight shape mismatch in MeanFlowLoss. "
+                    f"Expected {loss.shape[0]} or {2 * loss.shape[0]} elements, "
+                    f"got {loss_weight.shape[0]}."
+                )
+            loss = loss * loss_weight
+            if reduction == "mean":
+                return loss.sum() / loss_weight.sum().clamp_min(1.0)
+            if reduction == "none":
+                return loss
+            raise ValueError(f"Unsupported reduction: {reduction}")
+        if reduction == "mean":
+            return loss.mean()
+        if reduction == "none":
+            return loss
+        raise ValueError(f"Unsupported reduction: {reduction}")
+
+    def _forward_guidance_pair(self, target, z, loss_weight, deterministic=False, reduction="mean"):
+        if not self.guidance_enabled:
+            raise ValueError("guidance_pair=True requires guidance_enabled=True for MeanFlowLoss.")
+        if target.shape[0] != z.shape[0]:
+            raise ValueError("target and z must have matching batch size.")
+        if target.shape[0] % 2 != 0:
+            raise ValueError(
+                "guidance_pair=True expects concatenated [cond;uncond] inputs with even batch size."
+            )
+
+        half = target.shape[0] // 2
+        target_cond = target[:half]
+        z_cond = z[:half]
+        z_uncond = z[half:]
+
+        target_cond, z_cond, t, r, orig_batch, was_deterministic = self._prepare_t_r(
+            target_cond, z_cond, deterministic
+        )
+        if deterministic:
+            z_uncond = z_uncond.repeat(self.num_sampling_steps, 1).view(-1, z_uncond.shape[1])
+
+        eps = torch.randn_like(target_cond)
+        x_t = t * eps + (1 - t) * target_cond
+        v_t = eps - target_cond
+
+        u_tt_cond, _ = self._predict_u(x_t, t, t, z_cond)
+        u_tt_uncond, _ = self._predict_u(x_t, t, t, z_uncond)
+        v_tilde = (
+            self.guidance_omega * v_t
+            + self.guidance_kappa * u_tt_cond
+            + (1.0 - self.guidance_omega - self.guidance_kappa) * u_tt_uncond
+        )
+
+        cond_loss = self._meanflow_loss_from_xt(x_t, t, r, z_cond, drift=v_tilde)
+        uncond_loss = self._meanflow_loss_from_xt(x_t, t, r, z_uncond, drift=v_t)
+        if self.guidance_uncond_prob > 0.0:
+            drop_mask = torch.rand(cond_loss.shape[0], device=cond_loss.device) < self.guidance_uncond_prob
+            loss = torch.where(drop_mask, uncond_loss, cond_loss)
+        else:
+            loss = cond_loss
+
+        if was_deterministic:
+            loss = loss.view(self.num_sampling_steps, orig_batch).mean(dim=0)
+        return self._reduce_loss(loss, loss_weight, reduction)
+
+    def forward(
+        self,
+        target,
+        z,
+        loss_weight,
+        deterministic=False,
+        reduction: str = "mean",
+        guidance_pair: bool = False,
+    ):
+        if guidance_pair:
+            return self._forward_guidance_pair(
+                target=target,
+                z=z,
+                loss_weight=loss_weight,
+                deterministic=deterministic,
+                reduction=reduction,
+            )
+
+        target, z, t, r, orig_batch, was_deterministic = self._prepare_t_r(
+            target, z, deterministic
+        )
+
+        loss = self.mean_flow_step(target, t, r, z)
+        if was_deterministic:
+            loss = loss.view(self.num_sampling_steps, orig_batch).mean(dim=0)
+        return self._reduce_loss(loss, loss_weight, reduction)
+
+    def sample(self, z, cfg=1.0):
+        device = z.device
+        if self.guidance_enabled and cfg != 1.0:
+            raise ValueError(
+                "MeanFlow guidance-enabled heads should sample with cfg=1.0. "
+                "Guidance is already baked into the trained field."
+            )
+        if cfg != 1.0:
+            half = max(z.shape[0] // 2, 1)
+            x = torch.randn(half, self.in_channels, device=device)
+            x = torch.cat([x, x], dim=0)
+            sample_fn = self.net.forward_with_cfg
+        else:
+            x = torch.randn(z.shape[0], self.in_channels, device=device)
+            sample_fn = self.net.forward
+
+        t_schedule = torch.linspace(1.0, 0.0, self.num_sampling_steps + 1, device=device)
+        for i in range(self.num_sampling_steps):
+            t_cur = t_schedule[i]
+            t_next = t_schedule[i + 1]
+            t_batch = t_cur.expand(x.shape[0])
+            r_batch = t_next.expand(x.shape[0])
+            cond = self._augment_condition(z, t_batch, r_batch)
+            with torch.no_grad():
+                if cfg != 1.0:
+                    model_out = sample_fn(x, t_batch, c=cond, cfg_scale=cfg)
+                else:
+                    model_out = sample_fn(x, t_batch, c=cond)
+                u_pred, _ = self._split_model_output(model_out)
+                dt = t_next - t_cur
+                x = x + dt * u_pred
+        return x
+
+    def sample_with_log_prob(self, *args, **kwargs):
+        raise NotImplementedError("sample_with_log_prob is not implemented for MeanFlowLoss.")
+
+    def log_prob(self, *args, **kwargs):
+        raise NotImplementedError("log_prob is not implemented for MeanFlowLoss.")
+
 def modulate(x, shift, scale):
     return x * (1 + scale) + shift
 

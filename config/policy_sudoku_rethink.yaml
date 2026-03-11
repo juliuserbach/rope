@@ -7,4 +7,4 @@ logging:
 
 policy:
   thinking_mode: last_only
-  thinking_steps: 8
+  thinking_steps: 1

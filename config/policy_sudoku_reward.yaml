@@ -19,6 +19,7 @@ model:
     diffusion_batch_mul: 1
 
 generator_checkpoint: ??? #outputs/2025-11-07/00-08-21/checkpoints/checkpoint_step_250000.pt
+generator_checkpoint_state_key: model
 freeze_generator: true
 
 save_policy: 

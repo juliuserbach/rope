@@ -119,7 +119,7 @@ class ExternalMARGenerator(nn.Module):
         self._head_adapter = head_bundle.adapter
         head_cfg_normalized = normalize_mar_head_cfg(head)
         self._head_train_fp32 = bool(
-            head_cfg_normalized.get("train_fp32", self.head_type == "flowmatch")
+            head_cfg_normalized.get("train_fp32", self.head_type in {"flowmatch", "meanflow"})
         )
         self._flow_init_from_mar_diffloss = bool(
             head_cfg_normalized.get("init_from_mar_diffloss", self.head_type == "flowmatch")
@@ -470,15 +470,48 @@ class ExternalMARGenerator(nn.Module):
         loss_mask: Optional[Tensor] = None,
     ):
         del history_is_latent
-        z_query = self._decode_queries(
-            history=history,
-            history_idx=history_idx,
-            query_idx=query_idx,
-            condition=condition,
-            history_mask=history_mask,
+        use_guidance_pair = bool(
+            self.head_type == "meanflow"
+            and getattr(self.flow_head, "guidance_enabled", False)
+            and self.use_class_conditioning
+            and condition is not None
         )
-        target_flat = target.reshape(-1, self.dim_patch)
-        z_flat = z_query.reshape(-1, z_query.shape[-1])
+        if use_guidance_pair:
+            z_query_cond = self._decode_queries(
+                history=history,
+                history_idx=history_idx,
+                query_idx=query_idx,
+                condition=condition,
+                history_mask=history_mask,
+                force_unconditional=False,
+            )
+            z_query_uncond = self._decode_queries(
+                history=history,
+                history_idx=history_idx,
+                query_idx=query_idx,
+                condition=None,
+                history_mask=history_mask,
+                force_unconditional=True,
+            )
+            target_flat = target.reshape(-1, self.dim_patch)
+            z_flat = torch.cat(
+                [
+                    z_query_cond.reshape(-1, z_query_cond.shape[-1]),
+                    z_query_uncond.reshape(-1, z_query_uncond.shape[-1]),
+                ],
+                dim=0,
+            )
+            target_flat = torch.cat([target_flat, target_flat], dim=0)
+        else:
+            z_query = self._decode_queries(
+                history=history,
+                history_idx=history_idx,
+                query_idx=query_idx,
+                condition=condition,
+                history_mask=history_mask,
+            )
+            target_flat = target.reshape(-1, self.dim_patch)
+            z_flat = z_query.reshape(-1, z_query.shape[-1])
 
         reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
         batch_mul = int(self.diffusion_batch_mul)
@@ -492,6 +525,7 @@ class ExternalMARGenerator(nn.Module):
                 loss_context = torch.autocast(device_type="cuda", enabled=False)
 
         if batch_mul <= 1:
+            head_kwargs = {"guidance_pair": True} if use_guidance_pair else {}
             with loss_context:
                 loss = self._head_adapter.loss(
                     target=target_loss,
@@ -499,10 +533,12 @@ class ExternalMARGenerator(nn.Module):
                     deterministic=deterministic_loss,
                     loss_weight=None,
                     reduction=reduction,
+                    **head_kwargs,
                 )
         else:
             target_rep = target_loss.repeat(batch_mul, 1)
             z_rep = z_loss.repeat(batch_mul, 1)
+            head_kwargs = {"guidance_pair": True} if use_guidance_pair else {}
             with loss_context:
                 loss = self._head_adapter.loss(
                     target=target_rep,
@@ -510,6 +546,7 @@ class ExternalMARGenerator(nn.Module):
                     deterministic=deterministic_loss,
                     loss_weight=None,
                     reduction=reduction,
+                    **head_kwargs,
                 )
             if reduction == "none":
                 loss = loss.view(batch_mul, -1).mean(dim=0)
@@ -561,11 +598,35 @@ class ExternalMARGenerator(nn.Module):
             dtype=patch_tokens.dtype,
         )
         encoded = self.mar.forward_mae_encoder(patch_tokens, mask, class_embedding)
-        z = self.mar.forward_mae_decoder(encoded, mask)
+        z_cond = self.mar.forward_mae_decoder(encoded, mask)
+
+        use_guidance_pair = bool(
+            self.head_type == "meanflow"
+            and getattr(self.flow_head, "guidance_enabled", False)
+            and self.use_class_conditioning
+            and condition is not None
+        )
+        if use_guidance_pair:
+            class_embedding_uncond = self._class_embedding(
+                None,
+                bsz,
+                device=patch_tokens.device,
+                dtype=patch_tokens.dtype,
+                force_unconditional=True,
+            )
+            encoded_uncond = self.mar.forward_mae_encoder(
+                patch_tokens, mask, class_embedding_uncond
+            )
+            z_uncond = self.mar.forward_mae_decoder(encoded_uncond, mask)
 
         target_flat = patch_tokens.detach().reshape(-1, self.dim_patch)
-        z_flat = z.reshape(-1, z.shape[-1])
+        z_flat = z_cond.reshape(-1, z_cond.shape[-1])
         mask_flat = mask.reshape(-1).to(dtype=target_flat.dtype, device=target_flat.device)
+        if use_guidance_pair:
+            z_uncond_flat = z_uncond.reshape(-1, z_uncond.shape[-1])
+            z_flat = torch.cat([z_flat, z_uncond_flat], dim=0)
+            target_flat = torch.cat([target_flat, target_flat], dim=0)
+            mask_flat = torch.cat([mask_flat, mask_flat], dim=0)
 
         batch_mul = int(self.diffusion_batch_mul)
         target_loss = target_flat
@@ -584,6 +645,7 @@ class ExternalMARGenerator(nn.Module):
             z_loss = z_loss.repeat(batch_mul, 1)
             weight_loss = weight_loss.repeat(batch_mul)
 
+        head_kwargs = {"guidance_pair": True} if use_guidance_pair else {}
         with loss_context:
             loss = self._head_adapter.loss(
                 target=target_loss,
@@ -591,6 +653,7 @@ class ExternalMARGenerator(nn.Module):
                 deterministic=deterministic_loss,
                 loss_weight=weight_loss,
                 reduction="mean",
+                **head_kwargs,
             )
         return loss
 

@@ -1146,9 +1146,20 @@ class CausalOrderPlanner(nn.Module):
             history_mask=history_mask,
         )
 
-        logits = self._apply_head(last_hidden)
+        # Build sampling logits in fp32 and fail fast on non-finite rows.
+        # CUDA categorical sampling can assert on NaN/Inf probability rows; raise
+        # a clear error before sampling to avoid opaque device-side asserts.
+        logits = self._apply_head(last_hidden).to(dtype=torch.float32)
         mask_fill = torch.finfo(logits.dtype).min
         logits = logits.masked_fill(~effective_candidate_mask, mask_fill)
+        finite_rows = torch.isfinite(logits).all(dim=1)
+        if not bool(finite_rows.all()):
+            bad_rows = torch.nonzero(~finite_rows, as_tuple=False).view(-1)
+            preview = bad_rows[:8].tolist()
+            raise FloatingPointError(
+                "CausalOrderPlanner produced non-finite logits before sampling "
+                f"(bad_rows={preview}, total_bad={int((~finite_rows).sum().item())})."
+            )
 
         dist = Categorical(logits=logits)
         value = logits.new_zeros(B)

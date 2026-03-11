@@ -195,6 +195,72 @@ class TestPolicyRuntimeStrictness(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing 'optim_state'"):
                     policy_runtime.run_policy_training(cfg)
 
+    def test_resolve_generator_given_ratio_resamples_for_per_group_batch_mismatch(self) -> None:
+        policy_given_ratio = torch.tensor([0.1, 0.4], dtype=torch.float32)
+        resampled = torch.tensor([0.2, 0.3, 0.4], dtype=torch.float32)
+
+        with patch(
+            "src.training.policy_runtime.sample_given_ratio_for_update",
+            return_value=resampled,
+        ) as sample_mock:
+            resolved = policy_runtime._resolve_generator_given_ratio(
+                policy_given_ratio=policy_given_ratio,
+                given_ratio_cfg=[0.0, 1.0],
+                sampling_mode="per_group",
+                policy_batch_size=2,
+                generator_batch_size=3,
+                device=torch.device("cpu"),
+            )
+
+        self.assertIs(resolved, resampled)
+        sample_mock.assert_called_once_with(
+            [0.0, 1.0],
+            sampling_mode="per_group",
+            base_batch_size=3,
+            device=torch.device("cpu"),
+        )
+
+    def test_resolve_generator_given_ratio_reuses_for_per_update(self) -> None:
+        policy_given_ratio = 0.25
+
+        with patch(
+            "src.training.policy_runtime.sample_given_ratio_for_update"
+        ) as sample_mock:
+            resolved = policy_runtime._resolve_generator_given_ratio(
+                policy_given_ratio=policy_given_ratio,
+                given_ratio_cfg=[0.0, 1.0],
+                sampling_mode="per_update",
+                policy_batch_size=2,
+                generator_batch_size=3,
+                device=torch.device("cpu"),
+            )
+
+        self.assertEqual(resolved, policy_given_ratio)
+        sample_mock.assert_not_called()
+
+    def test_generator_dataloader_uses_batch_override_when_sizes_differ(self) -> None:
+        cfg = self._base_cfg()
+        cfg.trainer.batch_size = 2
+        cfg.trainer.generator_batch_size = 3
+        cfg.grpo.total_updates = 0
+        generator = _DummyGenerator()
+        build_calls: list[dict[str, object]] = []
+
+        def _fake_build_dataloader(*_args, **kwargs):
+            build_calls.append(dict(kwargs))
+            return [(torch.zeros(2, 1, 9, 9), None)]
+
+        with self._patched_runtime(generator):
+            with patch(
+                "src.training.policy_runtime.build_dataloader",
+                side_effect=_fake_build_dataloader,
+            ):
+                policy_runtime.run_policy_training(cfg)
+
+        self.assertGreaterEqual(len(build_calls), 2)
+        self.assertNotIn("loader_batch_size_override", build_calls[0])
+        self.assertEqual(build_calls[1].get("loader_batch_size_override"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

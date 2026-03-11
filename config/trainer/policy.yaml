@@ -32,10 +32,18 @@ evaluation:
   sample_mode: greedy
   num_images: ${trainer.num_fid_eval_images}
   eval_batch_size: ${trainer.batch_size}
+  # inherited from trainer/base.yaml; must stay null in policy path
+  log_image_interval: null
+  num_eval_samples: null
 
 observability:
   mode: off
   interval: ${grpo.log_interval}
+  # inherited from trainer/base.yaml; must stay null in policy path
+  profile: null
+  hooks: null
+  diagnostics: null
+  artifacts: null
   qualitative:
     interval: ${grpo.log_interval}
     num_samples: 1

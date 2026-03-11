@@ -6,7 +6,7 @@ from typing import Any, Mapping
 import torch
 from torch import Tensor, nn
 
-from src.diffusion_loss import FlowMatchLoss
+from src.diffusion_loss import FlowMatchLoss, MeanFlowLoss
 
 
 class MARHeadAdapter:
@@ -23,6 +23,7 @@ class MARHeadAdapter:
         deterministic: bool = False,
         loss_weight: Tensor | None = None,
         reduction: str = "mean",
+        **kwargs,
     ) -> Tensor:
         raise NotImplementedError
 
@@ -65,8 +66,10 @@ class DiffLossHeadAdapter(MARHeadAdapter):
         deterministic: bool = False,
         loss_weight: Tensor | None = None,
         reduction: str = "mean",
+        **kwargs,
     ) -> Tensor:
         del deterministic
+        del kwargs
         if reduction not in {"mean", "none"}:
             raise ValueError(f"Unsupported reduction: {reduction}")
 
@@ -108,6 +111,7 @@ class FlowMatchHeadAdapter(MARHeadAdapter):
         deterministic: bool = False,
         loss_weight: Tensor | None = None,
         reduction: str = "mean",
+        **kwargs,
     ) -> Tensor:
         return self.module(
             target=target,
@@ -115,6 +119,7 @@ class FlowMatchHeadAdapter(MARHeadAdapter):
             loss_weight=loss_weight,
             deterministic=deterministic,
             reduction=reduction,
+            **kwargs,
         )
 
     def sample(self, *, z: Tensor, cfg: float = 1.0, temperature: float = 1.0) -> Tensor:
@@ -218,9 +223,39 @@ def build_mar_head(
         )
 
     if head_type == "meanflow":
-        raise NotImplementedError(
-            "MAR head type 'meanflow' is reserved but not implemented yet. "
-            "Use `generator.head.type=flowmatch` for now."
+        logit_cfg = _as_dict(cfg.get("logit_sampling", None))
+        uncertainty_cfg = _as_dict(cfg.get("uncertainty_head", None))
+        sampler_cfg = _as_dict(cfg.get("t_r_sampler", None))
+        adaptive_cfg = _as_dict(cfg.get("adaptive_weight", None))
+        guidance_cfg = _as_dict(cfg.get("guidance", None))
+        module = MeanFlowLoss(
+            target_channels=int(target_channels),
+            z_channels=int(z_channels),
+            depth=int(cfg.get("depth", legacy_diffloss_d)),
+            width=int(cfg.get("width", legacy_diffloss_w)),
+            num_sampling_steps=int(cfg.get("num_sampling_steps", legacy_num_sampling_steps)),
+            grad_checkpointing=bool(cfg.get("grad_checkpointing", grad_checkpointing)),
+            logit_sampling=bool(logit_cfg.get("enabled", False)),
+            logit_mean=float(logit_cfg.get("mean", 0.0)),
+            logit_std=float(logit_cfg.get("std", 1.0)),
+            predict_uncertainty=bool(uncertainty_cfg.get("enabled", False)),
+            uncertainty_logvar_min=float(uncertainty_cfg.get("logvar_min", -7.0)),
+            uncertainty_logvar_max=float(uncertainty_cfg.get("logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
+            t_r_distribution=str(sampler_cfg.get("distribution", "logit-normal")),
+            ratio_r_not_equal_t=float(sampler_cfg.get("ratio_r_not_equal_t", 1.0)),
+            condition_on=str(sampler_cfg.get("condition_on", "t_delta")),
+            adaptive_loss_p=float(adaptive_cfg.get("p", 0.0)),
+            adaptive_loss_c=float(adaptive_cfg.get("c", 1e-3)),
+            guidance_enabled=bool(guidance_cfg.get("enabled", False)),
+            guidance_omega=float(guidance_cfg.get("omega", 1.0)),
+            guidance_kappa=float(guidance_cfg.get("kappa", 0.0)),
+            guidance_uncond_prob=float(guidance_cfg.get("uncond_prob", 0.1)),
+        )
+        return MARHeadBundle(
+            head_type="meanflow",
+            module=module,
+            adapter=FlowMatchHeadAdapter(module),
         )
 
     raise ValueError(

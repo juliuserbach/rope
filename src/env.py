@@ -33,6 +33,16 @@ def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
     return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
 
 
+def _has_non_uniform_history_lengths(history_mask: Optional[torch.Tensor]) -> bool:
+    if history_mask is None:
+        return False
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.ndim != 2 or mask_bool.shape[0] <= 1:
+        return False
+    lengths = mask_bool.sum(dim=1)
+    return not bool((lengths == lengths[0]).all().item())
+
+
 def _rewind_decoder_kv_cache_one(cache: Optional[Any]) -> bool:
     if cache is None:
         return False
@@ -120,6 +130,26 @@ def _timing_end(
     if device.type == "cuda":
         torch.cuda.synchronize(device=device)
     _add_timing(stats, key, time.perf_counter() - start)
+
+
+def _ensure_finite_tensor(
+    value: Optional[torch.Tensor],
+    name: str,
+    *,
+    step: Optional[int] = None,
+) -> None:
+    if not torch.is_tensor(value):
+        return
+    finite = torch.isfinite(value)
+    if bool(finite.all()):
+        return
+    bad = int((~finite).sum().item())
+    total = int(value.numel())
+    step_info = f" at step {step}" if step is not None else ""
+    raise FloatingPointError(
+        f"Environment encountered non-finite tensor '{name}'{step_info} "
+        f"(bad={bad}/{total})."
+    )
 
 
 class Environment():
@@ -262,6 +292,9 @@ class Environment():
             raise ValueError("reward.validity_mode must be 'solvable' or 'local'.")
         self.validity_mode = validity_mode
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
+        # Optional optimization: run expensive model path only on still-active rows.
+        # Disabled by default because compacted substeps can change numerics.
+        self.compact_active_substep = bool(config.get("compact_active_substep", False))
         self._fixed_givens_permutation = None
         self._fixed_givens_seed = None
         if self.log_prob_reward and self.log_prob_reward_mode != "per_step":
@@ -603,8 +636,13 @@ class Environment():
         if fast_rollout:
             # Fast rollout does not call the generator decoder, so skip cache checks.
             active_kv_cache = None
-        elif active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
-            active_kv_cache = None
+        elif active_kv_cache is not None:
+            if _has_non_prefix_history_mask(history_mask):
+                active_kv_cache = None
+            elif _has_non_uniform_history_lengths(history_mask):
+                # Decoder cache expects a globally consistent prefix length progression.
+                # With mixed per-sample givens, cached and non-cached generation diverge.
+                active_kv_cache = None
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
         prev_valid = state.get('valid', torch.ones(mask.shape[0], device=mask.device)).to(torch.bool)
@@ -802,7 +840,7 @@ class Environment():
 
         # When some samples have already terminated, run the expensive model path
         # only on active rows and merge back to the full batch.
-        if active_mask.any() and not bool(active_mask.all()):
+        if self.compact_active_substep and active_mask.any() and not bool(active_mask.all()):
             compact_active_timer = _timing_start(timing, mask.device)
             active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
             active_action = (
@@ -1227,6 +1265,9 @@ class Environment():
             else:
                 sampled_patch, sampled_patch_latent = generate_out
             _timing_end(timing, "env/generator_generate", generate_timer, mask.device)
+        _ensure_finite_tensor(sampled_patch, "sampled_patch", step=t)
+        _ensure_finite_tensor(sampled_patch_latent, "sampled_patch_latent", step=t)
+        _ensure_finite_tensor(log_prob, "log_prob", step=t)
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)
         update_idx = safe_query_idx
@@ -1259,6 +1300,7 @@ class Environment():
             )
             reward = reward - diffusion_loss * self.diffusion_reward_scale
             _timing_end(timing, "env/diffusion_reward", diffusion_timer, mask.device)
+            _ensure_finite_tensor(diffusion_loss, "diffusion_loss", step=t)
         if self.log_prob_reward and log_prob is not None:
             # Overwrite contribution for regenerated patch indices so reward reflects
             # only the latest ("final") log-prob per patch location.
@@ -1434,6 +1476,8 @@ class Environment():
                 reward = reward + done_by_invalid.float() * self.negative_accuracy_penalty
         else:
             done_by_invalid = torch.zeros_like(done_mask)
+        _ensure_finite_tensor(reward, "reward", step=t)
+        _ensure_finite_tensor(accumulated_log_probs, "accumulated_log_probs", step=t)
         _timing_end(timing, "env/validity_checks", validity_timer, mask.device)
 
         # update history

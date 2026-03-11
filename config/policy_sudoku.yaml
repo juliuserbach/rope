@@ -21,6 +21,7 @@ model:
     log_prob_reward_precision: bf16
 
 generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
+generator_checkpoint_state_key: model
 freeze_generator: false
 
 save_policy: 
@@ -29,7 +30,7 @@ logging:
   name: sudoku_policy_run
 
 trainer:
-  batch_size: 6
+  batch_size: 12
   precision: fp32
   policy_precision: bf16
   generator_precision: bf16
@@ -80,7 +81,8 @@ grpo:
 # env:
 #   classifier_path: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
 env:
-  given_ratio_sampling: per_update
+  given_ratio_sampling: per_group
+  
   reward:
     log_prob_reward_num_samples: 1
     hutchinson_samples: 4

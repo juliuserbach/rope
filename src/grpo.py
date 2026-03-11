@@ -615,6 +615,13 @@ def grpo_update(
     ent_coef = float(grpo_cfg.entropy_coef)
     max_grad_norm = float(grpo_cfg.max_grad_norm)
     num_grpo_steps = max(1, int(grpo_cfg.grpo_epochs))
+    policy_loss_weighting = str(
+        getattr(grpo_cfg, "policy_loss_weighting", "per_step")
+    ).strip().lower()
+    if policy_loss_weighting not in {"per_step", "per_trajectory"}:
+        raise ValueError(
+            "grpo.policy_loss_weighting must be 'per_step' or 'per_trajectory'."
+        )
 
     stats = {
         "policy_loss": 0.0,
@@ -773,7 +780,12 @@ def grpo_update(
             logits_steps.append(dist.logits)
         return torch.stack(logits_steps, dim=0)  # (T, B, N) or (T, B, K, N)
 
-    adv_flat = advantages.reshape(-1).detach()
+    adv_matrix = advantages.detach().to(device=device)
+    if adv_matrix.shape != active_mask.shape:
+        raise ValueError(
+            "advantages shape must match active mask shape (T, B) in GRPO update."
+        )
+    adv_flat = adv_matrix.reshape(-1)
     active_mask_flat = active_mask.reshape(-1)
     if not active_mask_flat.any():
         return stats
@@ -877,10 +889,19 @@ def grpo_update(
             norm = n_valid.log().clamp_min(1e-8)
             entropy_norm = entropy_all / norm
             entropy_mask = active_mask & (n_valid > 1)
-            logprob = logprob_all[active_mask_flat]
+            logprob_all = logprob_all.view(logits.shape[0], logits.shape[1])
+            logprob = logprob_all.reshape(-1)[active_mask_flat]
         _ensure_finite_tensor(logprob, "policy_update_logprob", step=step_idx)
 
-        policy_loss = -(logprob * adv).mean()
+        if policy_loss_weighting == "per_trajectory":
+            active_float = active_mask.to(dtype=logprob_all.dtype)
+            counts = active_float.sum(dim=0).clamp_min(1.0)
+            weighted = -(logprob_all * adv_matrix) * active_float
+            per_trajectory_loss = weighted.sum(dim=0) / counts
+            valid_trajectories = active_mask.any(dim=0)
+            policy_loss = per_trajectory_loss[valid_trajectories].mean()
+        else:
+            policy_loss = -(logprob * adv).mean()
         if entropy_mask.any():
             entropy = entropy_norm[entropy_mask].mean()
             entropy_raw = entropy_all[entropy_mask].mean()

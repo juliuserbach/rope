@@ -47,4 +47,5 @@ generator:
   diffusion_depth: 3
   diffusion_batch_mul: 4
   use_class_conditioning: ${..use_class_conditioning}
+  use_random_start_token: true
   n_buffer_tokens: 0

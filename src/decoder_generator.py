@@ -1098,21 +1098,59 @@ class ArbitraryOrderGenerator(nn.Module):
             causal = True
         else:
             causal = False
-        decoder_out = self.forward(
-            history,
-            history_idx,
-            query_idx,
-            condition,
-            history_mask=history_mask,
-            history_is_latent=history_is_latent,
-            causal=causal
-        )  # (B, N_patches, dim_latent)
-        # put sequence in batch dimension for diffusion loss
-        target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
-        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        use_guidance_pair = bool(
+            isinstance(self.flow_head, diffusion_loss.MeanFlowLoss)
+            and getattr(self.flow_head, "guidance_enabled", False)
+            and self.use_class_conditioning
+            and condition is not None
+        )
+        if use_guidance_pair:
+            decoder_out_cond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=causal,
+            )  # (B, N_patches, dim_latent)
+            decoder_out_uncond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                None,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=True,
+                causal=causal,
+            )  # (B, N_patches, dim_latent)
+            target = target.reshape(-1, self.dim_patch)
+            decoder_out = torch.cat(
+                [
+                    decoder_out_cond.reshape(-1, self.dim_latent),
+                    decoder_out_uncond.reshape(-1, self.dim_latent),
+                ],
+                dim=0,
+            )
+            target = torch.cat([target, target], dim=0)
+        else:
+            decoder_out = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                causal=causal
+            )  # (B, N_patches, dim_latent)
+            # put sequence in batch dimension for diffusion loss
+            target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+            decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         # compute diffusion loss with optional micro-batching over diffusion_batch_mul
         reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
         batch_mul = int(self.diffusion_batch_mul)
+        head_kwargs = {"guidance_pair": True} if use_guidance_pair else {}
         if batch_mul <= 1:
             loss = self.flow_head(
                 target=target,
@@ -1120,6 +1158,7 @@ class ArbitraryOrderGenerator(nn.Module):
                 loss_weight=None,
                 deterministic=deterministic_loss,
                 reduction=reduction,
+                **head_kwargs,
             )
         else:
             target_rep = target.repeat(batch_mul, 1)
@@ -1130,6 +1169,7 @@ class ArbitraryOrderGenerator(nn.Module):
                 loss_weight=None,
                 deterministic=deterministic_loss,
                 reduction=reduction,
+                **head_kwargs,
             )
             if reduction == "none":
                 loss = loss.view(batch_mul, -1).mean(dim=0)
@@ -1616,21 +1656,59 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
         Returns:
             loss: diffusion loss
         """
-        decoder_out = self.forward(
-            history,
-            history_idx,
-            query_idx,
-            condition,
-            history_mask=history_mask,
-            history_is_latent=history_is_latent,
-            causal=True,
-        )  # (B, N_patches, dim_latent)
-        # put sequence in batch dimension for diffusion loss
-        target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
-        decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
+        use_guidance_pair = bool(
+            isinstance(self.flow_head, diffusion_loss.MeanFlowLoss)
+            and getattr(self.flow_head, "guidance_enabled", False)
+            and self.use_class_conditioning
+            and condition is not None
+        )
+        if use_guidance_pair:
+            decoder_out_cond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=False,
+                causal=True,
+            )
+            decoder_out_uncond = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                None,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                force_unconditional=True,
+                causal=True,
+            )
+            target = target.reshape(-1, self.dim_patch)
+            decoder_out = torch.cat(
+                [
+                    decoder_out_cond.reshape(-1, self.dim_latent),
+                    decoder_out_uncond.reshape(-1, self.dim_latent),
+                ],
+                dim=0,
+            )
+            target = torch.cat([target, target], dim=0)
+        else:
+            decoder_out = self.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                history_is_latent=history_is_latent,
+                causal=True,
+            )  # (B, N_patches, dim_latent)
+            # put sequence in batch dimension for diffusion loss
+            target = target.reshape(-1, self.dim_patch)  # (B * N_patches, dim_patch)
+            decoder_out = decoder_out.reshape(-1, self.dim_latent)  # (B * N_patches, dim_latent)
         # compute diffusion loss with optional micro-batching over diffusion_batch_mul
         reduction = "none" if (return_per_sample or return_per_step or loss_mask is not None) else "mean"
         batch_mul = int(self.diffusion_batch_mul)
+        head_kwargs = {"guidance_pair": True} if use_guidance_pair else {}
         if batch_mul <= 1:
             loss = self.flow_head(
                 target=target,
@@ -1638,6 +1716,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
                 loss_weight=None,
                 deterministic=deterministic_loss,
                 reduction=reduction,
+                **head_kwargs,
             )
         else:
             target_rep = target.repeat(batch_mul, 1)
@@ -1648,6 +1727,7 @@ class CausalSequenceGenerator(ArbitraryOrderGenerator):
                 loss_weight=None,
                 deterministic=deterministic_loss,
                 reduction=reduction,
+                **head_kwargs,
             )
             if reduction == "none":
                 loss = loss.view(batch_mul, -1).mean(dim=0)

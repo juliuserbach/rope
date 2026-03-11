@@ -224,8 +224,19 @@ def resolve_policy_observability(trainer_cfg: DictConfig) -> PolicyObservability
         "interval",
         "qualitative",
         "rollout_timing",
+        # inherited from trainer/base.yaml; must not be used in policy path
+        "profile",
+        "hooks",
+        "diagnostics",
+        "artifacts",
     }
     _validate_keys(cfg, allowed_top, "trainer.observability")
+    for legacy_key in ("profile", "hooks", "diagnostics", "artifacts"):
+        if legacy_key in cfg and cfg[legacy_key] is not None:
+            raise ValueError(
+                f"trainer.observability.{legacy_key} is unsupported in policy training. "
+                "Use mode-driven policy observability only."
+            )
 
     mode = _parse_policy_mode(
         _require_key(cfg, "mode", "trainer.observability"),

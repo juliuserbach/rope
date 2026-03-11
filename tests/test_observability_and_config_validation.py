@@ -68,8 +68,32 @@ class TestObservabilityAndValidation(unittest.TestCase):
                 }
             }
         )
-        with self.assertRaisesRegex(ValueError, "Unknown keys in trainer.observability"):
+        with self.assertRaisesRegex(ValueError, "unsupported in policy training"):
             resolve_policy_observability(trainer_cfg)
+
+    def test_policy_observability_allows_legacy_keys_when_null(self) -> None:
+        trainer_cfg = OmegaConf.create(
+            {
+                "observability": {
+                    "mode": "metrics",
+                    "interval": 10,
+                    "profile": None,
+                    "hooks": None,
+                    "diagnostics": None,
+                    "artifacts": None,
+                    "qualitative": {
+                        "interval": 20,
+                        "num_samples": 1,
+                        "sample_mode": "greedy",
+                        "fps": 4.0,
+                        "dir": "out/qual",
+                    },
+                    "rollout_timing": {"interval": 5},
+                }
+            }
+        )
+        parsed = resolve_policy_observability(trainer_cfg)
+        self.assertEqual(parsed.mode, "metrics")
 
     def test_policy_evaluation_missing_required_keys(self) -> None:
         trainer_cfg = OmegaConf.create({"evaluation": {"sample_mode": "greedy"}})
@@ -89,6 +113,23 @@ class TestObservabilityAndValidation(unittest.TestCase):
             }
         )
         with self.assertRaisesRegex(ValueError, "sample_mode"):
+            resolve_policy_evaluation_cfg(trainer_cfg)
+
+    def test_policy_evaluation_rejects_generator_only_keys_when_non_null(self) -> None:
+        trainer_cfg = OmegaConf.create(
+            {
+                "evaluation": {
+                    "eval_only": False,
+                    "interval": 0,
+                    "sample_mode": "greedy",
+                    "num_images": 16,
+                    "eval_batch_size": 8,
+                    "log_image_interval": 10,
+                    "num_eval_samples": None,
+                }
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported in policy training"):
             resolve_policy_evaluation_cfg(trainer_cfg)
 
     def test_generator_evaluation_requires_all_keys(self) -> None:

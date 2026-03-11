@@ -80,6 +80,40 @@ def _require_key(mapping: DictConfig | Dict[str, Any], key: str, path: str) -> A
     return mapping[key]
 
 
+def _resolve_generator_given_ratio(
+    *,
+    policy_given_ratio: float | Tensor,
+    given_ratio_cfg: Any,
+    sampling_mode: str,
+    policy_batch_size: int,
+    generator_batch_size: int,
+    device: torch.device,
+) -> float | Tensor:
+    """Return a generator-rollout compatible given-ratio input."""
+    if sampling_mode != "per_group":
+        return policy_given_ratio
+    if generator_batch_size == policy_batch_size:
+        return policy_given_ratio
+    return sample_given_ratio_for_update(
+        given_ratio_cfg,
+        sampling_mode=sampling_mode,
+        base_batch_size=generator_batch_size,
+        device=device,
+    )
+
+
+def _ensure_finite_tensor(value: Tensor, name: str, *, update_idx: int) -> None:
+    finite = torch.isfinite(value)
+    if bool(finite.all()):
+        return
+    bad = int((~finite).sum().item())
+    total = int(value.numel())
+    raise FloatingPointError(
+        f"Non-finite tensor '{name}' detected at update {update_idx} "
+        f"(bad={bad}/{total})."
+    )
+
+
 def run_policy_training(
     cfg: DictConfig,
     *,
@@ -230,6 +264,7 @@ def run_policy_training(
             image_size=image_size,
             img_channels=img_chs,
             batch_size=generator_batch_size,
+            loader_batch_size_override=generator_batch_size,
             num_workers=int(cfg.dataloader.num_workers),
             distributed=distributed,
             rank=rank,
@@ -757,7 +792,7 @@ def run_policy_training(
             tic.record()
         else:
             tic = time.time()
-        given_ratio = sample_given_ratio_for_update(
+        policy_given_ratio = sample_given_ratio_for_update(
             given_ratio_cfg,
             sampling_mode=given_ratio_sampling,
             base_batch_size=int(cfg.trainer.batch_size),
@@ -771,7 +806,7 @@ def run_policy_training(
                     env,
                     policy,
                     device,
-                    given_ratio,
+                    policy_given_ratio,
                     group_size=grpo_group_size,
                     policy_amp_context=policy_amp_context,
                     generator_amp_context=generator_amp_context,
@@ -812,6 +847,14 @@ def run_policy_training(
                         1000.0 * float(collection_time) / active_rows_value
                     )
         rewards = trajectory["rewards"]
+        _ensure_finite_tensor(rewards, "trajectory.rewards", update_idx=update_idx)
+        rollout_log_probs = trajectory.get("log_probs")
+        if torch.is_tensor(rollout_log_probs):
+            _ensure_finite_tensor(
+                rollout_log_probs,
+                "trajectory.log_probs",
+                update_idx=update_idx,
+            )
         active_mask = trajectory.get("active")
         if active_mask is None:
             active_mask = torch.ones_like(rewards, dtype=torch.bool)
@@ -874,6 +917,7 @@ def run_policy_training(
                 "At least one of grpo.outcome_coef or grpo.process_coef must be non-zero."
             )
         advantages = outcome_coef * outcome_adv + process_coef * process_adv
+        _ensure_finite_tensor(advantages, "advantages", update_idx=update_idx)
 
         adv_mean = advantages.mean()
         adv_std = advantages.std(unbiased=False)
@@ -974,6 +1018,14 @@ def run_policy_training(
 
         generator_loss_value: Optional[float] = None
         if optimiser_generator is not None:
+            generator_given_ratio = _resolve_generator_given_ratio(
+                policy_given_ratio=policy_given_ratio,
+                given_ratio_cfg=given_ratio_cfg,
+                sampling_mode=given_ratio_sampling,
+                policy_batch_size=policy_batch_size,
+                generator_batch_size=generator_batch_size,
+                device=device,
+            )
             with torch.no_grad():
                 # time to update generator
                 start_event = torch.cuda.Event(enable_timing=True)
@@ -984,7 +1036,7 @@ def run_policy_training(
                     generator_env,
                     policy,
                     device,
-                    given_ratio,
+                    generator_given_ratio,
                     group_size=1,
                     policy_amp_context=policy_amp_context,
                     generator_amp_context=generator_amp_context,

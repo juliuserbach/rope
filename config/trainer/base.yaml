@@ -27,6 +27,7 @@ evaluation:
 num_fid_eval_images: 50000
 num_vae_eval_images: 2048
 num_rfid_eval_images: 50000
+real_dataset_path: null
 fid_tmp_dir: null
 fid_cache_root: null
 fid_real_cache_name: null

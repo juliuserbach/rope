@@ -15,6 +15,7 @@ run:
   output_dir: ${hydra:run.dir}
 
 generator_checkpoint: ???
+generator_checkpoint_state_key: model
 freeze_generator: true
 
 save_policy: 

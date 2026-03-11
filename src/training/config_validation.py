@@ -83,9 +83,17 @@ def resolve_policy_evaluation_cfg(trainer_cfg: DictConfig) -> PolicyEvaluationCo
             "sample_mode",
             "num_images",
             "eval_batch_size",
+            # inherited from trainer/base.yaml; must stay null in policy path
+            "log_image_interval",
+            "num_eval_samples",
         },
         path,
     )
+    for legacy_key in ("log_image_interval", "num_eval_samples"):
+        if legacy_key in cfg and cfg[legacy_key] is not None:
+            raise ValueError(
+                f"trainer.evaluation.{legacy_key} is unsupported in policy training."
+            )
 
     sample_mode = str(_require_key(cfg, "sample_mode", path)).strip().lower()
     if sample_mode not in {"greedy", "sample"}:

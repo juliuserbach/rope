@@ -82,19 +82,91 @@ class TestMARHeadFactory(unittest.TestCase):
         self.assertIsInstance(bundle.adapter, FlowMatchHeadAdapter)
         self.assertTrue(hasattr(bundle.module, "num_sampling_steps"))
 
-    def test_meanflow_is_reserved(self) -> None:
+    def test_meanflow_factory_builds_internal_head(self) -> None:
         mar = _DummyMAR()
-        with self.assertRaises(NotImplementedError):
-            build_mar_head(
-                mar=mar,
-                head_cfg={"type": "meanflow"},
-                target_channels=8,
-                z_channels=8,
-                legacy_diffloss_d=3,
-                legacy_diffloss_w=64,
-                legacy_num_sampling_steps=16,
-                grad_checkpointing=False,
-            )
+        bundle = build_mar_head(
+            mar=mar,
+            head_cfg={
+                "type": "meanflow",
+                "depth": 2,
+                "width": 16,
+                "num_sampling_steps": 4,
+                "t_r_sampler": {
+                    "distribution": "uniform",
+                    "ratio_r_not_equal_t": 0.5,
+                    "condition_on": "t_delta",
+                },
+            },
+            target_channels=8,
+            z_channels=8,
+            legacy_diffloss_d=3,
+            legacy_diffloss_w=64,
+            legacy_num_sampling_steps=16,
+            grad_checkpointing=False,
+        )
+        self.assertEqual(bundle.head_type, "meanflow")
+        self.assertIsInstance(bundle.adapter, FlowMatchHeadAdapter)
+        self.assertTrue(hasattr(bundle.module, "num_sampling_steps"))
+
+    def test_meanflow_module_smoke_forward_and_sample(self) -> None:
+        mar = _DummyMAR()
+        bundle = build_mar_head(
+            mar=mar,
+            head_cfg={
+                "type": "meanflow",
+                "depth": 2,
+                "width": 16,
+                "num_sampling_steps": 4,
+            },
+            target_channels=8,
+            z_channels=8,
+            legacy_diffloss_d=3,
+            legacy_diffloss_w=64,
+            legacy_num_sampling_steps=16,
+            grad_checkpointing=False,
+        )
+        target = torch.randn(6, 8)
+        cond = torch.randn(6, 8)
+        loss = bundle.adapter.loss(target=target, z=cond, reduction="mean")
+        self.assertTrue(torch.isfinite(loss))
+        sampled = bundle.adapter.sample(z=cond, cfg=1.0)
+        self.assertEqual(sampled.shape, target.shape)
+
+    def test_meanflow_guidance_pair_loss_smoke(self) -> None:
+        mar = _DummyMAR()
+        bundle = build_mar_head(
+            mar=mar,
+            head_cfg={
+                "type": "meanflow",
+                "depth": 2,
+                "width": 16,
+                "num_sampling_steps": 4,
+                "guidance": {
+                    "enabled": True,
+                    "omega": 2.0,
+                    "kappa": 0.0,
+                    "uncond_prob": 0.1,
+                },
+            },
+            target_channels=8,
+            z_channels=8,
+            legacy_diffloss_d=3,
+            legacy_diffloss_w=64,
+            legacy_num_sampling_steps=16,
+            grad_checkpointing=False,
+        )
+        target = torch.randn(6, 8)
+        cond = torch.randn(6, 8)
+        uncond = torch.randn(6, 8)
+        paired_target = torch.cat([target, target], dim=0)
+        paired_cond = torch.cat([cond, uncond], dim=0)
+        loss = bundle.adapter.loss(
+            target=paired_target,
+            z=paired_cond,
+            reduction="mean",
+            guidance_pair=True,
+        )
+        self.assertTrue(torch.isfinite(loss))
 
 
 if __name__ == "__main__":
