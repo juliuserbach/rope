@@ -22,7 +22,7 @@ model:
 
 generator_checkpoint: checkpoints/encoder_decoder_generator_250k_steps.pt
 generator_checkpoint_state_key: model
-freeze_generator: false
+freeze_generator: true
 
 save_policy: 
 
@@ -30,7 +30,7 @@ logging:
   name: sudoku_policy_run
 
 trainer:
-  batch_size: 12
+  batch_size: 6
   precision: fp32
   policy_precision: bf16
   generator_precision: bf16
@@ -57,7 +57,7 @@ trainer:
       fps: 4.0
       dir: ${run.output_dir}/qualitative
     rollout_timing:
-      interval: ${grpo.log_interval}
+      interval: ${trainer.observability.qualitative.interval}
 
 optim:
   lr: 1e-5
