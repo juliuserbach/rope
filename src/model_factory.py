@@ -4,7 +4,7 @@ from typing import Any, Dict, Tuple
 
 import torch
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 
 def _ensure_cfg(model_cfg: DictConfig | Dict[str, Any]) -> DictConfig:
@@ -67,12 +67,15 @@ def inject_generator_defaults(model_cfg: DictConfig | Dict[str, Any]) -> Dict[st
     meta = resolve_model_meta(cfg)
     if "generator" in cfg:
         gen_cfg = cfg.generator
-        gen_cfg.N_patches = meta["num_patches"]
-        gen_cfg.dim_patch = meta["dim_patch"]
-        gen_cfg.patch_size = meta["patch_size"]
-        gen_cfg.dim_latent = meta["dim_latent"]
-        gen_cfg.n_classes = meta["n_classes"]
-        gen_cfg.use_class_conditioning = meta["use_class_conditioning"]
+        # Some structured configs don't predeclare these fields. Temporarily
+        # open the config so defaults can be injected safely.
+        with open_dict(gen_cfg):
+            gen_cfg.N_patches = meta["num_patches"]
+            gen_cfg.dim_patch = meta["dim_patch"]
+            gen_cfg.patch_size = meta["patch_size"]
+            gen_cfg.dim_latent = meta["dim_latent"]
+            gen_cfg.n_classes = meta["n_classes"]
+            gen_cfg.use_class_conditioning = meta["use_class_conditioning"]
     return meta
 
 
@@ -135,7 +138,9 @@ def build_generator_from_cfg(
             predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
             uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
             uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
             use_class_conditioning=meta["use_class_conditioning"],
+            n_memory_buffer_tokens=int(cfg.get("n_memory_buffer_tokens", 0)),
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
     elif generator_arch in {"causal_sequence", "causal"}:
@@ -168,7 +173,9 @@ def build_generator_from_cfg(
             predict_uncertainty=bool(cfg.get("predict_uncertainty", False)),
             uncertainty_logvar_min=float(cfg.get("uncertainty_logvar_min", -7.0)),
             uncertainty_logvar_max=float(cfg.get("uncertainty_logvar_max", 7.0)),
+            output_space=str(cfg.get("output_space", "v")),
             use_class_conditioning=meta["use_class_conditioning"],
+            n_memory_buffer_tokens=int(cfg.get("n_memory_buffer_tokens", 0)),
             n_buffer_tokens=int(cfg.get("n_buffer_tokens", 0)),
         ).to(device)
     else:

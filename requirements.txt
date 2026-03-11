@@ -11,10 +11,8 @@ torch
 torchvision
 tqdm
 wandb
-x-transformers
 pandas
 ema-pytorch
-rotary-embedding-torch
 jaxtyping
 webdataset
 ema-pytorch

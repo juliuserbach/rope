@@ -16,10 +16,12 @@ run:
 trainer:
   batch_size: 192
   online_encoding: true
-  eval_interval: 5000
-  log_attention_heatmaps: true
+  evaluation:
+    interval: 5000
+  observability:
+    hooks: [attention_heatmaps]
   eval_metrics: 
-    accuracy: pretrained_models/latent_classifier/latent_classifier_mlp_small.pt
+    accuracy: pretrained_models/classifiers/mnist_classifier.pth
     fid: false
     inception_score: false
   max_steps: 1000000
@@ -34,19 +36,3 @@ checkpoint:
 # optim:
 #   lr: 1e-4        # replace with the Sudoku learning rate you want
 #   scheduler: null
-
-# expose frequently used fields at the root for legacy modules
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-
-batch_size: ${trainer.batch_size}
-train_steps: ${trainer.max_steps}
-device: ${run.device}
-
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}

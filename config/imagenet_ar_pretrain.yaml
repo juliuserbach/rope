@@ -1,0 +1,36 @@
+defaults:
+  - trainer: base
+  - model: AR_L_d32_logit_d8_head
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+logging:
+  name: imagenet_ar_pretrain
+
+model:
+  n_classes: 1000
+  use_class_conditioning: true
+
+optim:
+  lr: 2e-4
+
+trainer:
+  training_mode: generator_only
+  generator_training_objective: wrapper
+  generator_trainable_scope: all
+  batch_size: 128
+  num_workers: 8
+  max_steps: 200000
+  online_encoding: false
+  eval_metrics:
+    fid: true
+    inception_score: true

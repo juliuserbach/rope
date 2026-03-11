@@ -635,6 +635,8 @@ class WebDatasetLatents(torch.utils.data.IterableDataset):
         latents_flip_key: Optional[str] = "moments_flip",
         latents_random_flip: bool = True,
         latent_scale: float = 0.2325,
+        label_key: Optional[str] = None,
+        default_label: int = -1,
         shuffle_buffer: int = 1000,
         target_transform: Optional[Callable[[Any], Any]] = None,
         epoch_length: Optional[int] = None,
@@ -655,9 +657,31 @@ class WebDatasetLatents(torch.utils.data.IterableDataset):
         self.latents_flip_key = latents_flip_key
         self.latents_random_flip = bool(latents_random_flip)
         self.latent_scale = latent_scale
+        self.label_key = str(label_key).strip() if label_key is not None and str(label_key).strip() else None
+        self.default_label = int(default_label)
         self.shuffle_buffer = shuffle_buffer
         self.target_transform = target_transform
         self.epoch_length = epoch_length
+
+    def _extract_label(self, sample: dict) -> Optional[int]:
+        if self.label_key is None:
+            return None
+        value = sample.get(self.label_key, sample.get(f"{self.label_key}.npy"))
+        if value is None:
+            return None
+        if isinstance(value, torch.Tensor):
+            if value.numel() == 0:
+                return None
+            return int(value.reshape(-1)[0].item())
+        if isinstance(value, np.ndarray):
+            if value.size == 0:
+                return None
+            return int(value.reshape(-1)[0].item())
+        if isinstance(value, (np.integer, int)):
+            return int(value)
+        if isinstance(value, (np.floating, float)):
+            return int(value)
+        return None
 
     def _process_sample(self, sample: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Process a single sample from WebDataset."""
@@ -684,9 +708,15 @@ class WebDatasetLatents(torch.utils.data.IterableDataset):
             attrs = sample.get("attributes.json")
             label = self.target_transform(attrs)
             if label is None:
-                label = torch.full((), -1, dtype=torch.long)
+                label = torch.full((), self.default_label, dtype=torch.long)
+        elif self.label_key is not None:
+            parsed_label = self._extract_label(sample)
+            if parsed_label is None:
+                label = torch.full((), self.default_label, dtype=torch.long)
+            else:
+                label = torch.tensor(parsed_label, dtype=torch.long)
         else:
-            label = torch.full((), -1, dtype=torch.long)
+            label = torch.full((), self.default_label, dtype=torch.long)
 
         return latent_tensor, label
 

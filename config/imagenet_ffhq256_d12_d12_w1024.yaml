@@ -1,0 +1,39 @@
+defaults:
+  - trainer: base
+  - model: imagenet256_d12_d12_w1024
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+logging:
+  name: imagenet_ffhq256_d12_d12_w1024
+
+optim:
+  lr: 5.0e-5
+
+trainer:
+  training_mode: generator_only
+  generator_training_objective: wrapper
+  generator_trainable_scope: all
+  batch_size: 12
+  num_workers: 8
+  max_steps: 200000
+  online_encoding: false
+  fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
+  fid_cache_root: ${data.fid_cache_root}
+  fid_real_cache_name: ${data.fid_real_cache_name}
+  eval_metrics:
+    fid: false
+    inception_score: false
+
+env:
+  prefill: none
+  condition_mode: labels

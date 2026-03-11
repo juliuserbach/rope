@@ -11,11 +11,12 @@ trainer:
   batch_size: 8
   vae_lr: 0.0
   max_steps: 1
-  eval_interval: 1
+  evaluation:
+    interval: 1
   fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
   fid_cache_root: ${oc.env:IMAGENET_RFID_CACHE_ROOT,/cluster/work/igp_psr/erbachj/projects/kosmos/outputs/fid_cache_imagenet_rfid}
   fid_real_cache_name: imagenet2012_val_resize${data.image_resolution}_centercrop_n${trainer.num_rfid_eval_images}
-  num_rfid_eval_images: 10000
+  num_rfid_eval_images: 50000
   num_vae_eval_images: ${trainer.num_rfid_eval_images}
   loss:
     lpips_weight: 0.0

@@ -1,10 +1,9 @@
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 from src.vae import AutoencoderKL
 
-import lpips
 import torch
 from torch.utils.data import DataLoader, Dataset
 from src.utils import get_vae_scale_factor, prefill_sudoku_history
@@ -12,13 +11,17 @@ if TYPE_CHECKING:
     from src.decoder_generator import ArbitraryOrderGenerator
 
 
-def _has_non_prefix_history_mask(history_mask: Optional[torch.Tensor]) -> bool:
-    if history_mask is None:
-        return False
-    mask_bool = history_mask.to(torch.bool)
-    if mask_bool.ndim != 2 or mask_bool.shape[1] <= 1:
-        return False
-    return bool(((~mask_bool[:, :-1]) & mask_bool[:, 1:]).any().item())
+def _require_key(mapping: Any, key: str, path: str) -> Any:
+    if mapping is None or key not in mapping:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return mapping[key]
+
+
+def _require_mapping(mapping: Any, key: str, path: str) -> Any:
+    value = _require_key(mapping, key, path)
+    if value is None or not hasattr(value, "__contains__"):
+        raise TypeError(f"{path}.{key} must be a mapping.")
+    return value
 
 
 def _add_timing(stats: Optional[Dict[str, float]], key: str, value: float) -> None:
@@ -50,6 +53,26 @@ def _timing_end(
     _add_timing(stats, key, time.perf_counter() - start)
 
 
+def _ensure_finite_tensor(
+    value: Optional[torch.Tensor],
+    name: str,
+    *,
+    step: Optional[int] = None,
+) -> None:
+    if not torch.is_tensor(value):
+        return
+    finite = torch.isfinite(value)
+    if bool(finite.all()):
+        return
+    bad = int((~finite).sum().item())
+    total = int(value.numel())
+    step_info = f" at step {step}" if step is not None else ""
+    raise FloatingPointError(
+        f"Environment encountered non-finite tensor '{name}'{step_info} "
+        f"(bad={bad}/{total})."
+    )
+
+
 class Environment():
     """
     Reinforcement learning environment class for image generation.
@@ -67,14 +90,40 @@ class Environment():
         self.device = device
         self.vae = vae
         self.online_encode = online_encode
-        self.lpips_fn = lpips.LPIPS(net='alex').to(device)
+        reward_cfg = _require_mapping(config, "reward", "env")
+        self.teacher_forcing = bool(_require_key(config, "teacher_forcing", "env"))
+        self.classifier_path = str(_require_key(config, "classifier_path", "env"))
+        self.condition_mode = str(
+            _require_key(config, "condition_mode", "env")
+        ).lower().strip()
+        if self.condition_mode not in {"labels", "givens_tokens", "none"}:
+            raise ValueError(
+                "env.condition_mode must be one of: labels, givens_tokens, none."
+            )
+        self.cfg_scale = float(_require_key(config, "cfg_scale", "env"))
+        givens_cfg = _require_mapping(config, "givens", "env")
+        self.givens_mode = str(_require_key(givens_cfg, "mode", "env.givens")).lower().strip()
+        if self.givens_mode not in {"random", "fixed"}:
+            raise ValueError("env.givens.mode must be 'random' or 'fixed'.")
+        self.givens_seed = int(_require_key(givens_cfg, "seed", "env.givens"))
+        self.givens_history_order = str(
+            _require_key(givens_cfg, "history_order", "env.givens")
+        ).lower().strip()
+        if self.givens_history_order not in {"random", "sorted", "canonical"}:
+            raise ValueError(
+                "env.givens.history_order must be 'random', 'sorted', or 'canonical'."
+            )
+        self.lpips_fn = None
+        lpips_weight = float(_require_key(reward_cfg, "lpips_weight", "env.reward"))
+        if bool(_require_key(config, "use_lpips", "env")) or lpips_weight > 0.0:
+            import lpips
+
+            self.lpips_fn = lpips.LPIPS(net="alex").to(device)
         # prepare dataloader iterator
         self.data_iter = iter(self.dataloader)
         self.config = config
-        prefill_mode = str(config.get("prefill", "sudoku")).lower().strip()
-        if prefill_mode in {"none", "off", "false", "0", "image", "images"}:
-            prefill_mode = "none"
-        elif prefill_mode != "sudoku":
+        prefill_mode = str(_require_key(config, "prefill", "env")).lower().strip()
+        if prefill_mode not in {"none", "sudoku"}:
             raise ValueError(f"Unsupported prefill mode '{prefill_mode}'.")
         self.prefill_mode = prefill_mode
         self.sudoku_mode = prefill_mode == "sudoku"
@@ -84,72 +133,88 @@ class Environment():
         self.seq_len = (image_size // patch_size) ** 2
         self.group_size = 1
         self.base_batch_size = None
-        self.diffusion_reward = config["reward"].get("diffusion_reward", False)
-        self.diffusion_reward_scale = config["reward"].get("diffusion_reward_scale", 0.1)
+        self.diffusion_reward = bool(
+            _require_key(reward_cfg, "diffusion_reward", "env.reward")
+        )
+        self.diffusion_reward_scale = float(
+            _require_key(reward_cfg, "diffusion_reward_scale", "env.reward")
+        )
+        self.diffusion_reward_batch_chunk = int(
+            _require_key(reward_cfg, "diffusion_reward_batch_chunk", "env.reward")
+        )
+        if self.diffusion_reward_batch_chunk < 0:
+            raise ValueError("env.reward.diffusion_reward_batch_chunk must be >= 0.")
         self.diffusion_reward_mode = str(
-            config["reward"].get("diffusion_reward_mode", "per_step")
+            _require_key(reward_cfg, "diffusion_reward_mode", "env.reward")
         ).lower()
-        self.log_prob_reward = config["reward"].get("log_prob_reward", False)
-        self.log_prob_reward_scale = config["reward"].get("log_prob_reward_scale", 1.0)
+        self.log_prob_reward = bool(_require_key(reward_cfg, "log_prob_reward", "env.reward"))
+        self.log_prob_reward_scale = float(
+            _require_key(reward_cfg, "log_prob_reward_scale", "env.reward")
+        )
         self.log_prob_reward_mode = str(
-            config["reward"].get("log_prob_reward_mode", "per_step")
+            _require_key(reward_cfg, "log_prob_reward_mode", "env.reward")
         ).lower()
         self.log_prob_reward_jacfwd = bool(
-            config["reward"].get("log_prob_reward_jacfwd", True)
+            _require_key(reward_cfg, "log_prob_reward_jacfwd", "env.reward")
         )
         self.log_prob_reward_num_samples = int(
-            config["reward"].get("log_prob_reward_num_samples", 1)
+            _require_key(reward_cfg, "log_prob_reward_num_samples", "env.reward")
         )
         if self.log_prob_reward_num_samples < 1:
             raise ValueError("log_prob_reward_num_samples must be >= 1.")
         self.log_prob_reward_noise_by_index = bool(
-            config["reward"].get("log_prob_reward_noise_by_index", False)
+            _require_key(reward_cfg, "log_prob_reward_noise_by_index", "env.reward")
         )
         self.log_prob_reward_compile = bool(
-            config["reward"].get("log_prob_reward_compile", False)
+            _require_key(reward_cfg, "log_prob_reward_compile", "env.reward")
         )
         log_prob_precision = str(
-            config["reward"].get("log_prob_reward_precision", "fp32")
+            _require_key(reward_cfg, "log_prob_reward_precision", "env.reward")
         ).lower()
-        if log_prob_precision in {"float32", "32"}:
-            log_prob_precision = "fp32"
-        elif log_prob_precision in {"auto", "same", "bf16", "bfloat16"}:
-            log_prob_precision = "match"
         if log_prob_precision not in {"fp32", "match"}:
             raise ValueError(
                 "log_prob_reward_precision must be 'fp32' or 'match'."
             )
         self.log_prob_reward_precision = log_prob_precision
         self.log_prob_reward_target = str(
-            config["reward"].get("log_prob_reward_target", "sample")
+            _require_key(reward_cfg, "log_prob_reward_target", "env.reward")
         ).lower()
-        if self.log_prob_reward_target in {"gt", "ground-truth", "groundtruth"}:
-            self.log_prob_reward_target = "ground_truth"
-        elif self.log_prob_reward_target in {"sample", "model", "pred"}:
-            self.log_prob_reward_target = "sample"
         if self.log_prob_reward_target not in {"sample", "ground_truth"}:
             raise ValueError(
                 "log_prob_reward_target must be 'sample' or 'ground_truth'."
             )
         self.divergence_method = str(
-            config["reward"].get("divergence_method", "exact")
+            _require_key(reward_cfg, "divergence_method", "env.reward")
         ).lower()
         self.hutchinson_noise_type = str(
-            config["reward"].get("hutchinson_noise_type", "rademacher")
+            _require_key(reward_cfg, "hutchinson_noise_type", "env.reward")
         ).lower()
         self.hutchinson_samples = int(
-            config["reward"].get("hutchinson_samples", 1)
+            _require_key(reward_cfg, "hutchinson_samples", "env.reward")
         )
-        self.solution_set_enabled = bool(config["reward"].get("solution_set", False))
-        self.solution_set_max = int(config["reward"].get("solution_set_max", 6))
-        validity_mode = str(config["reward"].get("validity_mode", "solvable")).lower().strip()
-        if validity_mode in {"valid", "validity", "local_validity"}:
-            validity_mode = "local"
+        self.solution_set_enabled = bool(_require_key(reward_cfg, "solution_set", "env.reward"))
+        self.solution_set_max = int(_require_key(reward_cfg, "solution_set_max", "env.reward"))
+        self.accuracy_reward_weight = float(_require_key(reward_cfg, "accuracy", "env.reward"))
+        self.positive_accuracy_reward = float(
+            _require_key(reward_cfg, "positive_accuracy_reward", "env.reward")
+        )
+        self.digit_accuracy_weight = float(_require_key(reward_cfg, "digit_accuracy", "env.reward"))
+        self.positive_digit_accuracy_reward = float(
+            _require_key(reward_cfg, "positive_digit_accuracy_reward", "env.reward")
+        )
+        self.negative_accuracy_penalty = float(
+            _require_key(reward_cfg, "negative_accuracy_penalty", "env.reward")
+        )
+        validity_mode = str(
+            _require_key(reward_cfg, "validity_mode", "env.reward")
+        ).lower().strip()
         if validity_mode not in {"solvable", "local"}:
             raise ValueError("reward.validity_mode must be 'solvable' or 'local'.")
         self.validity_mode = validity_mode
-        self.terminate_on_invalid = bool(config.get("terminate_on_invalid", False))
         self.generator_trainable = any(p.requires_grad for p in self.generator.parameters())
+        # Optional optimization: run expensive model path only on still-active rows.
+        # Disabled by default because compacted substeps can change numerics.
+        self.compact_active_substep = bool(config.get("compact_active_substep", False))
         self._fixed_givens_permutation = None
         self._fixed_givens_seed = None
         if self.log_prob_reward and self.log_prob_reward_mode != "per_step":
@@ -236,8 +301,8 @@ class Environment():
             )
         given_ratio_tensor = given_ratio_tensor.clamp(0.0, 1.0)
         self.given_ratio = given_ratio_tensor
-        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
-        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        digit_accuracy_weight = self.digit_accuracy_weight
+        positive_digit_accuracy_reward = self.positive_digit_accuracy_reward
         if (digit_accuracy_weight > 0.0 or positive_digit_accuracy_reward > 0.0) and gt_digits is None:
             raise ValueError(
                 "Digit accuracy reward enabled but ground-truth digits were not provided."
@@ -279,16 +344,9 @@ class Environment():
         if self.sudoku_mode:
             num_given = (self.seq_len * given_ratio_tensor).to(torch.long)
             permutation = None
-            givens_cfg = self.config.get("givens", None)
-            givens_mode = "random"
-            givens_seed = 0
-            givens_history_order = "random"
-            if givens_cfg is not None:
-                givens_mode = str(givens_cfg.get("mode", givens_mode)).lower().strip()
-                givens_seed = int(givens_cfg.get("seed", givens_seed))
-                givens_history_order = str(
-                    givens_cfg.get("history_order", givens_history_order)
-                ).lower().strip()
+            givens_mode = self.givens_mode
+            givens_seed = self.givens_seed
+            givens_history_order = self.givens_history_order
 
             if givens_mode == "fixed":
                 needs_init = (
@@ -355,22 +413,16 @@ class Environment():
             mask = torch.ones((batch_size, self.seq_len), device=device, dtype=torch.bool)
         history_latent = self.generator.to_latent(history)
         given_mask = mask.logical_not()
-        condition_mode = str(self.config.get("condition_mode", "labels")).lower()
-        if condition_mode in {"labels", "label"}:
+        condition_mode = self.condition_mode
+        if condition_mode == "labels":
             condition = label_condition
-        elif condition_mode in {
-            "givens_tokens",
-            "givens",
-            "history",
-            "history_only",
-            "none",
-        }:
+        elif condition_mode in {"givens_tokens", "none"}:
             # Givens are already part of the prefilled history/context.
             condition = None
         else:
             raise ValueError(
                 f"Unsupported condition_mode '{condition_mode}'. "
-                "Expected one of: labels, givens_tokens, givens, history, history_only, none."
+                "Expected one of: labels, givens_tokens, none."
             )
 
         solution_set = None
@@ -436,6 +488,14 @@ class Environment():
         done_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
         # track accumulated log probs for diagnostics
         accumulated_log_probs = torch.zeros(batch_size, device=device)
+        # Track the latest log-prob assigned to each patch index. This is used to
+        # make revisit rewards overwrite prior values instead of double-counting.
+        log_prob_per_patch = torch.zeros(
+            batch_size,
+            gt_patches.shape[1],
+            device=device,
+            dtype=torch.float32,
+        )
 
         self.mask = mask
         state = {
@@ -446,6 +506,7 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
+            'given_ratio': given_ratio_tensor,
             'history': history,
             'history_latent': history_latent,
             'history_idx': history_idx,
@@ -456,6 +517,7 @@ class Environment():
             'valid': valid,
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_per_patch': log_prob_per_patch,
             'log_prob_noise_by_index': log_prob_noise_by_index,
             'final_l1': None,
         }
@@ -488,9 +550,11 @@ class Environment():
         condition = state['condition']
         gt_digits = state.get('gt_digits')
         given_mask = state.get('given_mask')
+        given_ratio = state.get('given_ratio', self.given_ratio)
         kv_cache = state.get('kv_cache', None)
         active_kv_cache = kv_cache
-        if active_kv_cache is not None and _has_non_prefix_history_mask(history_mask):
+        if fast_rollout:
+            # Fast rollout does not call the generator decoder, so skip cache checks.
             active_kv_cache = None
         solution_set = state.get('solution_set')
         solution_mask = state.get('solution_mask')
@@ -500,6 +564,10 @@ class Environment():
             done_mask = torch.zeros(mask.shape[0], device=mask.device, dtype=torch.bool)
         active_mask = ~done_mask
         accumulated_log_probs = state.get('accumulated_log_probs', torch.zeros(mask.shape[0], device=mask.device))
+        log_prob_per_patch = state.get(
+            "log_prob_per_patch",
+            torch.zeros(mask.shape[0], mask.shape[1], device=mask.device, dtype=torch.float32),
+        )
         log_prob_noise_by_index = state.get('log_prob_noise_by_index')
         final_l1 = state.get('final_l1')
         sudoku_mode = self.sudoku_mode
@@ -517,17 +585,20 @@ class Environment():
 
         batch_size = mask.shape[0]
         batch_indices = torch.arange(batch_size, device=mask.device)
-        flat_query_idx = safe_query_idx.squeeze(-1)
-        if flat_query_idx.ndim == 0:
-            flat_query_idx = flat_query_idx.unsqueeze(0)
+        query_len = safe_query_idx.shape[1]
+        flat_query_idx = safe_query_idx[:, 0]
         target_patches = state['gt_patches']
-        target_patch = target_patches[batch_indices, flat_query_idx]
+        target_patch = torch.gather(
+            target_patches,
+            dim=1,
+            index=safe_query_idx.unsqueeze(-1).expand(-1, -1, target_patches.shape[-1]),
+        )
 
         if fast_rollout:
             fast_rollout_timer = _timing_start(timing, mask.device)
             # Fast teacher-forced rollout: skip generator/log-prob/reward computation.
             flat_query_idx = flat_query_idx.to(device=mask.device)
-            update_idx = flat_query_idx.unsqueeze(1)
+            update_idx = safe_query_idx
             current_vals = mask.gather(1, update_idx)
             updated_vals = torch.where(
                 active_mask.unsqueeze(1),
@@ -536,7 +607,7 @@ class Environment():
             )
             mask.scatter_(1, update_idx, updated_vals)
 
-            new_patch = target_patch.unsqueeze(1)
+            new_patch = target_patch
             target_latent_patch = self.generator.to_latent(new_patch)
             active_patch_mask = active_mask.view(batch_size, 1, 1)
             new_patch = torch.where(
@@ -547,6 +618,27 @@ class Environment():
                 target_latent_patch,
                 torch.zeros_like(target_latent_patch),
             )
+            if new_patch.dtype != history.dtype:
+                new_patch = new_patch.to(dtype=history.dtype)
+            if target_latent_patch.dtype != history_latent.dtype:
+                target_latent_patch = target_latent_patch.to(
+                    dtype=history_latent.dtype
+                )
+            if history_mask is None:
+                history_mask = torch.ones(
+                    history_idx.shape[0],
+                    history_idx.shape[1],
+                    device=history_idx.device,
+                    dtype=torch.bool,
+                )
+            revisit_active = active_mask.unsqueeze(1) & (current_vals == 0)
+            if bool(revisit_active.any().item()):
+                group_id = state.get("rollout_group_id", -1)
+                raise ValueError(
+                    f"Revisit selected in fast rollout at step {t} "
+                    f"(group_id={group_id}); append-only cache mode forbids overwrites."
+                )
+
             history = torch.cat([history, new_patch], dim=1)
             history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
             appended_idx = torch.where(
@@ -555,10 +647,8 @@ class Environment():
                 torch.full_like(safe_query_idx, -1),
             )
             history_idx = torch.cat([history_idx, appended_idx], dim=1)
-            if history_mask is None:
-                history_mask = torch.ones_like(history_idx, dtype=torch.bool)
             history_mask = torch.cat(
-                [history_mask, active_mask.view(batch_size, 1)], dim=1
+                [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
             )
 
             done_by_horizon = mask.sum(dim=1) == 0
@@ -580,13 +670,16 @@ class Environment():
                 'condition': condition,
                 'gt_digits': gt_digits,
                 'given_mask': given_mask,
+                'given_ratio': given_ratio,
                 'kv_cache': active_kv_cache,
                 'solution_set': solution_set,
                 'solution_mask': solution_mask,
                 'valid': valid_bool,
                 'done_mask': done_mask,
                 'accumulated_log_probs': accumulated_log_probs,
+                'log_prob_per_patch': log_prob_per_patch,
                 'log_prob_noise_by_index': log_prob_noise_by_index,
+                'rollout_group_id': state.get("rollout_group_id"),
                 'log_prob_sample_var': None,
                 'log_prob_mean_var': None,
                 'final_l1': final_l1,
@@ -598,7 +691,7 @@ class Environment():
 
         # When some samples have already terminated, run the expensive model path
         # only on active rows and merge back to the full batch.
-        if active_mask.any() and not bool(active_mask.all()):
+        if self.compact_active_substep and active_mask.any() and not bool(active_mask.all()):
             compact_active_timer = _timing_start(timing, mask.device)
             active_indices = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
             active_action = (
@@ -620,6 +713,7 @@ class Environment():
                 "condition": _slice_batch_tensor(condition),
                 "gt_digits": _slice_batch_tensor(gt_digits),
                 "given_mask": _slice_batch_tensor(given_mask),
+                "given_ratio": _slice_batch_tensor(given_ratio),
                 "history": history[active_indices],
                 "history_latent": history_latent[active_indices],
                 "history_idx": history_idx[active_indices],
@@ -631,6 +725,7 @@ class Environment():
                 "valid": prev_valid[active_indices].to(mask.dtype),
                 "done_mask": torch.zeros_like(done_mask[active_indices]),
                 "accumulated_log_probs": accumulated_log_probs[active_indices],
+                "log_prob_per_patch": log_prob_per_patch[active_indices],
                 "log_prob_noise_by_index": (
                     log_prob_noise_by_index[:, active_indices]
                     if torch.is_tensor(log_prob_noise_by_index)
@@ -639,6 +734,7 @@ class Environment():
                 "final_l1": (
                     final_l1[active_indices] if torch.is_tensor(final_l1) else final_l1
                 ),
+                "rollout_group_id": state.get("rollout_group_id"),
             }
             compact_next_state, compact_reward, _, compact_diffusion = self.step(
                 compact_state,
@@ -654,18 +750,21 @@ class Environment():
             # Rebuild full-batch tensors with a padded no-op transition for rows that
             # were already done before this step.
             compact_merge_timer = _timing_start(timing, mask.device)
+            step_growth = compact_next_state["history"].shape[1] - history[active_indices].shape[1]
+            if step_growth < 0:
+                raise ValueError("Compact step produced a shorter history, which is invalid.")
             history_pad = torch.zeros(
-                batch_size, 1, history.shape[-1], device=history.device, dtype=history.dtype
+                batch_size, step_growth, history.shape[-1], device=history.device, dtype=history.dtype
             )
             history_latent_pad = torch.zeros(
                 batch_size,
-                1,
+                step_growth,
                 history_latent.shape[-1],
                 device=history_latent.device,
                 dtype=history_latent.dtype,
             )
             history_idx_pad = torch.full(
-                (batch_size, 1),
+                (batch_size, step_growth),
                 -1,
                 device=history_idx.device,
                 dtype=history_idx.dtype,
@@ -675,7 +774,7 @@ class Environment():
             else:
                 base_history_mask = history_mask.to(dtype=torch.bool)
             history_mask_pad = torch.zeros(
-                batch_size, 1, device=base_history_mask.device, dtype=torch.bool
+                batch_size, step_growth, device=base_history_mask.device, dtype=torch.bool
             )
 
             merged_history = torch.cat([history, history_pad], dim=1)
@@ -701,6 +800,10 @@ class Environment():
             merged_accum_log_probs = accumulated_log_probs.clone()
             merged_accum_log_probs[active_indices] = compact_next_state[
                 "accumulated_log_probs"
+            ]
+            merged_log_prob_per_patch = log_prob_per_patch.clone()
+            merged_log_prob_per_patch[active_indices] = compact_next_state[
+                "log_prob_per_patch"
             ]
 
             merged_solution_mask = solution_mask
@@ -780,13 +883,16 @@ class Environment():
                 "condition": condition,
                 "gt_digits": gt_digits,
                 "given_mask": given_mask,
+                "given_ratio": given_ratio,
                 "kv_cache": None,
                 "solution_set": solution_set,
                 "solution_mask": merged_solution_mask,
                 "valid": merged_valid,
                 "done_mask": merged_done_mask,
                 "accumulated_log_probs": merged_accum_log_probs,
+                "log_prob_per_patch": merged_log_prob_per_patch,
                 "log_prob_noise_by_index": log_prob_noise_by_index,
+                "rollout_group_id": state.get("rollout_group_id"),
                 "log_prob_sample_var": merged_sample_var,
                 "log_prob_mean_var": merged_mean_var,
                 "final_l1": merged_final_l1,
@@ -797,19 +903,16 @@ class Environment():
             return next_state, reward, done, diffusion_loss
 
         # reward-mode flags (computed early to decide if we need a sampled patch)
-        accuracy_reward_weight = self.config["reward"].get("accuracy", 0.0)
-        positive_accuracy_reward = self.config["reward"].get("positive_accuracy_reward", 0.0)
-        digit_accuracy_weight = self.config["reward"].get("digit_accuracy", 0.0)
-        positive_digit_accuracy_reward = self.config["reward"].get("positive_digit_accuracy_reward", 0.0)
+        accuracy_reward_weight = self.accuracy_reward_weight
+        positive_accuracy_reward = self.positive_accuracy_reward
+        digit_accuracy_weight = self.digit_accuracy_weight
+        positive_digit_accuracy_reward = self.positive_digit_accuracy_reward
         solution_set_mode = bool(self.solution_set_enabled and solution_set is not None)
         digit_mode = (digit_accuracy_weight > 0.0) or (positive_digit_accuracy_reward > 0.0)
         structural_reward_mode = (accuracy_reward_weight > 0.0) or (positive_accuracy_reward > 0.0)
         needs_digit_check = digit_mode or solution_set_mode
-        needs_structural_check = (not digit_mode) and (not solution_set_mode) and (
-            self.terminate_on_invalid
-            or structural_reward_mode
-        )
-        need_sampled_patch = (not self.config.teacher_forcing) or needs_digit_check or needs_structural_check
+        needs_structural_check = (not digit_mode) and (not solution_set_mode) and structural_reward_mode
+        need_sampled_patch = (not self.teacher_forcing) or needs_digit_check or needs_structural_check
 
         # predict the next patch conditioning
         log_prob = None
@@ -817,7 +920,7 @@ class Environment():
         log_prob_sample_var = None
         log_prob_mean_var = None
         if self.log_prob_reward_target == "ground_truth":
-            log_prob_target = target_patch.unsqueeze(1)
+            log_prob_target = target_patch
         if self.log_prob_reward and self.log_prob_reward_mode == "per_step":
             num_samples = int(self.log_prob_reward_num_samples)
             decoder_forward_timer = _timing_start(timing, mask.device)
@@ -833,8 +936,11 @@ class Environment():
             _timing_end(
                 timing, "env/logprob_decoder_forward", decoder_forward_timer, mask.device
             )
-            query_len = safe_query_idx.shape[1] if safe_query_idx.dim() > 1 else 1
-            decoder_out_flat = decoder_out.view(-1, self.generator.dim_latent)
+            query_len = safe_query_idx.shape[1]
+            # Some generator adapters (e.g., MAR) expose a history latent size that
+            # differs from the diffusion-conditioning width returned by forward().
+            # Flatten using the runtime decoder output width to keep z/noise aligned.
+            decoder_out_flat = decoder_out.view(-1, decoder_out.shape[-1])
             force_fp32_logprob = self.log_prob_reward_precision == "fp32"
             disable_autocast = (
                 torch.autocast(device_type="cuda", enabled=False)
@@ -869,6 +975,7 @@ class Environment():
                         if self.log_prob_reward_compile
                         else self.generator.flow_head.log_prob
                     )
+                    logprob_eval_timer = _timing_start(timing, mask.device)
                     log_prob_flat = log_prob_fn(
                         x=target_for_logprob,
                         z=decoder_out_work,
@@ -877,10 +984,23 @@ class Environment():
                         hutchinson_noise_type=self.hutchinson_noise_type,
                         hutchinson_samples=self.hutchinson_samples,
                     )
+                    _timing_end(
+                        timing,
+                        "env/logprob_log_prob_eval",
+                        logprob_eval_timer,
+                        mask.device,
+                    )
                     if need_sampled_patch:
+                        logprob_sample_timer = _timing_start(timing, mask.device)
                         sampled_flat = self.generator.flow_head.sample(
                             z=decoder_out_work,
                             cfg=1.0,
+                        )
+                        _timing_end(
+                            timing,
+                            "env/logprob_sample_head",
+                            logprob_sample_timer,
+                            mask.device,
                         )
                         sampled_patch = sampled_flat.view(
                             batch_size, query_len, self.generator.dim_patch
@@ -903,10 +1023,7 @@ class Environment():
                             raise ValueError("log_prob_noise_by_index sequence length mismatch.")
                         if log_prob_noise_by_index.shape[3] != self.generator.dim_patch:
                             raise ValueError("log_prob_noise_by_index patch dimension mismatch.")
-                        if safe_query_idx.dim() == 1:
-                            query_idx_tensor = safe_query_idx.unsqueeze(1)
-                        else:
-                            query_idx_tensor = safe_query_idx
+                        query_idx_tensor = safe_query_idx
                         index = query_idx_tensor.unsqueeze(0).unsqueeze(-1).expand(
                             num_samples,
                             batch_size,
@@ -926,6 +1043,7 @@ class Environment():
                         if self.log_prob_reward_compile
                         else self.generator.flow_head.sample_with_log_prob
                     )
+                    logprob_sample_timer = _timing_start(timing, mask.device)
                     sampled_flat, log_prob_flat = sample_fn(
                         z=decoder_out_rep,
                         cfg=1.0,
@@ -934,6 +1052,12 @@ class Environment():
                         hutchinson_noise_type=self.hutchinson_noise_type,
                         hutchinson_samples=self.hutchinson_samples,
                         noise=noise_flat,
+                    )
+                    _timing_end(
+                        timing,
+                        "env/logprob_sample_with_log_prob",
+                        logprob_sample_timer,
+                        mask.device,
                     )
                     # end_event.record()
                     # torch.cuda.synchronize()
@@ -955,18 +1079,42 @@ class Environment():
             _timing_end(timing, "env/logprob_flow_block", logprob_flow_timer, mask.device)
         else:
             generate_timer = _timing_start(timing, mask.device)
-            sampled_patch, sampled_patch_latent = self.generator.generate(
-                history_latent,
-                history_idx,
+            generate_kwargs = dict(
+                history=history_latent,
+                history_idx=history_idx,
                 query_idx=safe_query_idx,
                 condition=condition,
+                cfg_scale=self.cfg_scale,
                 history_mask=history_mask,
                 cache=active_kv_cache,
             )
+            generate_out = None
+            if timing is not None:
+                generate_out = self.generator.generate(
+                    **generate_kwargs,
+                    return_timing=True,
+                )
+            else:
+                generate_out = self.generator.generate(**generate_kwargs)
+            if (
+                isinstance(generate_out, tuple)
+                and len(generate_out) == 3
+                and isinstance(generate_out[2], dict)
+            ):
+                sampled_patch, sampled_patch_latent, generator_timing = generate_out
+                conditioning_time = float(generator_timing["conditioning_forward"])
+                diffusion_time = float(generator_timing["diffusion_sample"])
+                _add_timing(timing, "env/generator_conditioning", conditioning_time)
+                _add_timing(timing, "env/diffusion_head_sample", diffusion_time)
+            else:
+                sampled_patch, sampled_patch_latent = generate_out
             _timing_end(timing, "env/generator_generate", generate_timer, mask.device)
+        _ensure_finite_tensor(sampled_patch, "sampled_patch", step=t)
+        _ensure_finite_tensor(sampled_patch_latent, "sampled_patch_latent", step=t)
+        _ensure_finite_tensor(log_prob, "log_prob", step=t)
         # update mask: set the generated patch to 0 (only for active samples)
         flat_query_idx = flat_query_idx.to(device=mask.device)
-        update_idx = flat_query_idx.unsqueeze(1)
+        update_idx = safe_query_idx
         current_vals = mask.gather(1, update_idx)
         updated_vals = torch.where(
             active_mask.unsqueeze(1),
@@ -976,7 +1124,7 @@ class Environment():
         mask.scatter_(1, update_idx, updated_vals)
 
         # per-step reward kept per sample (B,)
-        predicted_patch = sampled_patch.squeeze(1)
+        predicted_patch = sampled_patch
         reward = torch.zeros(batch_size, device=mask.device, dtype=predicted_patch.dtype)
         diffusion_loss = None
 
@@ -989,19 +1137,44 @@ class Environment():
                 history_idx,
                 safe_query_idx,
                 condition=condition,
-                target=target_patch.unsqueeze(1),
+                target=target_patch,
                 history_mask=history_mask,
                 deterministic_loss=True,
                 return_per_sample=True,
             )
-            reward = reward - diffusion_loss * self.config["reward"]["diffusion_reward_scale"]
+            reward = reward - diffusion_loss * self.diffusion_reward_scale
             _timing_end(timing, "env/diffusion_reward", diffusion_timer, mask.device)
+            _ensure_finite_tensor(diffusion_loss, "diffusion_loss", step=t)
         if self.log_prob_reward and log_prob is not None:
-            log_prob_per_sample = log_prob.sum(dim=1)
-            reward = reward + log_prob_per_sample * self.log_prob_reward_scale
-            # accumulate log probs for diagnostics (only for active samples)
-            accumulated_log_probs = accumulated_log_probs + torch.where(
-                active_mask, log_prob_per_sample, torch.zeros_like(log_prob_per_sample)
+            # Overwrite contribution for regenerated patch indices so reward reflects
+            # only the latest ("final") log-prob per patch location.
+            prev_log_prob = log_prob_per_patch.gather(1, safe_query_idx)
+            delta_log_prob = torch.where(
+                active_mask.unsqueeze(1),
+                log_prob - prev_log_prob,
+                torch.zeros_like(log_prob),
+            )
+            updated_log_prob = torch.where(
+                active_mask.unsqueeze(1),
+                log_prob,
+                prev_log_prob,
+            )
+            log_prob_per_patch.scatter_(1, safe_query_idx, updated_log_prob)
+
+            log_prob_delta_per_sample = delta_log_prob.sum(dim=1)
+            reward = reward + log_prob_delta_per_sample * self.log_prob_reward_scale
+            # Keep this diagnostic aligned with the effective final-score objective.
+            accumulated_log_probs = accumulated_log_probs + log_prob_delta_per_sample
+
+        if query_len > 1 and (
+            needs_digit_check
+            or needs_structural_check
+            or positive_accuracy_reward
+            or positive_digit_accuracy_reward
+            or self.negative_accuracy_penalty
+        ):
+            raise NotImplementedError(
+                "K-action policy mode currently supports log-prob and diffusion rewards only."
             )
 
         # Track validity per-sample. In "digit" mode, validity means "all predicted digits so far
@@ -1029,12 +1202,8 @@ class Environment():
                 raise ValueError("Digit or solution-set accuracy mode requires patch_size=1.")
             from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = self.config.get(
-                    "classifier_path",
-                    "pretrained_models/classifiers/mnist_classifier.pth",
-                )
                 self.sudoku_evaluator = MNISTSudokuEvaluation(
-                    classifier_path,
+                    self.classifier_path,
                     device=self.device,
                 )
             if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
@@ -1065,7 +1234,7 @@ class Environment():
                 valid_bool = torch.logical_and(prev_valid, digit_correct)
                 valid_per_sample = valid_bool.float()
                 if digit_accuracy_weight > 0.0:
-                    denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                    denom = ((1 - given_ratio) * self.seq_len).clamp_min(1)
                     step_weight = digit_accuracy_weight / denom
                     reward = reward + valid_per_sample * step_weight
 
@@ -1086,19 +1255,15 @@ class Environment():
             valid_bool = torch.logical_and(prev_valid, solution_alive)
             valid_per_sample = valid_bool.float()
             if accuracy_reward_weight > 0.0:
-                denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                denom = ((1 - given_ratio) * self.seq_len).clamp_min(1)
                 step_weight = accuracy_reward_weight / denom
                 reward = reward + valid_per_sample * step_weight
 
         if needs_structural_check:
             from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
             if not hasattr(self, "sudoku_evaluator"):
-                classifier_path = self.config.get(
-                    "classifier_path",
-                    "pretrained_models/classifiers/mnist_classifier.pth",
-                )
                 self.sudoku_evaluator = MNISTSudokuEvaluation(
-                    classifier_path,
+                    self.classifier_path,
                     device=self.device,
                 )
             # Build a partial canvas by scattering known patches + the newly predicted patch.
@@ -1143,23 +1308,18 @@ class Environment():
             valid_bool = torch.logical_and(prev_valid, valid)
             valid_per_sample = valid_bool.float()
             if accuracy_reward_weight > 0.0:
-                denom = ((1 - self.given_ratio) * self.seq_len).clamp_min(1)
+                denom = ((1 - given_ratio) * self.seq_len).clamp_min(1)
                 step_weight = accuracy_reward_weight / denom
                 reward = reward + valid_per_sample * step_weight
 
-        # Early termination when Sudoku becomes invalid
-        if self.terminate_on_invalid:
-            done_by_invalid = torch.logical_not(valid_bool)
-            if self.config.reward.get("negative_accuracy_penalty", 0.0):
-                reward = reward + done_by_invalid.float() * self.config.reward.negative_accuracy_penalty
-        else:
-            done_by_invalid = torch.zeros_like(done_mask)
+        _ensure_finite_tensor(reward, "reward", step=t)
+        _ensure_finite_tensor(accumulated_log_probs, "accumulated_log_probs", step=t)
         _timing_end(timing, "env/validity_checks", validity_timer, mask.device)
 
         # update history
         history_update_timer = _timing_start(timing, mask.device)
-        if self.config.teacher_forcing:
-            new_patch = target_patch.unsqueeze(1)
+        if self.teacher_forcing:
+            new_patch = target_patch
             # encode target patch to latent space
             target_latent_patch = self.generator.to_latent(new_patch)
         else:
@@ -1169,6 +1329,25 @@ class Environment():
         active_patch_mask = active_mask.view(batch_size, 1, 1)
         new_patch = torch.where(active_patch_mask, new_patch, torch.zeros_like(new_patch))
         target_latent_patch = torch.where(active_patch_mask, target_latent_patch, torch.zeros_like(target_latent_patch))
+        if new_patch.dtype != history.dtype:
+            new_patch = new_patch.to(dtype=history.dtype)
+        if target_latent_patch.dtype != history_latent.dtype:
+            target_latent_patch = target_latent_patch.to(dtype=history_latent.dtype)
+        if history_mask is None:
+            history_mask = torch.ones(
+                history_idx.shape[0],
+                history_idx.shape[1],
+                device=history_idx.device,
+                dtype=torch.bool,
+            )
+
+        revisit_active = active_mask.unsqueeze(1) & (current_vals == 0)
+        if bool(revisit_active.any().item()):
+            group_id = state.get("rollout_group_id", -1)
+            raise ValueError(
+                f"Revisit selected at step {t} (group_id={group_id}); "
+                "append-only cache mode forbids overwrites."
+            )
         history = torch.cat([history, new_patch], dim=1)
         history_latent = torch.cat([history_latent, target_latent_patch], dim=1)
         appended_idx = torch.where(
@@ -1177,13 +1356,12 @@ class Environment():
             torch.full_like(safe_query_idx, -1),
         )
         history_idx = torch.cat([history_idx, appended_idx], dim=1)
-        if history_mask is None:
-            history_mask = torch.ones_like(history_idx, dtype=torch.bool)
-        history_mask = torch.cat([history_mask, active_mask.view(batch_size, 1)], dim=1)
+        history_mask = torch.cat(
+            [history_mask, active_mask.view(batch_size, 1).expand(-1, query_len)], dim=1
+        )
 
         # once invalid, remain invalid
         valid_bool = torch.logical_and(state['valid'].to(torch.bool), valid_bool)
-        done_mask = torch.logical_or(done_mask, done_by_invalid)
         # Horizon when no patches remain to generate; still fall back to t limit as a safety net.
         done_by_horizon = mask.sum(dim=1) == 0
         done_mask = torch.logical_or(done_mask, done_by_horizon)
@@ -1210,12 +1388,8 @@ class Environment():
                 )
                 from src.mnist_sudoku_evaluation import MNISTSudokuEvaluation
                 if not hasattr(self, "sudoku_evaluator"):
-                    classifier_path = self.config.get(
-                        "classifier_path",
-                        "pretrained_models/classifiers/mnist_classifier.pth",
-                    )
                     self.sudoku_evaluator = MNISTSudokuEvaluation(
-                        classifier_path,
+                        self.classifier_path,
                         device=self.device,
                     )
                 if getattr(self.sudoku_evaluator, "uses_latent_classifier", False):
@@ -1242,9 +1416,9 @@ class Environment():
                 reward = reward + valid_per_sample * positive_accuracy_reward
             if digit_mode and positive_digit_accuracy_reward:
                 reward = reward + valid_per_sample * positive_digit_accuracy_reward
-            if self.config.reward.get("negative_accuracy_penalty", 0.0):
-                remaining_invalid = torch.logical_and(torch.logical_not(valid_bool), torch.logical_not(done_by_invalid))
-                reward = reward + remaining_invalid.float() * self.config.reward.negative_accuracy_penalty
+            if self.negative_accuracy_penalty:
+                remaining_invalid = torch.logical_not(valid_bool)
+                reward = reward + remaining_invalid.float() * self.negative_accuracy_penalty
             _timing_end(timing, "env/final_sudoku_eval", final_eval_timer, mask.device)
 
         next_state = {
@@ -1259,13 +1433,16 @@ class Environment():
             'condition': condition,
             'gt_digits': gt_digits,
             'given_mask': given_mask,
+            'given_ratio': given_ratio,
             'kv_cache': active_kv_cache,
             'solution_set': solution_set,
             'solution_mask': solution_mask,
             'valid': valid_bool,
             'done_mask': done_mask,
             'accumulated_log_probs': accumulated_log_probs,
+            'log_prob_per_patch': log_prob_per_patch,
             'log_prob_noise_by_index': log_prob_noise_by_index,
+            'rollout_group_id': state.get("rollout_group_id"),
             'log_prob_sample_var': log_prob_sample_var,
             'log_prob_mean_var': log_prob_mean_var,
             'final_l1': final_l1,

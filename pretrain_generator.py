@@ -1,4 +1,7 @@
-"""Hydra entrypoint for generator pre-training."""
+"""Hydra entrypoint for generator pre-training.
+
+Deprecated alias: prefer `train_generator.py` or `train_mar_generator.py`.
+"""
 
 import hydra
 from omegaconf import DictConfig

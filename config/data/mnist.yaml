@@ -1,17 +1,12 @@
 name: mnist
-# Legacy keys retained for backward compatibility
-dataset: torchvision.datasets.MNIST
-root: ${oc.env:MNIST_ROOT,data/MNIST}
-download: true
-img_size: ${model.img_size}
 num_classes: 10
 latent: false
 train:
   dataset:
     _target_: torchvision.datasets.MNIST
-    root: ${data.root}
+    root: ${oc.env:MNIST_ROOT,data/MNIST}
     train: true
-    download: ${data.download}
+    download: true
     transform:
       _target_: torchvision.transforms.Compose
       transforms:

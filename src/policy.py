@@ -6,6 +6,7 @@ Supports:
     - DiT (Diffusion Transformer)
 """
 from dataclasses import dataclass
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -17,9 +18,106 @@ import einops
 from einops.layers.torch import Rearrange
 from torch.distributions.categorical import Categorical
 from typing import Any, List, Optional, Tuple
-from x_transformers.attend import Intermediates
+from src.torch_transformer import Intermediates
 from src.decoder_generator import ArbitraryOrderDecoder, DecoderKVCache
 
+
+class SequentialMaskedKDistribution:
+    """
+    Multi-head categorical sampler with no-replacement masking across heads.
+    """
+
+    def __init__(self, logits: torch.Tensor, candidate_mask: torch.Tensor):
+        if logits.ndim != 3:
+            raise ValueError("Expected logits with shape (B, K, N).")
+        if candidate_mask.ndim != 2:
+            raise ValueError("Expected candidate_mask with shape (B, N).")
+        if logits.shape[0] != candidate_mask.shape[0] or logits.shape[2] != candidate_mask.shape[1]:
+            raise ValueError("logits and candidate_mask dimensions do not match.")
+        self.logits = logits
+        self.candidate_mask = candidate_mask.to(dtype=torch.bool, device=logits.device)
+        if not torch.all(self.candidate_mask.any(dim=1)):
+            raise RuntimeError("SequentialMaskedKDistribution requires at least one candidate per row.")
+
+    @property
+    def probs(self) -> torch.Tensor:
+        mask_fill = torch.finfo(self.logits.dtype).min
+        masked_logits = self.logits.masked_fill(~self.candidate_mask.unsqueeze(1), mask_fill)
+        return torch.softmax(masked_logits, dim=-1)
+
+    def _sample_impl(self, greedy: bool) -> torch.Tensor:
+        batch_size, k_heads, _ = self.logits.shape
+        avail = self.candidate_mask.clone()
+        actions = torch.full((batch_size, k_heads), -1, device=self.logits.device, dtype=torch.long)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            valid = avail.any(dim=1)
+            if not bool(valid.any()):
+                break
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            if greedy:
+                selected = masked_logits.argmax(dim=-1)
+            else:
+                selected = Categorical(logits=masked_logits).sample()
+            actions[valid, head] = selected[valid]
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, selected.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return actions
+
+    def sample(self) -> torch.Tensor:
+        return self._sample_impl(greedy=False)
+
+    def greedy_sample(self) -> torch.Tensor:
+        return self._sample_impl(greedy=True)
+
+    def log_prob(self, actions: torch.Tensor) -> torch.Tensor:
+        if actions.ndim != 2:
+            raise ValueError("Expected actions with shape (B, K).")
+        batch_size, k_heads = actions.shape
+        if batch_size != self.logits.shape[0] or k_heads != self.logits.shape[1]:
+            raise ValueError("Action shape does not match distribution shape.")
+        avail = self.candidate_mask.clone()
+        joint_log_prob = torch.zeros(batch_size, device=self.logits.device, dtype=self.logits.dtype)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            has_avail = avail.any(dim=1)
+            action_h = actions[:, head]
+            valid = has_avail & (action_h >= 0)
+            if not bool(valid.any()):
+                continue
+            safe_action = action_h.clamp(min=0, max=self.logits.shape[2] - 1)
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            log_probs = torch.log_softmax(masked_logits, dim=-1)
+            picked = log_probs.gather(1, safe_action.unsqueeze(-1)).squeeze(-1)
+            joint_log_prob = joint_log_prob + torch.where(valid, picked, torch.zeros_like(picked))
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, safe_action.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return joint_log_prob
+
+    def entropy(self) -> torch.Tensor:
+        batch_size, k_heads, _ = self.logits.shape
+        avail = self.candidate_mask.clone()
+        entropy_sum = torch.zeros(batch_size, device=self.logits.device, dtype=self.logits.dtype)
+        mask_fill = torch.finfo(self.logits.dtype).min
+        for head in range(k_heads):
+            valid = avail.any(dim=1)
+            if not bool(valid.any()):
+                break
+            masked_logits = self.logits[:, head, :].masked_fill(~avail, mask_fill)
+            log_probs = torch.log_softmax(masked_logits, dim=-1)
+            probs = torch.exp(log_probs)
+            ent = -(probs * log_probs).sum(dim=-1)
+            entropy_sum = entropy_sum + torch.where(valid, ent, torch.zeros_like(ent))
+            greedy_choice = masked_logits.argmax(dim=-1)
+            selected_mask = torch.zeros_like(avail)
+            selected_mask.scatter_(1, greedy_choice.unsqueeze(-1), True)
+            selected_mask = selected_mask & valid.unsqueeze(-1)
+            avail = avail & (~selected_mask)
+        return entropy_sum
 
 
 class PointerPolicy(nn.Module):
@@ -104,6 +202,7 @@ class GeneratorLogProbPlanner(nn.Module):
         hutchinson_noise_type: str = "rademacher",
         hutchinson_samples: int = 1,
         log_prob_compile: bool = False,
+        log_prob_precision: str = "match",
         score_num_samples: int = 1,
         deterministic: bool = True,
     ) -> None:
@@ -130,6 +229,14 @@ class GeneratorLogProbPlanner(nn.Module):
         self.hutchinson_noise_type = str(hutchinson_noise_type)
         self.hutchinson_samples = int(hutchinson_samples)
         self.log_prob_compile = bool(log_prob_compile)
+        normalized_precision = str(log_prob_precision).lower()
+        if normalized_precision in {"float32", "32"}:
+            normalized_precision = "fp32"
+        elif normalized_precision in {"auto", "same", "bf16", "bfloat16"}:
+            normalized_precision = "match"
+        if normalized_precision not in {"fp32", "match"}:
+            raise ValueError("log_prob_precision must be 'fp32' or 'match'.")
+        self.log_prob_precision = normalized_precision
         self.score_num_samples = int(score_num_samples)
         self.deterministic = bool(deterministic)
         # Keeps optimiser construction compatible with policy-training code paths.
@@ -173,28 +280,85 @@ class GeneratorLogProbPlanner(nn.Module):
                 query_idx[b, :c] = flat_positions[offset : offset + c]
                 offset += c
 
-        score = None
+        # Draw S independent noise samples per state and share each sample
+        # across all candidate locations (common-random-numbers ranking).
+        base_noise = torch.randn(
+            self.score_num_samples,
+            batch_size,
+            1,
+            self.generator.dim_patch,
+            device=history.device,
+            dtype=history.dtype,
+        )
+        log_prob_noise = base_noise.expand(
+            self.score_num_samples,
+            batch_size,
+            max_candidates,
+            self.generator.dim_patch,
+        ).contiguous()
         with torch.no_grad():
-            for _ in range(self.score_num_samples):
-                _, _, log_prob = self.generator.generate(
-                    history=history,
-                    history_idx=history_idx,
-                    query_idx=query_idx,
-                    condition=condition,
-                    history_mask=history_mask,
-                    cache=cache,
-                    return_log_prob=True,
-                    log_prob_target=None,
-                    log_prob_use_jacfwd=self.log_prob_use_jacfwd,
+            decoder_out = self.generator.forward(
+                history,
+                history_idx,
+                query_idx,
+                condition,
+                history_mask=history_mask,
+                causal=True,
+                cache=cache,
+            )
+            if hasattr(self.generator, "flow_head"):
+                sample_fn = (
+                    self.generator.flow_head.sample_with_log_prob_compiled
+                    if self.log_prob_compile
+                    else self.generator.flow_head.sample_with_log_prob
+                )
+            elif hasattr(self.generator, "_head_adapter"):
+                sample_fn = (
+                    self.generator._head_adapter.sample_with_log_prob_compiled
+                    if self.log_prob_compile
+                    else self.generator._head_adapter.sample_with_log_prob
+                )
+            else:
+                raise TypeError("Generator does not expose a supported log-prob sampling head.")
+
+            flat_z = decoder_out.reshape(-1, decoder_out.shape[-1])
+            # Exact divergence (jacfwd/jacrev) is significantly less robust under
+            # reduced precision + autocast (notably around LayerNorm kernels).
+            # Run this path in fp32 regardless of "match" to avoid runtime failures.
+            force_fp32_logprob = (
+                self.log_prob_precision == "fp32"
+                or self.divergence_method == "exact"
+            )
+            disable_autocast = (
+                torch.autocast(device_type="cuda", enabled=False)
+                if force_fp32_logprob and history.device.type == "cuda"
+                else nullcontext()
+            )
+            with disable_autocast:
+                working_dtype = torch.float32 if force_fp32_logprob else flat_z.dtype
+                flat_z_rep = flat_z.to(dtype=working_dtype).repeat(
+                    self.score_num_samples, 1
+                )
+                noise_flat = log_prob_noise.reshape(-1, self.generator.dim_patch).to(
+                    dtype=working_dtype
+                )
+
+                _, log_prob_flat = sample_fn(
+                    z=flat_z_rep,
+                    cfg=1.0,
+                    use_jacfwd=self.log_prob_use_jacfwd,
                     divergence_method=self.divergence_method,
                     hutchinson_noise_type=self.hutchinson_noise_type,
                     hutchinson_samples=self.hutchinson_samples,
-                    log_prob_compile=self.log_prob_compile,
+                    noise=noise_flat,
                 )
-                score = log_prob if score is None else (score + log_prob)
-        assert score is not None
-        if self.score_num_samples > 1:
-            score = score / float(self.score_num_samples)
+            # Compiled flow heads may return CUDAGraph-managed output buffers
+            # that are overwritten on the next invocation.
+            score = (
+                log_prob_flat.view(self.score_num_samples, batch_size, max_candidates)
+                .mean(dim=0)
+                .clone()
+            )
 
         # Scatter candidate scores back to full patch axis.
         score_full = torch.full(
@@ -282,6 +446,7 @@ class CausalOrderPlannerCache:
     layer_states: List[CausalSelfAttentionCache]
     key_padding_mask: Optional[torch.Tensor] = None  # True for padded positions.
     cached_len: int = 0
+    cached_valid_lens: Optional[torch.Tensor] = None
     last_hidden: Optional[torch.Tensor] = None
 
     def clone(self) -> "CausalOrderPlannerCache":
@@ -295,6 +460,9 @@ class CausalOrderPlannerCache:
             ],
             key_padding_mask=self.key_padding_mask.clone() if self.key_padding_mask is not None else None,
             cached_len=int(self.cached_len),
+            cached_valid_lens=(
+                self.cached_valid_lens.clone() if self.cached_valid_lens is not None else None
+            ),
             last_hidden=self.last_hidden.clone() if self.last_hidden is not None else None,
         )
     
@@ -631,6 +799,8 @@ class CausalOrderPlanner(nn.Module):
         positional_embedding: str = "sinusoidal",
         output_head: str = "dot",
         use_class_conditioning: bool = True,
+        thinking_steps: int = 8,
+        thinking_mode: str = "none",
     ) -> None:
         super().__init__()
         self.dim_model = int(pointer_d)
@@ -685,6 +855,16 @@ class CausalOrderPlanner(nn.Module):
             ]
         )
 
+        self.thinking_steps = int(thinking_steps)
+        if self.thinking_steps < 0:
+            raise ValueError("thinking_steps must be >= 0.")
+        mode = str(thinking_mode).strip().lower()
+        if mode in {"off", "false", "0"}:
+            mode = "none"
+        if mode not in {"none", "last_only"}:
+            raise ValueError("thinking_mode must be 'none' or 'last_only'.")
+        self.thinking_mode = mode
+
     def init_kv_cache(self) -> None:
         return CausalOrderPlannerCache(
             layer_states=[CausalSelfAttentionCache() for _ in self.layers],
@@ -718,6 +898,76 @@ class CausalOrderPlanner(nn.Module):
         scale = math.sqrt(self.dim_model)
         return torch.matmul(hidden, pos_all.t()) / scale
 
+    def _effective_candidate_mask(
+        self,
+        candidate_mask: torch.Tensor,
+        history_idx: torch.Tensor,
+        history_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.thinking_mode != "last_only" or self.thinking_steps <= 0:
+            return candidate_mask
+        if history_idx.numel() == 0:
+            return candidate_mask
+        if history_idx.shape != history_mask.shape:
+            raise ValueError("history_idx and history_mask must have the same shape.")
+
+        valid_history = history_mask.to(torch.bool)
+        valid_patch = valid_history & (history_idx >= 0) & (history_idx < self.num_patches)
+        if not bool(valid_patch.any()):
+            return candidate_mask
+
+        batch_size, seq_len = history_idx.shape
+        device = history_idx.device
+        batch_idx = torch.arange(batch_size, device=device)
+
+        safe_idx = history_idx.clamp(min=0, max=self.num_patches - 1)
+        visited = torch.zeros(
+            batch_size, self.num_patches, device=device, dtype=torch.bool
+        )
+        visited.scatter_(1, safe_idx, valid_patch)
+
+        generated_steps = valid_patch.sum(dim=1)
+        unique_steps = visited.sum(dim=1)
+        revisits_used = (generated_steps - unique_steps).clamp(min=0)
+        budget_available = revisits_used < self.thinking_steps
+        if not bool(budget_available.any()):
+            return candidate_mask
+
+        positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        masked_positions = torch.where(
+            valid_patch,
+            positions,
+            torch.full_like(positions, -1),
+        )
+        last_pos = masked_positions.max(dim=1).values
+        has_last = last_pos >= 0
+
+        enable_last = budget_available & has_last
+        if not bool(enable_last.any()):
+            return candidate_mask
+
+        last_patch = history_idx[batch_idx, last_pos.clamp(min=0)]
+        valid_last_patch = (last_patch >= 0) & (last_patch < self.num_patches)
+        enable_last = enable_last & valid_last_patch
+        if not bool(enable_last.any()):
+            return candidate_mask
+
+        effective_mask = candidate_mask.clone()
+        effective_mask[batch_idx[enable_last], last_patch[enable_last]] = True
+        return effective_mask
+
+    @staticmethod
+    def _last_valid_indices(token_mask: torch.Tensor) -> torch.Tensor:
+        if token_mask.ndim != 2:
+            raise ValueError("token_mask must have shape (B, L).")
+        if token_mask.shape[1] == 0:
+            return torch.zeros(token_mask.shape[0], device=token_mask.device, dtype=torch.long)
+        pos = torch.arange(token_mask.shape[1], device=token_mask.device, dtype=torch.long).unsqueeze(0)
+        pos = pos.expand(token_mask.shape[0], -1)
+        masked_pos = torch.where(token_mask, pos, torch.full_like(pos, -1))
+        last_idx = masked_pos.max(dim=1).values
+        return last_idx.clamp_min(0)
+
     def forward(
         self,
         history: torch.Tensor,
@@ -731,8 +981,8 @@ class CausalOrderPlanner(nn.Module):
         return_sequence_logits: bool = False,
         **_: Any,
     ) -> (
-        Tuple[Categorical, torch.Tensor]
-        | Tuple[Categorical, torch.Tensor, PointerAttentionSnapshot]
+        Tuple[Categorical | SequentialMaskedKDistribution, torch.Tensor]
+        | Tuple[Categorical | SequentialMaskedKDistribution, torch.Tensor, PointerAttentionSnapshot]
         | torch.Tensor
     ):
         device = history.device
@@ -762,6 +1012,7 @@ class CausalOrderPlanner(nn.Module):
             cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
             cache.key_padding_mask = None
             cache.cached_len = 0
+            cache.cached_valid_lens = None
             cache.last_hidden = None
             cache = None
 
@@ -816,8 +1067,7 @@ class CausalOrderPlanner(nn.Module):
                 if return_attn and attn_records is not None:
                     attn_records.append(attn)
 
-            token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
-            last_indices = (token_lengths - 1).long()
+            last_indices = self._last_valid_indices(token_mask_cat)
             batch_idx = torch.arange(B, device=device)
             last_hidden = x[batch_idx, last_indices]
         else:
@@ -826,6 +1076,17 @@ class CausalOrderPlanner(nn.Module):
             if cached_len > total_len:
                 raise ValueError("CausalOrderPlanner cache length exceeds token length.")
             key_padding_mask = ~token_mask_cat
+            valid_lens = token_mask_cat.to(dtype=torch.long).sum(dim=1)
+            if cache.cached_valid_lens is not None:
+                if cache.cached_valid_lens.shape != valid_lens.shape:
+                    raise ValueError("CausalOrderPlanner cache valid-length tensor shape mismatch.")
+                decreased = valid_lens < cache.cached_valid_lens
+                if bool(decreased.any()):
+                    bad_rows = decreased.nonzero(as_tuple=False).flatten().tolist()
+                    raise ValueError(
+                        "CausalOrderPlanner cache valid length decreased; append-only cache was violated "
+                        f"(bad_rows={bad_rows})."
+                    )
             if cached_len == 0:
                 attn_mask = self._build_causal_mask(total_len, device=device)
                 x = tokens_cat
@@ -837,13 +1098,13 @@ class CausalOrderPlanner(nn.Module):
                         return_attn=False,
                         cache=layer_cache,
                     )
-                token_lengths = token_mask_cat.sum(dim=1).clamp(min=1)
-                last_indices = (token_lengths - 1).long()
+                last_indices = self._last_valid_indices(token_mask_cat)
                 batch_idx = torch.arange(B, device=device)
                 last_hidden = x[batch_idx, last_indices]
                 cache.last_hidden = last_hidden
                 cache.cached_len = total_len
                 cache.key_padding_mask = key_padding_mask
+                cache.cached_valid_lens = valid_lens
             else:
                 delta = total_len - cached_len
                 if delta == 0:
@@ -851,6 +1112,7 @@ class CausalOrderPlanner(nn.Module):
                         cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
                         cache.key_padding_mask = None
                         cache.cached_len = 0
+                        cache.cached_valid_lens = None
                         cache.last_hidden = None
                         return self.forward(
                             history,
@@ -860,6 +1122,12 @@ class CausalOrderPlanner(nn.Module):
                             history_mask=history_mask,
                             cache=None,
                             return_attn=False,
+                        )
+                    if cache.cached_valid_lens is not None and bool(
+                        (valid_lens != cache.cached_valid_lens).any()
+                    ):
+                        raise ValueError(
+                            "CausalOrderPlanner cache valid lengths changed without appending tokens."
                         )
                     last_hidden = cache.last_hidden
                 else:
@@ -883,6 +1151,7 @@ class CausalOrderPlanner(nn.Module):
                         cache.layer_states = [CausalSelfAttentionCache() for _ in self.layers]
                         cache.key_padding_mask = None
                         cache.cached_len = 0
+                        cache.cached_valid_lens = None
                         cache.last_hidden = None
                         return self.forward(
                             history,
@@ -893,11 +1162,20 @@ class CausalOrderPlanner(nn.Module):
                             cache=None,
                             return_attn=False,
                         )
-                    update_mask = new_token_mask[:, -1].to(torch.bool)
-                    if update_mask.any():
+                    update_mask = new_token_mask.any(dim=1)
+                    if bool(update_mask.any()):
+                        rel_pos = torch.arange(delta, device=device, dtype=torch.long).unsqueeze(0)
+                        rel_pos = rel_pos.expand(B, -1)
+                        rel_last = torch.where(
+                            new_token_mask,
+                            rel_pos,
+                            torch.full_like(rel_pos, -1),
+                        ).max(dim=1).values.clamp_min(0)
+                        batch_idx = torch.arange(B, device=device)
+                        candidate_hidden = x[batch_idx, rel_last]
                         last_hidden = torch.where(
                             update_mask.unsqueeze(-1),
-                            x[:, -1, :],
+                            candidate_hidden,
                             cache.last_hidden,
                         )
                     else:
@@ -905,10 +1183,28 @@ class CausalOrderPlanner(nn.Module):
                     cache.last_hidden = last_hidden
                     cache.cached_len = total_len
                     cache.key_padding_mask = key_padding_mask
+                    cache.cached_valid_lens = valid_lens
 
-        logits = self._apply_head(last_hidden)
+        effective_candidate_mask = self._effective_candidate_mask(
+            candidate_mask=candidate_mask,
+            history_idx=history_idx,
+            history_mask=history_mask,
+        )
+
+        # Build sampling logits in fp32 and fail fast on non-finite rows.
+        # CUDA categorical sampling can assert on NaN/Inf probability rows; raise
+        # a clear error before sampling to avoid opaque device-side asserts.
+        logits = self._apply_head(last_hidden).to(dtype=torch.float32)
         mask_fill = torch.finfo(logits.dtype).min
-        logits = logits.masked_fill(~candidate_mask, mask_fill)
+        logits = logits.masked_fill(~effective_candidate_mask, mask_fill)
+        finite_rows = torch.isfinite(logits).all(dim=1)
+        if not bool(finite_rows.all()):
+            bad_rows = torch.nonzero(~finite_rows, as_tuple=False).view(-1)
+            preview = bad_rows[:8].tolist()
+            raise FloatingPointError(
+                "CausalOrderPlanner produced non-finite logits before sampling "
+                f"(bad_rows={preview}, total_bad={int((~finite_rows).sum().item())})."
+            )
 
         dist = Categorical(logits=logits)
         value = logits.new_zeros(B)
@@ -1024,11 +1320,15 @@ class BidirectionalPlanner(nn.Module):
         positional_embedding: str = "sinusoidal",
         output_head: str = "linear",
         use_class_conditioning: bool = True,
+        action_k: int = 1,
     ) -> None:
         super().__init__()
         self.dim_model = int(pointer_d)
         self.num_patches = int(N_patches)
         self.use_class_conditioning = bool(use_class_conditioning)
+        self.action_k = int(action_k)
+        if self.action_k < 1:
+            raise ValueError("action_k must be >= 1.")
         self.n_prefix_tokens = 1  # [CLS]-like state token
         self.n_condition_tokens = 1 if self.use_class_conditioning else 0
 
@@ -1058,10 +1358,13 @@ class BidirectionalPlanner(nn.Module):
         if head_type not in {"dot", "linear"}:
             raise ValueError("output_head must be 'dot' or 'linear'.")
         self.output_head = head_type
+        if self.action_k > 1 and self.output_head != "linear":
+            raise ValueError("action_k > 1 currently requires output_head='linear'.")
         if self.output_head == "linear":
             norm_layer = getattr(nn, "RMSNorm", nn.LayerNorm)
             self.head_norm = norm_layer(self.dim_model)
-            self.head = nn.Linear(self.dim_model, self.num_patches)
+            out_dim = self.num_patches if self.action_k == 1 else self.action_k * self.num_patches
+            self.head = nn.Linear(self.dim_model, out_dim)
         else:
             self.register_module("head_norm", None)
             self.register_module("head", None)
@@ -1094,7 +1397,10 @@ class BidirectionalPlanner(nn.Module):
             assert self.head_norm is not None
             assert self.head is not None
             normed = self.head_norm(hidden)
-            return self.head(normed)
+            logits = self.head(normed)
+            if self.action_k == 1:
+                return logits
+            return logits.view(*logits.shape[:-1], self.action_k, self.num_patches)
         if self.positional_embedding == "learned":
             pos_all = self.position_map
         else:
@@ -1227,10 +1533,12 @@ class BidirectionalPlanner(nn.Module):
         )
 
         logits = self._apply_head(state_hidden)
-        mask_fill = torch.finfo(logits.dtype).min
-        logits = logits.masked_fill(~candidate_mask, mask_fill)
-
-        dist = Categorical(logits=logits)
+        if self.action_k == 1:
+            mask_fill = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(~candidate_mask, mask_fill)
+            dist: Categorical | SequentialMaskedKDistribution = Categorical(logits=logits)
+        else:
+            dist = SequentialMaskedKDistribution(logits=logits, candidate_mask=candidate_mask)
         value = logits.new_zeros(B)
 
         if return_attn:
@@ -1262,7 +1570,9 @@ class BidirectionalPlanner(nn.Module):
         """
         B, L = history.shape[0], history.shape[1]
         if L == 0:
-            return history.new_empty(B, 0, self.num_patches)
+            if self.action_k == 1:
+                return history.new_empty(B, 0, self.num_patches)
+            return history.new_empty(B, 0, self.action_k, self.num_patches)
 
         if history_mask is None:
             history_mask = history_idx >= 0

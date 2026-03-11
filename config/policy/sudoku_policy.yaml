@@ -9,3 +9,5 @@ positional_embedding: sinusoidal
 output_head: linear
 n_classes: ${model.n_classes}
 use_class_conditioning: false
+thinking_mode: none
+thinking_steps: 1

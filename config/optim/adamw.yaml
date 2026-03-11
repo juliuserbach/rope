@@ -1,7 +1,7 @@
 name: adamw
 _target_: torch.optim.AdamW
 lr: 0.00002
-weight_decay: 1e-4
+weight_decay: 0.2
 betas: [0.9, 0.95]
 eps: 1e-8
 scheduler: 
@@ -10,4 +10,4 @@ scheduler:
   args: []
   kwargs:
     T_0: ${trainer.max_steps}
-    eta_min: 1.0e-6
+    eta_min: 1.0e-5

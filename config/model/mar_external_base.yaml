@@ -1,0 +1,70 @@
+name: mar_external_base
+# Latent-space canvas size (e.g. 16x16 VAE latents for 256x256 images).
+img_size: 16
+patch_size: 1
+img_chs: 16
+dim_latent: 16
+n_classes: 1000
+use_class_conditioning: true
+label_drop_prob: 0.0
+grad_checkpointing: false
+num_diffusion_steps: ${.generator.num_sampling_steps}
+generator:
+  _target_: src.mar_generator.ExternalMARGenerator
+  # MAR backbone config (matches pretrained_models/mar/checkpoint-last.pth).
+  img_size: ${..img_size}
+  vae_stride: 1
+  patch_size: ${..patch_size}
+  encoder_embed_dim: 768
+  encoder_depth: 12
+  encoder_num_heads: 12
+  decoder_embed_dim: 768
+  decoder_depth: 12
+  decoder_num_heads: 12
+  mlp_ratio: 4.0
+  vae_embed_dim: ${..img_chs}
+  mask_ratio_min: 0.7
+  label_drop_prob: 0.1
+  mar_num_classes: 1000
+  attn_dropout: 0.1
+  proj_dropout: 0.1
+  buffer_size: 64
+  diffloss_d: 6
+  diffloss_w: 1024
+  num_sampling_steps: 100
+  head:
+    # Supported: diffloss | flowmatch | meanflow.
+    type: diffloss
+    # When true, force FP32 computation in head loss even under BF16 autocast.
+    # Defaults to true for flowmatch, false for diffloss if omitted.
+    train_fp32: false
+    # FlowMatch-only options (ignored when type=diffloss).
+    # When true, initialize flow head from compatible MAR diffloss weights.
+    # Set false to keep flow head random when loading legacy MAR checkpoints.
+    init_from_mar_diffloss: true
+    depth: ${..diffloss_d}
+    width: ${..diffloss_w}
+    num_sampling_steps: ${..num_sampling_steps}
+    logit_sampling:
+      enabled: false
+      mean: 0.0
+      std: 1.0
+    uncertainty_head:
+      enabled: false
+      logvar_min: -7.0
+      logvar_max: 7.0
+    # MeanFlow-only options.
+    t_r_sampler:
+      distribution: logit-normal  # logit-normal | uniform
+      ratio_r_not_equal_t: 1.0
+      condition_on: t_delta       # t_delta | r_t | r_t_delta
+    adaptive_weight:
+      p: 0.0
+      c: 1.0e-3
+    guidance:
+      enabled: false
+      omega: 1.0
+      kappa: 0.0
+      uncond_prob: 0.1
+  diffusion_batch_mul: 4
+  grad_checkpointing: ${..grad_checkpointing}

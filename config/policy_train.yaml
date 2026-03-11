@@ -15,16 +15,15 @@ run:
   output_dir: ${hydra:run.dir}
 
 generator_checkpoint: ???
+generator_checkpoint_state_key: model
 freeze_generator: true
 
 save_policy: 
 
 trainer:
   batch_size: 8
-  eval_batch_size: 128
   compile_policy: false
   online_encoding: false
-  eval_interval: 1000
   real_dataset_path: ${data.fid_dataset}
   fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
   fid_cache_root: ${data.fid_cache_root}
@@ -33,6 +32,19 @@ trainer:
   eval_metrics: 
     fid: true
     inception_score: true
+  evaluation:
+    interval: 1000
+    eval_batch_size: 128
+  observability:
+    mode: artifacts
+    qualitative:
+      interval: ${grpo.log_interval}
+      num_samples: 1
+      sample_mode: greedy
+      fps: 4.0
+      dir: ${run.output_dir}/qualitative
+    rollout_timing:
+      interval: ${grpo.log_interval}
 
 grpo:
   total_updates: 100000
@@ -40,8 +52,8 @@ grpo:
   minibatch_size: 128
   group_size: 32
   adv_norm_eps: 1e-5
-  outcome_coef: 1.0
-  process_coef: 0.0
+  outcome_coef: 0.
+  process_coef: 1.0
   outcome_terminal_only: false
   lr: 1e-5
   clip_coef: 0.5
@@ -55,25 +67,3 @@ dataloader:
 
 env:
   prefill: none
-
-qualitative:
-  enabled: true
-  interval: ${grpo.log_interval}
-  num_samples: 1
-  sample_mode: greedy
-  fps: 4.0
-  dir: ${run.output_dir}/qualitative
-
-# expose frequently used fields
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-batch_size: ${trainer.batch_size}
-device: ${run.device}
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}
-pointer_d: ${policy.pointer_d}

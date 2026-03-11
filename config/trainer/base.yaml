@@ -1,19 +1,33 @@
 _target_: src.trainer.Trainer
 batch_size: 256
-max_steps: 1000000
+max_steps: 250000
 grad_accum_steps: 1
 num_workers: 4
 precision: float32
 online_encoding: false
 online_encoding_use_mode: true
-log_interval: 50
-eval_interval: 10000
-log_img_interval: 1000
-save_eval_samples_to_disk: true
-log_attention_heatmaps: True
+
+observability:
+  profile: minimal
+  hooks: []
+  interval: 50
+  diagnostics:
+    all_ranks: false
+    interval: 200
+    stall_trace_timeout_seconds: 0
+  artifacts:
+    save_eval_samples_to_disk: false
+    num_eval_samples: 4
+
+evaluation:
+  interval: 25000
+  log_image_interval: 1000
+  num_eval_samples: 4
+
 num_fid_eval_images: 50000
 num_vae_eval_images: 2048
 num_rfid_eval_images: 50000
+real_dataset_path: null
 fid_tmp_dir: null
 fid_cache_root: null
 fid_real_cache_name: null
@@ -21,16 +35,20 @@ fid_samples_find_deep: false
 fid_distributed: true
 vae_eval_lpips_net: alex
 distributed_timeout_seconds: 7200
+
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
   interval: 5000
   keep_last: 5
-  save_on_exit: true
+  save_best: false
+  best_metric: null
+  best_mode: max
+  save_final: true
   load_path: null
   load_strict: true
-num_eval_samples: 4
-ema_decay: 0.99
+
+ema_decay: 0.9999
 vae_ema_decay: ${trainer.ema_decay}
 eval_metrics:
   fid: true
@@ -38,10 +56,10 @@ eval_metrics:
   rfid: false
   psnr: false
   lpips: false
-gradient_logging:
-  per_layer: false
-  enabled: false
+
 training_mode: generator_only   # generator_only | vae_only | joint | vae_then_joint
+generator_trainable_scope: all  # all | flow_head_only
+generator_training_objective: wrapper  # wrapper | mar_native
 vae_pretrain_steps: 0
 vae_lr: ${optim.lr}
 vae_weight_decay: ${optim.weight_decay}

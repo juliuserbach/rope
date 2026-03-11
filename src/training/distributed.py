@@ -74,7 +74,24 @@ def is_rank0(rank: int) -> bool:
     return rank == 0
 
 
-def barrier_if_distributed() -> None:
-    """Block until all distributed workers reach this point."""
-    if dist.is_available() and dist.is_initialized():
-        dist.barrier()
+def barrier_if_distributed(device: Optional[torch.device] = None) -> None:
+    """Block until all distributed workers reach this point.
+
+    For NCCL, pass an explicit device id to avoid ambiguous rank->GPU mapping.
+    """
+    if not dist.is_available() or not dist.is_initialized():
+        return
+
+    if dist.get_backend() == "nccl":
+        if device is not None and device.type == "cuda":
+            device_index = device.index
+        elif torch.cuda.is_available():
+            device_index = torch.cuda.current_device()
+        else:
+            device_index = None
+
+        if device_index is not None:
+            dist.barrier(device_ids=[int(device_index)])
+            return
+
+    dist.barrier()

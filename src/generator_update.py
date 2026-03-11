@@ -128,7 +128,10 @@ def generator_update(
         except TypeError as exc:
             if "return_train_loss" not in str(exc):
                 raise
-            loss_seq = base_generator.train_step(**train_step_kwargs)
+            raise RuntimeError(
+                "Generator forward must support `return_train_loss` for co-training updates. "
+                "Unwrapped `train_step` fallback was removed to keep DDP gradient sync safe."
+            ) from exc
     loss_seq = loss_seq.float()
     if not torch.isfinite(loss_seq).all():
         print("[Warning] Generator loss sequence is non-finite; skipping update.")
@@ -139,7 +142,7 @@ def generator_update(
         print("[Warning] Generator loss is non-finite; skipping update.")
         return stats
 
-    optimiser.zero_grad()
+    optimiser.zero_grad(set_to_none=True)
     generator_loss.backward()
     if max_grad_norm is not None and max_grad_norm > 0:
         grad_norm = nn.utils.clip_grad_norm_(generator.parameters(), max_grad_norm)

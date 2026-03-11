@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import torch
 from hydra.utils import to_absolute_path
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 
 def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
@@ -26,6 +26,25 @@ def _normalize_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
     return normalized
 
 
+def _to_plain_cfg(cfg: DictConfig | Dict[str, Any] | None) -> Dict[str, Any]:
+    if cfg is None:
+        raise ValueError("trainer.checkpoint must be provided.")
+    if OmegaConf.is_config(cfg):
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+        if not isinstance(resolved, dict):
+            raise TypeError("trainer.checkpoint must resolve to a mapping.")
+        return dict(resolved)
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    raise TypeError("trainer.checkpoint must be a mapping.")
+
+
+def _require(cfg: Dict[str, Any], key: str, path: str) -> Any:
+    if key not in cfg:
+        raise ValueError(f"Missing required key '{key}' in {path}.")
+    return cfg[key]
+
+
 class CheckpointManager:
     """Manages checkpoint saving with interval, keep-last, save-best, and save-final logic.
 
@@ -35,23 +54,63 @@ class CheckpointManager:
     """
 
     def __init__(self, cfg: Optional[DictConfig]) -> None:
-        self.enabled = bool(cfg and cfg.get("enabled", True))
+        path = "trainer.checkpoint"
+        cfg_dict = _to_plain_cfg(cfg)
+        allowed = {
+            "enabled",
+            "dir",
+            "interval",
+            "keep_last",
+            "save_best",
+            "best_metric",
+            "best_mode",
+            "save_final",
+            "load_path",
+            "load_strict",
+        }
+        unknown = set(cfg_dict.keys()) - allowed
+        if unknown:
+            raise ValueError(
+                f"Unknown keys in {path}: {', '.join(sorted(unknown))}. "
+                f"Allowed keys: {', '.join(sorted(allowed))}"
+            )
+
+        enabled_value = _require(cfg_dict, "enabled", path)
+        if not isinstance(enabled_value, bool):
+            raise TypeError(f"{path}.enabled must be a bool.")
+        self.enabled = enabled_value
         if not self.enabled:
             return
 
-        dir_cfg = cfg.get("dir", "checkpoints")
+        dir_cfg = _require(cfg_dict, "dir", path)
         self.directory = Path(to_absolute_path(str(dir_cfg))).expanduser()
         self.directory.mkdir(parents=True, exist_ok=True)
 
-        self.interval = int(cfg.get("interval", 0))
-        self.keep_last = max(0, int(cfg.get("keep_last", 0)))
-        self.save_best = bool(cfg.get("save_best", False))
-        self.best_metric = cfg.get("best_metric", None)
-        self.best_mode = str(cfg.get("best_mode", "max")).lower()
+        self.interval = int(_require(cfg_dict, "interval", path))
+        if self.interval < 0:
+            raise ValueError("trainer.checkpoint.interval must be >= 0.")
+        self.keep_last = int(_require(cfg_dict, "keep_last", path))
+        if self.keep_last < 0:
+            raise ValueError("trainer.checkpoint.keep_last must be >= 0.")
+
+        save_best_value = _require(cfg_dict, "save_best", path)
+        if not isinstance(save_best_value, bool):
+            raise TypeError("trainer.checkpoint.save_best must be a bool.")
+        self.save_best = save_best_value
+        self.best_metric = _require(cfg_dict, "best_metric", path)
+        if self.save_best and self.best_metric is None:
+            raise ValueError(
+                "trainer.checkpoint.best_metric must be set when save_best is true."
+            )
+
+        self.best_mode = str(_require(cfg_dict, "best_mode", path)).lower()
         if self.best_mode not in {"max", "min"}:
-            raise ValueError("checkpoint.best_mode must be 'max' or 'min'.")
-        save_final_cfg = cfg.get("save_final", cfg.get("save_on_exit", True))
-        self.save_final_flag = bool(save_final_cfg)
+            raise ValueError("trainer.checkpoint.best_mode must be 'max' or 'min'.")
+
+        save_final_value = _require(cfg_dict, "save_final", path)
+        if not isinstance(save_final_value, bool):
+            raise TypeError("trainer.checkpoint.save_final must be a bool.")
+        self.save_final_flag = save_final_value
 
         self._saved_paths: List[Path] = []
         self._best_value: Optional[float] = None
@@ -160,10 +219,7 @@ class CheckpointManager:
             return
         while len(self._saved_paths) > self.keep_last:
             oldest = self._saved_paths.pop(0)
-            try:
-                oldest.unlink()
-            except OSError:
-                pass
+            oldest.unlink()
 
     def _maybe_save_best(
         self,

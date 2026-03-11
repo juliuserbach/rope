@@ -14,7 +14,7 @@ run:
   output_dir: ${hydra:run.dir}
 
 trainer:
-  batch_size: 64
+  batch_size: 32
   # eval_interval: 1000
   # log_img_interval: 50
   fid_tmp_dir: ${oc.env:TMPDIR,/tmp}/kosmos_fid_tmp
@@ -23,7 +23,7 @@ trainer:
   fid_distributed: true
 
 optim:
-  lr: 0.0002
+  lr: 0.0001
 
 eval_metrics:
   fid: true
@@ -34,20 +34,3 @@ logging:
 
 env:
   prefill: none
-
-# expose frequently used fields at the root for legacy modules
-img_size: ${model.img_size}
-image_size: ${env.image_size}
-patch_size: ${env.patch_size}
-dim_latent: ${model.dim_latent}
-n_classes: ${model.n_classes}
-num_diffusion_steps: ${model.generator.num_diffusion_steps}
-img_chs: ${model.img_chs}
-
-batch_size: ${trainer.batch_size}
-train_steps: ${trainer.max_steps}
-device: ${run.device}
-
-latent: ${env.latent}
-use_lpips: ${env.use_lpips}
-pointer_d: ${env.pointer_d}

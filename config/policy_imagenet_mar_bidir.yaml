@@ -1,0 +1,88 @@
+defaults:
+  - trainer: policy
+  - model: mar_external_base
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - policy: imagenet_mar_policy_bidir
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+generator_checkpoint: pretrained_models/mar/checkpoint-last.pth
+generator_checkpoint_state_key: model_ema
+freeze_generator: true
+
+save_policy:
+
+logging:
+  name: imagenet_mar_policy_bidir_k4
+
+trainer:
+  batch_size: 1
+  generator_batch_size: ${.batch_size}
+  precision: fp32
+  policy_precision: bf16
+  generator_precision: bf16
+  compile_policy: false
+  online_encoding: false
+  eval_metrics:
+    fid: false
+    inception_score: false
+  evaluation:
+    interval: 2000
+    eval_batch_size: 128
+  observability:
+    mode: artifacts
+    qualitative:
+      interval: ${grpo.log_interval}
+      num_samples: 1
+      sample_mode: greedy
+      fps: 4.0
+      dir: ${run.output_dir}/qualitative
+    rollout_timing:
+      interval: ${grpo.log_interval}
+
+grpo:
+  total_updates: 100000
+  grpo_epochs: 1
+  minibatch_size: 128
+  group_size: 4
+  adv_norm_eps: 1e-5
+  outcome_coef: 1.0
+  process_coef: 0.0
+  outcome_terminal_only: false
+  lr: 1e-5
+  clip_coef: 0.5
+  gamma: 1.0
+  entropy_coef: 0.00
+  max_grad_norm: 0.5
+  log_interval: 50
+
+dataloader:
+  num_workers: ${trainer.num_workers}
+
+env:
+  prefill: none
+  condition_mode: none
+  given_ratio_sampling: per_update
+  reward:
+    diffusion_reward: false
+    log_prob_reward: true
+    log_prob_reward_scale: 1.0
+    log_prob_reward_mode: per_step
+    log_prob_reward_num_samples: 1
+    log_prob_reward_precision: match
+    log_prob_reward_compile: true
+    hutchinson_samples: 1
+    accuracy: 0
+    digit_accuracy: 0
+    positive_accuracy_reward: 0
+    positive_digit_accuracy_reward: 0.0
+    negative_accuracy_penalty: 0
+    solution_set: false

@@ -1,0 +1,52 @@
+defaults:
+  - trainer: base
+  - model: mar_external_base
+  - data: imagenet2012_kl16_wds
+  - optim: adamw
+  - logging: wandb
+  - env: base
+  - vae: kl16
+  - _self_
+
+run:
+  seed: 42
+  device: cuda
+  output_dir: ${hydra:run.dir}
+
+logging:
+  name: imagenet_mar_diffloss_lr0_sanity
+
+optim:
+  lr: 0.0
+  scheduler: null
+
+trainer:
+  training_mode: generator_only
+  generator_training_objective: mar_native
+  generator_trainable_scope: all
+  batch_size: 16
+  num_workers: 8
+  max_steps: 1
+  observability:
+    interval: 1
+    artifacts:
+      num_eval_samples: 8
+  evaluation:
+    interval: 1
+    log_image_interval: 1
+    num_eval_samples: 8
+  online_encoding: false
+  eval_metrics:
+    fid: false
+    inception_score: false
+  checkpoint:
+    load_path: pretrained_models/mar/checkpoint-last.pth
+    save_on_exit: false
+
+model:
+  generator:
+    num_sampling_steps: 100
+    head:
+      type: diffloss
+      train_fp32: false
+      num_sampling_steps: ${..num_sampling_steps}

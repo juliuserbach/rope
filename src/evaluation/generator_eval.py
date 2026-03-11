@@ -230,17 +230,31 @@ def log_eval_samples(
     if vae_module is not None:
         vae_module.eval()
     
-    # sample deterministic labels if using class conditioning if num_classes is
-    if num_classes is not None and num_classes > 0:
-        labels = torch.arange(num_classes, device=device).repeat(math.ceil(num_images / num_classes))[:num_images]
-    else:
-        labels = None
-
     use_class_conditioning = getattr(model, "use_class_conditioning", True)
-    if labels is not None:
-        labels = labels.to(device=device, dtype=torch.long)
-    elif use_class_conditioning:
-        raise ValueError("Class conditioning enabled but dataset did not provide labels.")
+    labels_from_batch = False
+    labels = None
+    if use_class_conditioning:
+        batch_labels: torch.Tensor | None = None
+        if batch is not None:
+            _, batch_labels_raw = batch
+            if batch_labels_raw is not None:
+                batch_labels = batch_labels_raw.to(device=device, dtype=torch.long).view(-1)
+
+        if batch_labels is not None and batch_labels.numel() >= batch_size:
+            candidate = batch_labels[:batch_size]
+            if torch.all(candidate >= 0):
+                labels = candidate
+                labels_from_batch = True
+        if labels is None:
+            if num_classes is None or num_classes <= 0:
+                raise ValueError(
+                    "Class conditioning enabled but no valid labels were available. "
+                    "Provide a labelled batch or set num_classes > 0."
+                )
+            labels = torch.arange(num_classes, device=device).repeat(
+                math.ceil(batch_size / num_classes)
+            )[:batch_size].to(dtype=torch.long)
+
     was_training = model.training
     model.eval()
     model = unwrap_model(model)
@@ -366,18 +380,15 @@ def log_eval_samples(
         and given_cell_mask is not None
     ):
         recon_for_eval = reconstructions.to(device=device)
-        if originals_latent is None:
+        if originals is None:
             raise RuntimeError(
-                "Latent classifier requested but originals are not available in latent space."
+                "Sudoku visualization requested but originals are unavailable."
             )
-        recon_latents = recon.to(device=device)
-        originals_for_eval = originals_latent.to(
-            device=device, dtype=recon_latents.dtype
-        )
+        originals_for_eval = originals.to(device=device)
 
         mask = given_cell_mask.to(device=device)
-        pred_digits = sudoku_evaluator.classify_latents(recon_latents)
-        original_digits = sudoku_evaluator.classify_latents(originals_for_eval)
+        pred_digits = sudoku_evaluator.classify_digits(recon_for_eval)
+        original_digits = sudoku_evaluator.classify_digits(originals_for_eval)
         givens_grid = torch.zeros_like(original_digits)
         givens_grid[mask] = original_digits[mask]
         violation_visuals_cpu = sudoku_evaluator.visualize_predictions(
@@ -390,9 +401,13 @@ def log_eval_samples(
     attention_logged_images: list[wandb.Image] | None = (
         [] if (wandb_run is not None and log_attention_heatmaps) else None
     )
+    show_reference_panel = batch is not None and originals is not None
+    if use_class_conditioning and not labels_from_batch:
+        show_reference_panel = False
+
     for idx in range(num_to_save):
         panels: list[torch.Tensor] = []
-        if batch is not None and originals is not None:
+        if show_reference_panel:
             # expand to 1 channel to 3 channels if needed
             originals_ = originals[idx].expand(3, -1, -1)
             panels.append(originals_)
@@ -404,9 +419,7 @@ def log_eval_samples(
         if save_to_disk and save_dir_step is not None:
             sample_path = save_dir_step / f"sample_{idx:02d}.png"
             save_image(comparison, sample_path, nrow=len(panels))
-            if logged_images is not None:
-                logged_images.append(wandb.Image(str(sample_path)))
-        elif logged_images is not None:
+        if logged_images is not None:
             grid = make_grid(comparison, nrow=len(panels))
             logged_images.append(wandb.Image(grid, caption=f"sample {idx:02d}"))
 
@@ -449,17 +462,12 @@ def log_eval_samples(
                     )
                 heatmaps_saved += 1
                 if attention_logged_images is not None:
-                    if save_to_disk and heatmap_dir is not None:
-                        attention_logged_images.append(
-                            wandb.Image(str(heatmap_path), caption=title)
-                        )
-                    else:
-                        attention_image = heatmap.detach().float().cpu()
-                        if attention_image.ndim == 2:
-                            attention_image = attention_image.unsqueeze(0)
-                        attention_logged_images.append(
-                            wandb.Image(attention_image, caption=title)
-                        )
+                    attention_image = heatmap.detach().float().cpu()
+                    if attention_image.ndim == 2:
+                        attention_image = attention_image.unsqueeze(0)
+                    attention_logged_images.append(
+                        wandb.Image(attention_image, caption=title)
+                    )
         if heatmaps_saved:
             if save_to_disk and heatmap_dir is not None:
                 print(f"[Eval] Saved {heatmaps_saved} attention maps to {heatmap_dir}")
@@ -529,11 +537,7 @@ def log_vae_reconstructions(
         if save_to_disk and save_dir_step is not None:
             sample_path = save_dir_step / f"sample_{idx:02d}.png"
             save_image(comparison, sample_path, nrow=2)
-            if logged_images is not None:
-                logged_images.append(
-                    wandb.Image(str(sample_path), caption="original | reconstruction")
-                )
-        elif logged_images is not None:
+        if logged_images is not None:
             grid = make_grid(comparison, nrow=2)
             logged_images.append(
                 wandb.Image(grid, caption="original | reconstruction")

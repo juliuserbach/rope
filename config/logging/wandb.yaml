@@ -2,5 +2,7 @@ name: wandb
 project: kosmos
 entity: null
 mode: online
+dir: ${hydra:run.dir}/wandb
+init_timeout: 240
 tags:
   - generator

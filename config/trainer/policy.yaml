@@ -9,10 +9,11 @@ generator_precision: ${.precision}
 max_steps: 0
 compile_policy: false
 compile_generator: false
+generator_ema_decay: ${trainer.ema_decay}
+policy_ema_decay: 0.99
 # When true, generator finetune rollouts use fast teacher forcing (GT patches only).
-# Note: there is no second teacher-forced replay pass; this only affects the
-# generator data collection step.
 generator_teacher_forcing: true
+
 checkpoint:
   enabled: true
   dir: ${hydra:run.dir}/checkpoints
@@ -24,32 +25,30 @@ checkpoint:
   save_final: true
   load_path: null
   load_strict: true
-gradient_logging:
-  per_layer: false
-  enabled: false
 
-greedy_success_rate:
-  enabled: false
+evaluation:
+  eval_only: false
+  interval: 1000
+  sample_mode: greedy
+  num_images: ${trainer.num_fid_eval_images}
+  eval_batch_size: ${trainer.batch_size}
+  # inherited from trainer/base.yaml; must stay null in policy path
+  log_image_interval: null
+  num_eval_samples: null
+
+observability:
+  mode: off
   interval: ${grpo.log_interval}
-
-log_policy_heatmaps: true
-log_generator_logprob_heatmaps: true
-policy_viz_interval: 100
-log_logprob_by_step: false
-log_logprob_by_step_interval: ${grpo.log_interval}
-
-signal_noise:
-  enabled: false
-  interval: 1
-  batch_size: 1
-  num_actions: 1
-  num_samples: 8
-  step: 0
-  mode: sample
-  include_policy_action: true
-  share_noise_across_actions: false
-
-rollout_timing:
-  # Enables synchronized per-phase rollout profiling (adds overhead).
-  enabled: false
-  interval: ${grpo.log_interval}
+  # inherited from trainer/base.yaml; must stay null in policy path
+  profile: null
+  hooks: null
+  diagnostics: null
+  artifacts: null
+  qualitative:
+    interval: ${grpo.log_interval}
+    num_samples: 1
+    sample_mode: greedy
+    fps: 4.0
+    dir: ${run.output_dir}/qualitative
+  rollout_timing:
+    interval: ${grpo.log_interval}

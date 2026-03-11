@@ -7,17 +7,14 @@ logging:
   mode: disabled
 
 trainer:
-  eval_interval: 0
-  log_policy_heatmaps: false
-  log_generator_logprob_heatmaps: false
-  rollout_timing:
-    enabled: true
-    interval: 1
+  evaluation:
+    interval: 0
+  observability:
+    mode: metrics
+    rollout_timing:
+      interval: 1
   checkpoint:
     enabled: false
-
-qualitative:
-  enabled: false
 
 grpo:
   # Keep benchmark runs short by default.

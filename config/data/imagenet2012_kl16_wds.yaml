@@ -1,0 +1,62 @@
+name: imagenet2012_kl16_wds
+
+# Root directory for ImageNet inputs and latent outputs.
+root: ${oc.env:IMAGENET_ROOT,data/ImageNet}
+
+# KL16 latent shard patterns produced by:
+# - external/mar/main_cache.py --cache_format wds
+# - or scripts/cache_imagenet_kl16_to_wds.py
+train_shard_pattern: ${oc.env:IMAGENET_TRAIN_KL16_WDS_PATTERN,${data.root}/train_kl16_wds/*.tar}
+val_shard_pattern: ${oc.env:IMAGENET_VAL_KL16_WDS_PATTERN,${data.root}/val_kl16_wds/*.tar}
+
+# Optional FID settings (for generator/image evaluation).
+fid_dataset: ${oc.env:IMAGENET_FID_DATASET,${data.root}/imagenet_val_images_256}
+fid_cache_root: ${oc.env:IMAGENET_FID_CACHE_ROOT,${hydra:run.dir}/fid_cache}
+fid_real_cache_name: ${oc.env:IMAGENET_FID_CACHE_NAME,imagenet2012_val_real}
+
+latent: true
+latent_scale: ${oc.decode:${oc.env:IMAGENET_KL16_SCALE,0.2325}}
+train_epoch_length: ${oc.decode:${oc.env:IMAGENET_TRAIN_EPOCH_LENGTH,1281167}}
+val_epoch_length: ${oc.decode:${oc.env:IMAGENET_VAL_EPOCH_LENGTH,50000}}
+train_shuffle_buffer: ${oc.decode:${oc.env:IMAGENET_TRAIN_SHUFFLE_BUFFER,8000}}
+val_shuffle_buffer: ${oc.decode:${oc.env:IMAGENET_VAL_SHUFFLE_BUFFER,1}}
+
+train:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetLatents
+    shard_pattern: ${data.train_shard_pattern}
+    latents_key: moments
+    latents_flip_key: moments_flip
+    latents_random_flip: true
+    latent_scale: ${data.latent_scale}
+    label_key: cls
+    default_label: -1
+    shuffle_buffer: ${data.train_shuffle_buffer}
+    target_transform: null
+    epoch_length: ${data.train_epoch_length}
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: true
+    num_workers: ${trainer.num_workers}
+    pin_memory: true
+
+val:
+  dataset:
+    _target_: data.ffhq_dataloader.WebDatasetLatents
+    shard_pattern: ${data.val_shard_pattern}
+    latents_key: moments
+    latents_flip_key: moments_flip
+    latents_random_flip: false
+    latent_scale: ${data.latent_scale}
+    label_key: cls
+    default_label: -1
+    shuffle_buffer: ${data.val_shuffle_buffer}
+    target_transform: null
+    epoch_length: ${data.val_epoch_length}
+  loader:
+    batch_size: ${trainer.batch_size}
+    shuffle: false
+    drop_last: false
+    num_workers: 1
+    pin_memory: true

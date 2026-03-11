@@ -28,8 +28,6 @@ from PIL import Image
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
-from data import ffhq_dataloader
-
 try:
     import torch_fidelity
 except Exception:  # pragma: no cover - informative fallback
@@ -448,6 +446,11 @@ def _calculate_torch_fidelity_metrics(
         if real_dataset_path is None:
             raise ValueError("real_dataset_path must be set when computing FID.")
         resolved_real_path = _resolve_real_dataset_path(Path(real_dataset_path), samples_find_deep)
+        if not resolved_real_path.exists():
+            raise FileNotFoundError(
+                "FID real dataset path does not exist. "
+                f"Configured path: '{real_dataset_path}', resolved path: '{resolved_real_path}'."
+            )
         fid_kwargs = dict(common_kwargs)
         fid_kwargs.update(
             {

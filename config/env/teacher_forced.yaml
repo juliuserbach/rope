@@ -3,9 +3,12 @@ patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
 teacher_forcing: true
-terminate_on_invalid: false
+prefill: sudoku
+given_ratio: null
+given_ratio_sampling: per_update
+cfg_scale: 1.0
 classifier_path: pretrained_models/classifiers/mnist_classifier.pth
-condition_mode: givens_tokens  # labels | givens_tokens (alias for history-only)
+condition_mode: givens_tokens  # labels | givens_tokens | none
 givens:
   # "random": sample a new givens mask each reset (but shared within GRPO groups).
   # "fixed": use the same givens mask every reset (useful for single-instance overfit).
@@ -21,6 +24,7 @@ reward:
   lpips_weight: 0.0
   diffusion_reward: false
   diffusion_reward_scale: 0.0
+  diffusion_reward_batch_chunk: 0
   log_prob_reward: true
   log_prob_reward_scale: 1.0
   log_prob_reward_mode: per_step
