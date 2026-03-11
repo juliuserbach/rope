@@ -37,7 +37,7 @@ Advances one environment step with selected patch index/indices.
 Important behavior:
 - Updates masks/history and handles revisit logic.
 - Can run in `fast_rollout=True` teacher-forced mode (skips expensive reward path).
-- Maintains and rewinds/resets KV caches when needed.
+- Uses strict append-only KV cache updates; non-prefix or non-uniform cached histories raise errors.
 - Computes reward terms from `env.reward.*` config.
 - Returns next state, reward, done flags, and diagnostics.
 
@@ -56,7 +56,6 @@ Main presets:
 - `given_ratio`: null, scalar, range, or discrete list (sampled by trainer)
 - `given_ratio_sampling`: `per_update` or `per_group`
 - `condition_mode`: `labels`, `givens_tokens`, or `none`
-- `terminate_on_invalid`: end trajectories after invalid move states
 - `teacher_forcing`: toggles teacher-forced behavior in policy workflows
 - `givens.mode`: `random` or `fixed`
 - `givens.history_order`: `random` or `sorted`

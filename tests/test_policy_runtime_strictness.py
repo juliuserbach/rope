@@ -26,6 +26,12 @@ class _DummyPolicy(torch.nn.Module):
         raise RuntimeError("Not used in strictness tests.")
 
 
+class _ThinkingPolicy(_DummyPolicy):
+    def __init__(self) -> None:
+        super().__init__()
+        self.thinking_mode = "last_only"
+
+
 class _DummyEnv:
     def __init__(self, **kwargs) -> None:
         self.generator = kwargs["generator"]
@@ -260,6 +266,22 @@ class TestPolicyRuntimeStrictness(unittest.TestCase):
         self.assertGreaterEqual(len(build_calls), 2)
         self.assertNotIn("loader_batch_size_override", build_calls[0])
         self.assertEqual(build_calls[1].get("loader_batch_size_override"), 3)
+
+    def test_thinking_mode_is_rejected_for_policy_training(self) -> None:
+        cfg = self._base_cfg()
+        generator = _DummyGenerator()
+
+        with self._patched_runtime(generator):
+            with patch(
+                "src.training.policy_runtime.instantiate",
+                return_value=_ThinkingPolicy(),
+            ):
+                with self.assertRaisesRegex(ValueError, "thinking_mode='none'"):
+                    policy_runtime.run_policy_training(cfg)
+
+    def test_env_base_config_does_not_include_terminate_on_invalid(self) -> None:
+        cfg = OmegaConf.load("config/env/base.yaml")
+        self.assertNotIn("terminate_on_invalid", cfg)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ patch_size: ${model.patch_size}
 latent: ${data.latent}
 use_lpips: false
 teacher_forcing: true
-terminate_on_invalid: false
 prefill: sudoku
 given_ratio: null
 given_ratio_sampling: per_update

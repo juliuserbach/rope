@@ -54,38 +54,14 @@ def _prefix_history_rows(history_mask: Optional[Tensor]) -> Optional[Tensor]:
     return ~non_prefix
 
 
-def _rewind_policy_cache_one(cache: Any) -> bool:
-    cached_len = int(getattr(cache, "cached_len", 0))
-    if cached_len <= 0:
+def _uniform_history_lengths(history_mask: Optional[Tensor]) -> bool:
+    if history_mask is None:
         return True
-    new_len = cached_len - 1
-    layer_states = getattr(cache, "layer_states", None)
-    if not isinstance(layer_states, list):
-        return False
-    for state in layer_states:
-        if state is None:
-            continue
-        key = getattr(state, "key", None)
-        value = getattr(state, "value", None)
-        if key is None or value is None:
-            return False
-        if not torch.is_tensor(key) or not torch.is_tensor(value):
-            return False
-        if key.ndim < 4 or value.ndim < 4:
-            return False
-        if key.shape[2] < cached_len or value.shape[2] < cached_len:
-            return False
-        state.key = key[:, :, :new_len, :]
-        state.value = value[:, :, :new_len, :]
-    key_padding_mask = getattr(cache, "key_padding_mask", None)
-    if torch.is_tensor(key_padding_mask):
-        if key_padding_mask.shape[-1] < cached_len:
-            return False
-        cache.key_padding_mask = key_padding_mask[..., :new_len]
-    if hasattr(cache, "last_hidden"):
-        cache.last_hidden = None
-    cache.cached_len = new_len
-    return True
+    mask_bool = history_mask.to(torch.bool)
+    if mask_bool.ndim != 2 or mask_bool.shape[0] <= 1:
+        return True
+    lengths = mask_bool.sum(dim=1)
+    return bool((lengths == lengths[0]).all().item())
 
 
 def evaluate_policy_metrics(
@@ -386,6 +362,7 @@ def greedy_success_rate(
         "condition": init_state.get("condition"),
         "gt_digits": init_state.get("gt_digits"),
         "given_mask": init_state.get("given_mask"),
+        "given_ratio": init_state.get("given_ratio", getattr(env, "given_ratio", None)),
         "valid": (
             init_state["valid"].detach().clone()
             if init_state.get("valid") is not None
@@ -406,8 +383,6 @@ def greedy_success_rate(
                 dtype=torch.float32,
             )
         ),
-        "policy_cache_needs_reset": False,
-        "policy_cache_rewind_one": False,
         "kv_cache": env.generator.init_kv_cache(),
     }
 
@@ -417,20 +392,11 @@ def greedy_success_rate(
         policy_cache = init_cache()
     policy_context_factory = policy_amp_context or nullcontext
     generator_context_factory = generator_amp_context or nullcontext
-    disable_policy_cache = False
 
     was_training = policy.training
     policy.eval()
     try:
         for t in range(int(env.seq_len)):
-            if (not disable_policy_cache) and policy_cache is not None:
-                if bool(state.get("policy_cache_needs_reset", False)):
-                    policy_cache = init_cache()
-                elif bool(state.get("policy_cache_rewind_one", False)):
-                    rewound = _rewind_policy_cache_one(policy_cache)
-                    if not rewound:
-                        policy_cache = init_cache()
-
             done_mask = state.get("done_mask")
             if done_mask is None:
                 done_mask = torch.zeros(
@@ -446,11 +412,17 @@ def greedy_success_rate(
             policy_mask = _ensure_policy_candidate_mask(mask, done_mask)
             condition = state.get("condition")
             history_mask = state.get("history_mask")
-            if (not disable_policy_cache) and policy_cache is not None:
+            if policy_cache is not None:
                 prefix_rows = _prefix_history_rows(history_mask)
                 if prefix_rows is not None and not bool(prefix_rows.all()):
-                    disable_policy_cache = True
-                    policy_cache = None
+                    raise ValueError(
+                        f"Non-prefix history mask in cached eval rollout at step {t}."
+                    )
+                if not _uniform_history_lengths(history_mask):
+                    lengths = history_mask.to(torch.bool).sum(dim=1).tolist()
+                    raise ValueError(
+                        f"Non-uniform history lengths in cached eval rollout at step {t}: {lengths}."
+                    )
 
             with policy_context_factory():
                 policy_out = policy(

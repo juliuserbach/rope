@@ -419,6 +419,12 @@ def run_policy_training(
             n_classes=n_classes,
             use_class_conditioning=use_class_conditioning,
         ).to(device)
+    thinking_mode = str(getattr(policy, "thinking_mode", "none")).strip().lower()
+    if thinking_mode != "none":
+        raise ValueError(
+            "Policy training requires policy.thinking_mode='none' for strict "
+            "uniform-length cached group rollouts."
+        )
     policy_base = policy
     policy_ema_decay = float(_require_key(cfg.trainer, "policy_ema_decay", "trainer"))
     policy_ema_model: EMA | None = None
